@@ -491,6 +491,119 @@ describe('framework detection (frameworkAwareRefresh enabled)', () => {
     });
 });
 
+describe('framework-deferred refresh staleness re-check (round 6)', () => {
+    let mo: ReturnType<typeof installRecordingMutationObserver>;
+
+    beforeEach(() => {
+        setupDomEnv();
+        mo = installRecordingMutationObserver();
+    });
+    afterEach(() => {
+        mo.restore();
+        teardownDomEnv();
+    });
+
+    test('deferred refresh is dropped when installation superseded before execution', async () => {
+        const a = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        // Stamp the document so handlerId 1 is genuinely installed.
+        document.documentElement.setAttribute('data-spatnav-handler-id', '1');
+
+        // Capturing framework adapter: defers execution until the test decides.
+        let deferredCallback: (() => void) | null = null;
+        const capturingAdapter = {
+            name: 'CaptureMock',
+            detect: () => true,
+            scheduleRefresh: (cb: () => void) => {
+                deferredCallback = cb;
+            },
+        };
+
+        const state = createTestState(
+            [a],
+            { handlerId: 1, detectedFramework: capturingAdapter as never },
+            { observeMutations: true, mutationDebounce: 5, frameworkAwareRefresh: true }
+        );
+        attachMutationObserver(state);
+
+        const added = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const obs = lastRecorder!;
+        obs.callback(
+            [
+                {
+                    type: 'childList',
+                    target: window.document.body,
+                    addedNodes: [added] as unknown as NodeList,
+                    removedNodes: window.document.createDocumentFragment().childNodes as unknown as NodeList,
+                },
+            ] as unknown as MutationRecord[],
+            obs as unknown as MutationObserver
+        );
+
+        // Wait past the debounce: the refresh is now captured by the framework
+        // adapter but NOT yet executed.
+        await new Promise((r) => setTimeout(r, 30));
+        assert.notEqual(deferredCallback, null, 'sanity: framework scheduling captured the refresh');
+        assert.ok(!state.focusableElements.includes(added), 'sanity: refresh has not run yet');
+
+        // Supersede the installation AFTER scheduling but BEFORE execution.
+        document.documentElement.setAttribute('data-spatnav-handler-id', '999');
+        deferredCallback!();
+
+        assert.ok(
+            !state.focusableElements.includes(added),
+            'superseded world must not execute the deferred refresh'
+        );
+    });
+
+    test('deferred refresh executes normally when installation remains current', async () => {
+        const a = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        document.documentElement.setAttribute('data-spatnav-handler-id', '1');
+
+        let deferredCallback: (() => void) | null = null;
+        const capturingAdapter = {
+            name: 'CaptureMock',
+            detect: () => true,
+            scheduleRefresh: (cb: () => void) => {
+                deferredCallback = cb;
+            },
+        };
+
+        const state = createTestState(
+            [a],
+            { handlerId: 1, detectedFramework: capturingAdapter as never },
+            { observeMutations: true, mutationDebounce: 5, frameworkAwareRefresh: true }
+        );
+        attachMutationObserver(state);
+
+        const added = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const obs = lastRecorder!;
+        obs.callback(
+            [
+                {
+                    type: 'childList',
+                    target: window.document.body,
+                    addedNodes: [added] as unknown as NodeList,
+                    removedNodes: window.document.createDocumentFragment().childNodes as unknown as NodeList,
+                },
+            ] as unknown as MutationRecord[],
+            obs as unknown as MutationObserver
+        );
+
+        await new Promise((r) => setTimeout(r, 30));
+        assert.notEqual(deferredCallback, null);
+        deferredCallback!();
+        assert.ok(state.focusableElements.includes(added), 'current installation must refresh normally');
+    });
+});
+
 describe('detachMutationObserver', () => {
     let mo: ReturnType<typeof installRecordingMutationObserver>;
 

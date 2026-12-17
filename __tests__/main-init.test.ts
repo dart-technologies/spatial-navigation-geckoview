@@ -291,9 +291,24 @@ describe('spatnav-clear-suppress / spatnav-engage-overlay event handlers', () =>
             state.focusables = [];
             state.focusableElements = [];
             document.dispatchEvent(new window.CustomEvent('spatnav-engage-overlay', { detail: {} }));
+            // The bridge event is accepted after the rate-limit interval, but the
+            // EMPTY-result rescan is cooldown-gated (round 6): on a page with no
+            // focusables the scan outcome cannot change between mutations, so a
+            // hostile focusable-free page must not turn 2Hz bridge events into
+            // perpetual full scans. Within the cooldown the scan is skipped.
+            assert.equal(
+                state.perf.refreshCount,
+                afterFirst,
+                'empty-result rescan must be suppressed inside the cooldown window'
+            );
+
+            fakeNow += 5001;
+            state.focusables = [];
+            state.focusableElements = [];
+            document.dispatchEvent(new window.CustomEvent('spatnav-engage-overlay', { detail: {} }));
             assert.ok(
                 state.perf.refreshCount > afterFirst,
-                'bridge event is accepted after the rate-limit interval'
+                'empty-result rescan runs again once the cooldown elapses'
             );
             assert.ok(afterFirst >= before, 'first bridge event reached the handler');
         } finally {

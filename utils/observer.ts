@@ -284,6 +284,15 @@ function flushMutations(state: SpatialNavState): void {
         state.precomputedTargets = null;
 
         const doRefresh = (): void => {
+            // Framework-aware scheduling (React/Angular callbacks, or the
+            // fallback timeout) defers execution past the staleness check
+            // above. Re-check currency at execution time so a world superseded
+            // between scheduling and execution never runs one more full scan —
+            // the check every other deferred path in this codebase performs.
+            if (!isCurrentInstall(state.handlerId)) {
+                debugLog(log, 'deferred refresh dropped — installation superseded');
+                return;
+            }
             if (needsFullRefresh) {
                 debugLog(log, 'childList mutation → full refresh');
                 refreshFocusables(state);

@@ -433,6 +433,9 @@ export function createTestState(
         },
         focusables,
         focusableElements: elements,
+        focusableEntryByElement: new WeakMap(
+            elements.map((el, i) => [el, focusables[i]] as [Element, FocusableEntry])
+        ),
         focusGroups: {},
         lastRefreshTime: 0,
         focusableCount: focusables.length,
@@ -454,6 +457,7 @@ export function createTestState(
         scrollCache: new WeakMap(),
         scrollListenerAttached: false,
         intersectionObserver: null,
+        intersectionObserved: new Set<Element>(),
         mutationObserver: null,
         emitTitleOnMismatch: false,
         instrumentation: {

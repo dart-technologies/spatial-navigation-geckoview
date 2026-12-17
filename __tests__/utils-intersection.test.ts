@@ -62,7 +62,7 @@ describe('syncIntersectionObserver', () => {
         assert.equal(recorder.lastObserver?.observed.length, 1);
     });
 
-    test('disconnects existing observer on re-sync (config change)', () => {
+    test('re-sync diff-syncs observations without disconnecting', () => {
         const el = attachElement(createElement({ tagName: 'button', tabindex: '0' }));
         const state = createTestState([el], {}, { observeIntersection: true });
         syncIntersectionObserver(state);
@@ -71,9 +71,53 @@ describe('syncIntersectionObserver', () => {
         const el2 = attachElement(createElement({ tagName: 'button', tabindex: '0' }));
         state.focusableElements = [el, el2];
         syncIntersectionObserver(state);
-        assert.equal(first?.disconnected, true);
-        // Same observer instance reused — just re-observed.
+        // Diff-sync: the observer is NOT disconnected, the already-observed
+        // element is NOT re-observed, and only the new element is observed.
+        // A disconnect + re-observe-all regenerated the initial entry batch
+        // for the entire list on every refresh — the quadratic amplification.
+        assert.equal(first?.disconnected, false);
         assert.equal(state.intersectionObserver, first as unknown as IntersectionObserver);
+        assert.deepEqual(first?.observed, [el, el2]);
+    });
+
+    test('re-sync unobserves elements removed from the focusable list', () => {
+        const el = attachElement(createElement({ tagName: 'button', tabindex: '0' }));
+        const el2 = attachElement(createElement({ tagName: 'button', tabindex: '0' }));
+        const state = createTestState([el, el2], {}, { observeIntersection: true });
+        syncIntersectionObserver(state);
+        const first = recorder.lastObserver;
+        state.focusableElements = [el];
+        syncIntersectionObserver(state);
+        assert.deepEqual(first?.unobserved, [el2]);
+        assert.equal(first?.disconnected, false);
+    });
+
+    test('unchanged re-sync performs zero observe/unobserve calls', () => {
+        const el = attachElement(createElement({ tagName: 'button', tabindex: '0' }));
+        const state = createTestState([el], {}, { observeIntersection: true });
+        syncIntersectionObserver(state);
+        const first = recorder.lastObserver;
+        const observedBefore = first?.observed.length ?? 0;
+        syncIntersectionObserver(state);
+        syncIntersectionObserver(state);
+        assert.equal(first?.observed.length, observedBefore, 'no redundant re-observation');
+        assert.equal(first?.unobserved.length, 0);
+    });
+
+    test('orphaned entries are resolved through the element index, not indexOf', () => {
+        const el = attachElement(createElement({ tagName: 'button', tabindex: '0' }));
+        const state = createTestState([el], {}, { observeIntersection: true });
+        syncIntersectionObserver(state);
+        // Break the indexOf correlation the legacy callback depended on:
+        // the entry exists in the WeakMap index but NOT in the raw array order
+        // the linear scan used to correlate. The callback must still find it.
+        state.focusableElements = [];
+        const entry = state.focusableEntryByElement.get(el);
+        assert.ok(entry, 'entry indexed by element');
+        entry!.width = -999;
+        recorder.trigger([{ target: el, isIntersecting: true }]);
+        // updateEntryGeometry rewrites width from the element rect; -999 must be gone.
+        assert.notEqual(entry!.width, -999, 'callback resolved the entry via the element index');
     });
 
     test('recreates observer when rootMargin or threshold config changes', () => {

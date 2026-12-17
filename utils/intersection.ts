@@ -38,18 +38,16 @@ function createObserver(state: SpatialNavState): IntersectionObserver | null {
         }
         entries.forEach((entry) => {
             const element = entry.target as HTMLElement;
-            if (!state.focusableElements) {
-                return;
-            }
-            const idx = state.focusableElements.indexOf(element);
-            if (idx === -1) {
+            // O(1) indexed lookup: a per-entry linear indexOf scan turned one
+            // post-re-observation entry batch into O(N^2) identity comparisons
+            // at the focusable cap — sustained main-thread jank on TV hardware.
+            const focusEntry = state.focusableEntryByElement?.get(element);
+            if (!focusEntry) {
                 observer.unobserve(element);
+                state.intersectionObserved?.delete(element);
                 return;
             }
-            const focusEntry = state.focusables && state.focusables[idx];
-            if (focusEntry) {
-                updateEntryGeometry(focusEntry, state);
-            }
+            updateEntryGeometry(focusEntry, state);
         });
     };
 
@@ -88,25 +86,38 @@ export function syncIntersectionObserver(state: SpatialNavState): void {
     if (!state.intersectionObserver) {
         state.intersectionObserver = createObserver(state);
         if (state.intersectionObserver) observerConfigKeys.set(state, configKey);
-    } else {
-        state.intersectionObserver.disconnect();
     }
 
     if (!state.intersectionObserver) {
         return;
     }
 
-    if (Array.isArray(state.focusableElements)) {
-        state.focusableElements.forEach((element) => {
+    // Diff-sync observations instead of disconnect + re-observe-all. A full
+    // re-observation regenerates an initial entry batch for EVERY element on
+    // EVERY refresh — the batch alone is linear before any callback work.
+    const observer = state.intersectionObserver;
+    const observed = state.intersectionObserved;
+    const current = new Set<Element>(Array.isArray(state.focusableElements) ? state.focusableElements : []);
+    observed.forEach((element) => {
+        if (!current.has(element)) {
             try {
-                if (state.intersectionObserver) {
-                    state.intersectionObserver.observe(element);
-                }
+                observer.unobserve(element);
+            } catch {
+                // ignore
+            }
+            observed.delete(element);
+        }
+    });
+    current.forEach((element) => {
+        if (!observed.has(element)) {
+            try {
+                observer.observe(element);
+                observed.add(element);
             } catch {
                 // Ignore observation failures (detached nodes, etc.).
             }
-        });
-    }
+        }
+    });
 }
 
 export function observeNewElement(state: SpatialNavState, element: Element): void {
@@ -115,6 +126,7 @@ export function observeNewElement(state: SpatialNavState, element: Element): voi
     }
     try {
         state.intersectionObserver.observe(element);
+        state.intersectionObserved?.add(element);
     } catch {
         // ignore
     }
@@ -126,6 +138,7 @@ export function unobserveElement(state: SpatialNavState, element: Element): void
     }
     try {
         state.intersectionObserver.unobserve(element);
+        state.intersectionObserved?.delete(element);
     } catch {
         // ignore
     }
@@ -136,5 +149,8 @@ export function detachIntersectionObserver(state: SpatialNavState): void {
         state.intersectionObserver.disconnect();
         state.intersectionObserver = null;
     }
-    if (state) observerConfigKeys.delete(state);
+    if (state) {
+        state.intersectionObserved?.clear();
+        observerConfigKeys.delete(state);
+    }
 }

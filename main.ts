@@ -78,6 +78,10 @@ const log = createLogger('Main');
 const HOST_BRIDGE_MIN_INTERVAL_MS = 500;
 let lastClearSuppressBridgeAt = 0;
 let lastEngageOverlayBridgeAt = 0;
+/** Timestamp of the last engage-driven scan that still produced no focusables. */
+let lastEmptyEngageScanAt = 0;
+/** Minimum gap between engage-driven scans when the result keeps coming back empty. */
+const EMPTY_ENGAGE_RESCAN_COOLDOWN_MS = 5000;
 
 const STYLE_ID = 'spatnav-focus-styles';
 const OVERLAY_HOST_ID = 'spatnav-focus-host';
@@ -656,7 +660,16 @@ export function initSpatialNavigation(): void {
             const active = getActiveElement() as HTMLElement | null;
             const focusables = state.focusableElements;
             if (!Array.isArray(focusables) || focusables.length === 0) {
-                refreshFocusables(state);
+                // Empty-result rescan amplification guard: on a page that
+                // legitimately has no focusables the list stays empty, so every
+                // accepted bridge event (2Hz) would otherwise pay a full bounded
+                // scan forever. Genuine DOM changes already trigger the mutation
+                // observer's own refresh — this cooldown only covers recovery
+                // edge cases, so a multi-second gap loses nothing.
+                if (now - lastEmptyEngageScanAt >= EMPTY_ENGAGE_RESCAN_COOLDOWN_MS) {
+                    lastEmptyEngageScanAt = now;
+                    refreshFocusables(state);
+                }
             }
             const list = state.focusableElements;
             if (!Array.isArray(list) || list.length === 0) {

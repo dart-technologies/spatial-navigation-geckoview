@@ -921,6 +921,7 @@ var SpatialNavigation = (function (exports) {
         // Focus tracking arrays
         state.focusables = Array.isArray(state.focusables) ? state.focusables : [];
         state.focusableElements = Array.isArray(state.focusableElements) ? state.focusableElements : [];
+        state.focusableEntryByElement = state.focusableEntryByElement || new WeakMap();
         // Null-prototype map: focus-group ids come from the page's `data-focus-group`
         // attribute (attacker-controlled). A plain `{}` would resolve keys like
         // `__proto__`/`constructor` to inherited members, and the truthy result
@@ -950,6 +951,7 @@ var SpatialNavigation = (function (exports) {
         state.scrollListenerAttached = !!state.scrollListenerAttached;
         // Observers
         state.intersectionObserver = state.intersectionObserver || null;
+        state.intersectionObserved = state.intersectionObserved || new Set();
         state.mutationObserver = state.mutationObserver || null;
         // Debugging/instrumentation
         state.emitTitleOnMismatch = !!state.emitTitleOnMismatch;
@@ -3391,18 +3393,16 @@ body *:focus, body *:focus-visible {
             }
             entries.forEach((entry) => {
                 const element = entry.target;
-                if (!state.focusableElements) {
-                    return;
-                }
-                const idx = state.focusableElements.indexOf(element);
-                if (idx === -1) {
+                // O(1) indexed lookup: a per-entry linear indexOf scan turned one
+                // post-re-observation entry batch into O(N^2) identity comparisons
+                // at the focusable cap — sustained main-thread jank on TV hardware.
+                const focusEntry = state.focusableEntryByElement?.get(element);
+                if (!focusEntry) {
                     observer.unobserve(element);
+                    state.intersectionObserved?.delete(element);
                     return;
                 }
-                const focusEntry = state.focusables && state.focusables[idx];
-                if (focusEntry) {
-                    updateEntryGeometry(focusEntry, state);
-                }
+                updateEntryGeometry(focusEntry, state);
             });
         };
         const configuredMargin = config.intersectionRootMargin || '200px';
@@ -3441,24 +3441,37 @@ body *:focus, body *:focus-visible {
             if (state.intersectionObserver)
                 observerConfigKeys.set(state, configKey);
         }
-        else {
-            state.intersectionObserver.disconnect();
-        }
         if (!state.intersectionObserver) {
             return;
         }
-        if (Array.isArray(state.focusableElements)) {
-            state.focusableElements.forEach((element) => {
+        // Diff-sync observations instead of disconnect + re-observe-all. A full
+        // re-observation regenerates an initial entry batch for EVERY element on
+        // EVERY refresh — the batch alone is linear before any callback work.
+        const observer = state.intersectionObserver;
+        const observed = state.intersectionObserved;
+        const current = new Set(Array.isArray(state.focusableElements) ? state.focusableElements : []);
+        observed.forEach((element) => {
+            if (!current.has(element)) {
                 try {
-                    if (state.intersectionObserver) {
-                        state.intersectionObserver.observe(element);
-                    }
+                    observer.unobserve(element);
+                }
+                catch {
+                    // ignore
+                }
+                observed.delete(element);
+            }
+        });
+        current.forEach((element) => {
+            if (!observed.has(element)) {
+                try {
+                    observer.observe(element);
+                    observed.add(element);
                 }
                 catch {
                     // Ignore observation failures (detached nodes, etc.).
                 }
-            });
-        }
+            }
+        });
     }
     function observeNewElement(state, element) {
         if (!state || !element || !state.intersectionObserver) {
@@ -3466,6 +3479,7 @@ body *:focus, body *:focus-visible {
         }
         try {
             state.intersectionObserver.observe(element);
+            state.intersectionObserved?.add(element);
         }
         catch {
             // ignore
@@ -3477,6 +3491,7 @@ body *:focus, body *:focus-visible {
         }
         try {
             state.intersectionObserver.unobserve(element);
+            state.intersectionObserved?.delete(element);
         }
         catch {
             // ignore
@@ -3487,8 +3502,10 @@ body *:focus, body *:focus-visible {
             state.intersectionObserver.disconnect();
             state.intersectionObserver = null;
         }
-        if (state)
+        if (state) {
+            state.intersectionObserved?.clear();
             observerConfigKeys.delete(state);
+        }
     }
 
     /**
@@ -3896,7 +3913,18 @@ body *:focus, body *:focus-visible {
                 .slice(0, 512)
                 .split(/\s+/)
                 .slice(0, 8)
-                .map((id) => document.getElementById(id)?.textContent?.trim().substring(0, ACCESSIBLE_TEXT_MAX) || '')
+                .map((id) => {
+                const labelEl = document.getElementById(id);
+                // Bounded extraction: raw `textContent` materializes the label
+                // element's ENTIRE descendant text before the 256-char trim —
+                // a page pointing every focusable's aria-labelledby at one huge
+                // container turned each navigation into a multi-megabyte copy.
+                if (!labelEl)
+                    return '';
+                return getBoundedTextContent(labelEl, ACCESSIBLE_TEXT_MAX, 64)
+                    .trim()
+                    .substring(0, ACCESSIBLE_TEXT_MAX);
+            })
                 .filter(Boolean)
                 .join(' ')
                 .substring(0, ACCESSIBLE_TEXT_MAX);
@@ -4031,6 +4059,29 @@ body *:focus, body *:focus-visible {
         return current !== null;
     }
     /**
+     * Bounded `inert` ancestor check, mirroring the aria-hidden fail-closed depth
+     * policy. Inert descendants match the focusable selector and pass every other
+     * eligibility test, yet HTMLElement.focus() can never focus them — scoring
+     * keeps selecting geometrically-optimal inert decoys, focus application fails,
+     * and the keypress is consumed without progress. Attribute-based: the `inert`
+     * IDL property reflects the attribute, so one check covers both assignment
+     * paths. An unterminated chain (beyond the depth cap) is treated as inert —
+     * deep nesting must not bypass the exclusion. The implicit inertness a modal
+     * <dialog> creates for background content is not derivable from the ancestor
+     * chain; hosts relying on modal flows should enable focus-trap detection,
+     * which steers navigation into the dialog independently.
+     */
+    function hasInertAncestor(el) {
+        const MAX_INERT_ANCESTORS = 128;
+        let current = el;
+        for (let depth = 0; current && depth < MAX_INERT_ANCESTORS; depth++) {
+            if (current.hasAttribute('inert'))
+                return true;
+            current = getShadowAwareParent(current);
+        }
+        return current !== null;
+    }
+    /**
      * Build a focusable entry only when the element satisfies the shared
      * visibility/enabled/geometry criteria. Used by full scans and incremental
      * updates so the two paths cannot drift apart.
@@ -4075,7 +4126,8 @@ body *:focus, body *:focus-visible {
             style.visibility === 'hidden' ||
             style.display === 'none' ||
             actuallyDisabled ||
-            hasAriaHiddenAncestor(el)) {
+            hasAriaHiddenAncestor(el) ||
+            hasInertAncestor(el)) {
             return null;
         }
         const entry = { element: el, groupId: null };
@@ -4259,6 +4311,11 @@ body *:focus, body *:focus-visible {
         });
         state.focusables = results;
         state.focusableElements = results.map((item) => item.element);
+        // Rebuild the element→entry index wholesale: entries are new objects each
+        // scan, so stale mappings must not survive.
+        const entryIndex = new WeakMap();
+        results.forEach((entry) => entryIndex.set(entry.element, entry));
+        state.focusableEntryByElement = entryIndex;
         state.focusableCount = results.length;
         // Timestamp every completed scan, not only caller-triggered recovery scans.
         // Keydown/focus throttling otherwise cannot see mutation-driven refreshes
@@ -4409,6 +4466,7 @@ body *:focus, body *:focus-visible {
         invalidatePrecomputedTargets(state);
         state.focusables.splice(insertAt, 0, entry);
         state.focusableElements.splice(insertAt, 0, el);
+        state.focusableEntryByElement.set(el, entry);
         // Re-index all entries
         state.focusables.forEach((e, i) => (e.index = i));
         state.focusableCount = state.focusables.length;
@@ -4440,6 +4498,7 @@ body *:focus, body *:focus-visible {
         invalidatePrecomputedTargets(state);
         state.focusables.splice(idx, 1);
         state.focusableElements.splice(idx, 1);
+        state.focusableEntryByElement.delete(entry.element);
         unobserveElement(state, entry.element);
         if (state.lastFocusedElement === entry.element) {
             state.lastFocusedElement = null;
@@ -5689,6 +5748,15 @@ body *:focus, body *:focus-visible {
             state.dirty = true;
             state.precomputedTargets = null;
             const doRefresh = () => {
+                // Framework-aware scheduling (React/Angular callbacks, or the
+                // fallback timeout) defers execution past the staleness check
+                // above. Re-check currency at execution time so a world superseded
+                // between scheduling and execution never runs one more full scan —
+                // the check every other deferred path in this codebase performs.
+                if (!isCurrentInstall(state.handlerId)) {
+                    debugLog(log$9, 'deferred refresh dropped — installation superseded');
+                    return;
+                }
                 if (needsFullRefresh) {
                     debugLog(log$9, 'childList mutation → full refresh');
                     refreshFocusables(state);
@@ -9142,6 +9210,10 @@ body *:focus, body *:focus-visible {
     const HOST_BRIDGE_MIN_INTERVAL_MS = 500;
     let lastClearSuppressBridgeAt = 0;
     let lastEngageOverlayBridgeAt = 0;
+    /** Timestamp of the last engage-driven scan that still produced no focusables. */
+    let lastEmptyEngageScanAt = 0;
+    /** Minimum gap between engage-driven scans when the result keeps coming back empty. */
+    const EMPTY_ENGAGE_RESCAN_COOLDOWN_MS = 5000;
     const STYLE_ID = 'spatnav-focus-styles';
     const OVERLAY_HOST_ID = 'spatnav-focus-host';
     const VERSION = '3.2.0';
@@ -9639,7 +9711,16 @@ body *:focus, body *:focus-visible {
                 const active = getActiveElement();
                 const focusables = state.focusableElements;
                 if (!Array.isArray(focusables) || focusables.length === 0) {
-                    refreshFocusables(state);
+                    // Empty-result rescan amplification guard: on a page that
+                    // legitimately has no focusables the list stays empty, so every
+                    // accepted bridge event (2Hz) would otherwise pay a full bounded
+                    // scan forever. Genuine DOM changes already trigger the mutation
+                    // observer's own refresh — this cooldown only covers recovery
+                    // edge cases, so a multi-second gap loses nothing.
+                    if (now - lastEmptyEngageScanAt >= EMPTY_ENGAGE_RESCAN_COOLDOWN_MS) {
+                        lastEmptyEngageScanAt = now;
+                        refreshFocusables(state);
+                    }
                 }
                 const list = state.focusableElements;
                 if (!Array.isArray(list) || list.length === 0) {

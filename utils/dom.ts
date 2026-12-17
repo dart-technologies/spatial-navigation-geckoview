@@ -495,10 +495,17 @@ export function getAccessibleDescription(el: HTMLElement, config: Partial<Spatia
             .slice(0, 512)
             .split(/\s+/)
             .slice(0, 8)
-            .map(
-                (id) =>
-                    document.getElementById(id)?.textContent?.trim().substring(0, ACCESSIBLE_TEXT_MAX) || ''
-            )
+            .map((id) => {
+                const labelEl = document.getElementById(id);
+                // Bounded extraction: raw `textContent` materializes the label
+                // element's ENTIRE descendant text before the 256-char trim —
+                // a page pointing every focusable's aria-labelledby at one huge
+                // container turned each navigation into a multi-megabyte copy.
+                if (!labelEl) return '';
+                return getBoundedTextContent(labelEl, ACCESSIBLE_TEXT_MAX, 64)
+                    .trim()
+                    .substring(0, ACCESSIBLE_TEXT_MAX);
+            })
             .filter(Boolean)
             .join(' ')
             .substring(0, ACCESSIBLE_TEXT_MAX);
@@ -648,6 +655,29 @@ function hasAriaHiddenAncestor(el: Element): boolean {
 }
 
 /**
+ * Bounded `inert` ancestor check, mirroring the aria-hidden fail-closed depth
+ * policy. Inert descendants match the focusable selector and pass every other
+ * eligibility test, yet HTMLElement.focus() can never focus them — scoring
+ * keeps selecting geometrically-optimal inert decoys, focus application fails,
+ * and the keypress is consumed without progress. Attribute-based: the `inert`
+ * IDL property reflects the attribute, so one check covers both assignment
+ * paths. An unterminated chain (beyond the depth cap) is treated as inert —
+ * deep nesting must not bypass the exclusion. The implicit inertness a modal
+ * <dialog> creates for background content is not derivable from the ancestor
+ * chain; hosts relying on modal flows should enable focus-trap detection,
+ * which steers navigation into the dialog independently.
+ */
+function hasInertAncestor(el: Element): boolean {
+    const MAX_INERT_ANCESTORS = 128;
+    let current: Element | null = el;
+    for (let depth = 0; current && depth < MAX_INERT_ANCESTORS; depth++) {
+        if (current.hasAttribute('inert')) return true;
+        current = getShadowAwareParent(current);
+    }
+    return current !== null;
+}
+
+/**
  * Build a focusable entry only when the element satisfies the shared
  * visibility/enabled/geometry criteria. Used by full scans and incremental
  * updates so the two paths cannot drift apart.
@@ -694,7 +724,8 @@ function buildEligibleFocusableEntry(el: Element, state: SpatialNavState): Focus
         style.visibility === 'hidden' ||
         style.display === 'none' ||
         actuallyDisabled ||
-        hasAriaHiddenAncestor(el)
+        hasAriaHiddenAncestor(el) ||
+        hasInertAncestor(el)
     ) {
         return null;
     }
@@ -916,6 +947,11 @@ export function refreshFocusables(state: SpatialNavState): void {
 
     state.focusables = results;
     state.focusableElements = results.map((item) => item.element as HTMLElement);
+    // Rebuild the element→entry index wholesale: entries are new objects each
+    // scan, so stale mappings must not survive.
+    const entryIndex = new WeakMap<Element, FocusableEntry>();
+    results.forEach((entry) => entryIndex.set(entry.element, entry));
+    state.focusableEntryByElement = entryIndex;
     state.focusableCount = results.length;
     // Timestamp every completed scan, not only caller-triggered recovery scans.
     // Keydown/focus throttling otherwise cannot see mutation-driven refreshes
@@ -1095,6 +1131,7 @@ export function insertEntry(el: Element, state: SpatialNavState): void {
     invalidatePrecomputedTargets(state);
     state.focusables.splice(insertAt, 0, entry);
     state.focusableElements.splice(insertAt, 0, el as HTMLElement);
+    state.focusableEntryByElement.set(el, entry);
 
     // Re-index all entries
     state.focusables.forEach((e, i) => (e.index = i));
@@ -1131,6 +1168,7 @@ export function removeEntry(idx: number, state: SpatialNavState): void {
     invalidatePrecomputedTargets(state);
     state.focusables.splice(idx, 1);
     state.focusableElements.splice(idx, 1);
+    state.focusableEntryByElement.delete(entry.element);
     unobserveElement(state, entry.element);
     if (state.lastFocusedElement === entry.element) {
         state.lastFocusedElement = null;

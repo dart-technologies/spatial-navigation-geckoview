@@ -124,6 +124,15 @@ export interface SpatialNavState {
     // Focus tracking arrays
     focusables: FocusableEntry[];
     focusableElements: HTMLElement[];
+    /**
+     * Element→entry index mirroring the parallel arrays above. Rebuilt on
+     * every full scan and maintained by insertEntry/removeEntry so hot lookups
+     * (IntersectionObserver batches, hit revalidation) never pay the O(N)
+     * `focusableElements.indexOf` scan per element — at the 5000-node cap the
+     * observer callback would otherwise degrade a single refresh into O(N²)
+     * identity comparisons.
+     */
+    focusableEntryByElement: WeakMap<Element, FocusableEntry>;
     focusGroups: Record<string, FocusGroup>;
     lastRefreshTime: number;
     focusableCount: number;
@@ -165,6 +174,8 @@ export interface SpatialNavState {
 
     // Observers
     intersectionObserver: IntersectionObserver | null;
+    /** Elements currently observed by the intersection observer — enables diff-sync instead of disconnect/re-observe-all. */
+    intersectionObserved: Set<Element>;
     mutationObserver: MutationObserver | null;
 
     // Debugging/instrumentation
@@ -252,6 +263,7 @@ export function getState(config: SpatialNavConfig): SpatialNavState {
     // Focus tracking arrays
     state.focusables = Array.isArray(state.focusables) ? state.focusables : [];
     state.focusableElements = Array.isArray(state.focusableElements) ? state.focusableElements : [];
+    state.focusableEntryByElement = state.focusableEntryByElement || new WeakMap();
     // Null-prototype map: focus-group ids come from the page's `data-focus-group`
     // attribute (attacker-controlled). A plain `{}` would resolve keys like
     // `__proto__`/`constructor` to inherited members, and the truthy result
@@ -284,6 +296,7 @@ export function getState(config: SpatialNavConfig): SpatialNavState {
 
     // Observers
     state.intersectionObserver = state.intersectionObserver || null;
+    state.intersectionObserved = state.intersectionObserved || new Set();
     state.mutationObserver = state.mutationObserver || null;
 
     // Debugging/instrumentation

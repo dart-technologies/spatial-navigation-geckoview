@@ -1104,3 +1104,98 @@ describe('focus-trap-close-search-unbounded-walk (round 5)', () => {
         );
     });
 });
+
+describe('inert-focusable-candidates (round 6)', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => teardownDomEnv());
+
+    test('focusables inside an inert subtree are excluded from scans', () => {
+        const inertWrap = attachElement(
+            createElement({ tagName: 'div', rect: { x: 0, y: 0, width: 400, height: 200 } })
+        );
+        inertWrap.setAttribute('inert', '');
+        const decoy = createElement({
+            tagName: 'button',
+            tabindex: '0',
+            rect: { x: 10, y: 10, width: 80, height: 30 },
+        });
+        inertWrap.appendChild(decoy);
+        const real = attachElement(
+            createElement({
+                tagName: 'button',
+                tabindex: '0',
+                rect: { x: 10, y: 100, width: 80, height: 30 },
+            })
+        );
+
+        const state = createTestState([], {}, {});
+        refreshFocusables(state);
+
+        assert.ok(!state.focusableElements.includes(decoy), 'inert descendant must not be a candidate');
+        assert.ok(state.focusableElements.includes(real), 'non-inert control remains');
+    });
+
+    test('the inert element itself is excluded', () => {
+        const el = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { x: 10, y: 10, width: 80, height: 30 } })
+        );
+        el.setAttribute('inert', '');
+        const state = createTestState([], {}, {});
+        refreshFocusables(state);
+        assert.ok(!state.focusableElements.includes(el));
+    });
+
+    test('deeply unterminated ancestor chains fail closed as inert', () => {
+        // Mirror of the aria-hidden fail-closed depth policy: nesting deeper
+        // than the walk cap must not smuggle focusables past the exclusion.
+        let current = document.body as unknown as HTMLElement;
+        for (let i = 0; i < 140; i++) {
+            const div = document.createElement('div');
+            current.appendChild(div);
+            current = div;
+        }
+        const el = createElement({
+            tagName: 'button',
+            tabindex: '0',
+            rect: { x: 10, y: 10, width: 80, height: 30 },
+        });
+        current.appendChild(el);
+        const state = createTestState([], {}, {});
+        refreshFocusables(state);
+        assert.ok(!state.focusableElements.includes(el), 'unterminated chain must fail closed');
+    });
+});
+
+describe('accessible-description-unbounded-labelled-text (round 6)', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => teardownDomEnv());
+
+    test('aria-labelledby text extraction never materializes full textContent', async () => {
+        const { getAccessibleDescription } = await import('../utils/dom');
+        // Huge label container — the old path read .textContent on it,
+        // copying megabytes before the 256-char trim.
+        const label = attachElement(document.createElement('div'));
+        const bigText = document.createTextNode('x'.repeat(2 * 1024 * 1024));
+        label.appendChild(bigText);
+        const target = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { x: 10, y: 10, width: 80, height: 30 } })
+        );
+        target.setAttribute('aria-labelledby', 'big-label');
+        label.id = 'big-label';
+
+        let textContentReads = 0;
+        const labelProto = Object.getPrototypeOf(label) as object;
+        void labelProto;
+        Object.defineProperty(label, 'textContent', {
+            configurable: true,
+            get() {
+                textContentReads++;
+                return 'x'.repeat(2 * 1024 * 1024);
+            },
+        });
+
+        const description = getAccessibleDescription(target, {});
+        assert.equal(textContentReads, 0, 'label root textContent must never be materialized');
+        assert.ok(description.length < 600, `output must stay bounded; got ${description.length}`);
+    });
+});
