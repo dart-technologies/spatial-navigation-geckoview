@@ -1204,9 +1204,18 @@ describe('modal-dialog-implicit-inert (round 7)', () => {
     beforeEach(() => setupDomEnv());
     afterEach(() => teardownDomEnv());
 
+    function makeModal(dialog: HTMLElement): void {
+        // happy-dom does not implement :modal matching semantics — emulate the
+        // platform by patching the dialog's own matches(), exactly the signal
+        // the scan consumes per dialog element.
+        const origMatches = dialog.matches.bind(dialog);
+        dialog.matches = ((selector: string) => {
+            if (selector === ':modal') return true;
+            return origMatches(selector);
+        }) as typeof dialog.matches;
+    }
+
     test('candidates outside an open modal dialog are excluded; inside are kept', () => {
-        // happy-dom parses :modal but does not implement modal semantics —
-        // stub the document-level lookup the eligibility code memozies per scan.
         const dialog = attachElement(
             createElement({ tagName: 'dialog', rect: { x: 0, y: 0, width: 300, height: 200 } })
         );
@@ -1223,24 +1232,74 @@ describe('modal-dialog-implicit-inert (round 7)', () => {
                 rect: { x: 10, y: 300, width: 80, height: 30 },
             })
         );
+        makeModal(dialog);
 
-        const origQuerySelector = document.querySelector.bind(document);
-        document.querySelector = ((selector: string) => {
-            if (selector === 'dialog:modal') return dialog;
-            return origQuerySelector(selector);
-        }) as typeof document.querySelector;
+        const state = createTestState([], {}, {});
+        refreshFocusables(state);
+        assert.ok(
+            !state.focusableElements.includes(outsideBtn),
+            'background behind modal is implicitly inert'
+        );
+        assert.ok(state.focusableElements.includes(insideBtn), 'dialog content remains focusable');
+    });
 
-        try {
-            const state = createTestState([], {}, {});
-            refreshFocusables(state);
-            assert.ok(
-                !state.focusableElements.includes(outsideBtn),
-                'background behind modal is implicitly inert'
-            );
-            assert.ok(state.focusableElements.includes(insideBtn), 'dialog content remains focusable');
-        } finally {
-            document.querySelector = origQuerySelector;
-        }
+    test('shadow-hosted modal dialog is discovered through the scan walk', () => {
+        const host = attachElement(
+            createElement({ tagName: 'div', rect: { x: 0, y: 0, width: 400, height: 400 } })
+        );
+        const shadow = host.attachShadow({ mode: 'open' });
+        const dialog = document.createElement('dialog');
+        shadow.appendChild(dialog);
+        const insideBtn = createElement({
+            tagName: 'button',
+            tabindex: '0',
+            rect: { x: 10, y: 10, width: 80, height: 30 },
+        });
+        dialog.appendChild(insideBtn);
+        const outsideBtn = attachElement(
+            createElement({
+                tagName: 'button',
+                tabindex: '0',
+                rect: { x: 10, y: 300, width: 80, height: 30 },
+            })
+        );
+        makeModal(dialog as unknown as HTMLElement);
+
+        const state = createTestState([], {}, { traverseShadowDom: true });
+        refreshFocusables(state);
+        assert.ok(!state.focusableElements.includes(outsideBtn), 'shadow modal must inert the background');
+        assert.ok(
+            state.focusableElements.includes(insideBtn),
+            'positive control: shadow dialog content found'
+        );
+    });
+
+    test('stacked modals — only the topmost (last-in-order) passes containment', () => {
+        const lower = attachElement(
+            createElement({ tagName: 'dialog', rect: { x: 0, y: 0, width: 300, height: 200 } })
+        );
+        const lowerBtn = createElement({
+            tagName: 'button',
+            tabindex: '0',
+            rect: { x: 10, y: 10, width: 80, height: 30 },
+        });
+        lower.appendChild(lowerBtn);
+        const upper = attachElement(
+            createElement({ tagName: 'dialog', rect: { x: 0, y: 0, width: 300, height: 200 } })
+        );
+        const upperBtn = createElement({
+            tagName: 'button',
+            tabindex: '0',
+            rect: { x: 10, y: 10, width: 80, height: 30 },
+        });
+        upper.appendChild(upperBtn);
+        makeModal(lower);
+        makeModal(upper);
+
+        const state = createTestState([], {}, {});
+        refreshFocusables(state);
+        assert.ok(!state.focusableElements.includes(lowerBtn), 'lower modal content is inert when stacked');
+        assert.ok(state.focusableElements.includes(upperBtn), 'topmost modal content remains');
     });
 
     test('no modal open — everything eligible (control)', () => {
@@ -1256,17 +1315,17 @@ describe('modal-dialog-implicit-inert (round 7)', () => {
         const btn = attachElement(
             createElement({ tagName: 'button', tabindex: '0', rect: { x: 10, y: 10, width: 80, height: 30 } })
         );
-        const origQuerySelector = document.querySelector.bind(document);
-        document.querySelector = ((selector: string) => {
-            if (selector === 'dialog:modal') throw new Error('unsupported pseudo-class');
-            return origQuerySelector(selector);
-        }) as typeof document.querySelector;
+        const origMatches = Element.prototype.matches;
+        Element.prototype.matches = function (this: Element, selector: string) {
+            if (selector === ':modal') throw new Error('unsupported pseudo-class');
+            return origMatches.call(this, selector);
+        } as typeof Element.prototype.matches;
         try {
             const state = createTestState([], {}, {});
             refreshFocusables(state);
             assert.ok(state.focusableElements.includes(btn), 'unsupported engines must not break scans');
         } finally {
-            document.querySelector = origQuerySelector;
+            Element.prototype.matches = origMatches;
         }
     });
 });
@@ -1314,5 +1373,61 @@ describe('focus-group-addmember-quadratic (round 7)', () => {
         }
         assert.equal(group.members.length, 500);
         assert.equal(includesCalls, 0, 'membership guard must not scan the members array');
+    });
+});
+
+describe('incremental-insert-currentindex-desync (round 8)', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => teardownDomEnv());
+
+    test('inserting before the focused element shifts currentIndex with it', async () => {
+        const { insertEntry } = await import('../utils/dom');
+        const first = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { x: 10, y: 10, width: 80, height: 30 } })
+        );
+        const focused = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { x: 10, y: 60, width: 80, height: 30 } })
+        );
+        const state = createTestState([first, focused], {}, {});
+        state.currentIndex = 1; // focused element
+        setActiveElement(focused);
+
+        // Insert a NEW element that sorts before both existing ones — but
+        // physically append it after them in the DOM first, then move it so
+        // document order makes it the new first child.
+        const inserted = attachElement(
+            createElement({
+                tagName: 'button',
+                tabindex: '0',
+                rect: { x: 10, y: 120, width: 80, height: 30 },
+            })
+        );
+        document.body.insertBefore(inserted, first);
+
+        insertEntry(inserted, state);
+
+        const focusedNewIndex = state.focusableElements.indexOf(focused);
+        assert.equal(focusedNewIndex, 2, 'sanity: insertion shifted the focused element down');
+        assert.equal(
+            state.currentIndex,
+            focusedNewIndex,
+            'currentIndex must track the focused element across insertion'
+        );
+    });
+
+    test('inserting after the focused element leaves currentIndex unchanged', async () => {
+        const { insertEntry } = await import('../utils/dom');
+        const focused = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { x: 10, y: 10, width: 80, height: 30 } })
+        );
+        const state = createTestState([focused], {}, {});
+        state.currentIndex = 0;
+        setActiveElement(focused);
+
+        const inserted = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { x: 10, y: 60, width: 80, height: 30 } })
+        );
+        insertEntry(inserted, state);
+        assert.equal(state.currentIndex, 0);
     });
 });

@@ -268,12 +268,17 @@ function updateDebugHud(state: SpatialNavState): void {
 }
 
 function getElementLabelText(element: HTMLElement): string {
-    const ariaLabel = element.getAttribute('aria-label')?.trim();
+    // Every attribute source is capped BEFORE use, not just after: this debug
+    // path still runs on low-power hardware, and multi-megabyte attribute
+    // strings are attacker-controlled input.
+    const ATTR_TEXT_MAX = 256;
+
+    const ariaLabel = element.getAttribute('aria-label')?.slice(0, ATTR_TEXT_MAX).trim();
     if (ariaLabel) return ariaLabel;
 
     const ariaLabelledBy = element.getAttribute('aria-labelledby')?.trim();
     if (ariaLabelledBy) {
-        const ids = ariaLabelledBy.slice(0, 512).split(/\s+/).filter(Boolean);
+        const ids = ariaLabelledBy.slice(0, 512).split(/\s+/).filter(Boolean).slice(0, 8);
         for (const id of ids) {
             const labelEl = document.getElementById(id);
             // Bounded extraction even though this path is debug-gated: debug
@@ -286,16 +291,16 @@ function getElementLabelText(element: HTMLElement): string {
         }
     }
 
-    const title = element.getAttribute('title')?.trim();
+    const title = element.getAttribute('title')?.slice(0, ATTR_TEXT_MAX).trim();
     if (title) return title;
 
-    const alt = element.getAttribute('alt')?.trim();
+    const alt = element.getAttribute('alt')?.slice(0, ATTR_TEXT_MAX).trim();
     if (alt) return alt;
 
     const text = getBoundedTextContent(element, 256, 64).replace(/\s+/g, ' ').trim();
     if (text) return text;
 
-    const role = element.getAttribute('role')?.trim();
+    const role = element.getAttribute('role')?.slice(0, 64).trim();
     if (role) return role;
 
     return element.tagName.toLowerCase();

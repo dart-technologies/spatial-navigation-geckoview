@@ -15,7 +15,13 @@ import {
 import { syncIntersectionObserver, observeNewElement, unobserveElement } from './intersection';
 import { createLogger, debugLog, warnThrottled } from './logger';
 import { isCurrentInstall } from './installation';
-import { walkElementsBounded, MAX_SCAN_NODES, getShadowAwareParent, getBoundedTextContent } from './dom-walk';
+import {
+    walkElementsBounded,
+    walkComposedElementsBounded,
+    MAX_SCAN_NODES,
+    getShadowAwareParent,
+    getBoundedTextContent,
+} from './dom-walk';
 import type { SpatialNavConfig } from '../core/config';
 import type { SpatialNavState, FocusableEntry } from '../core/state';
 
@@ -134,7 +140,8 @@ function findFocusablesDeep(
     budget: { nodes: number } = { nodes: MAX_SCAN_NODES },
     shadowDepth = 0,
     membership: Map<Element, HTMLElement | null> | null = null,
-    inheritedContainer: HTMLElement | null = null
+    inheritedContainer: HTMLElement | null = null,
+    modals: Element[] = []
 ): HTMLElement[] {
     const results: HTMLElement[] = [];
 
@@ -172,6 +179,7 @@ function findFocusablesDeep(
     // the same budget.
     try {
         walkElementsBounded(root as Element | Document, budget, (element, depth) => {
+            if (isModalDialog(element)) modals.push(element);
             const innermost = tracker ? tracker.visit(element as HTMLElement, depth) : null;
             if (!seen.has(element) && element.matches(focusableSelector)) {
                 seen.add(element);
@@ -200,7 +208,8 @@ function findFocusablesDeep(
                     budget,
                     shadowDepth + 1,
                     membership,
-                    innermost
+                    innermost,
+                    modals
                 );
                 // Do not use `results.push(...shadowResults)`: the scan budget
                 // permits enough matches for spread arguments to hit engine
@@ -677,17 +686,60 @@ function hasInertAncestor(el: Element): boolean {
 }
 
 /**
- * The currently-open modal <dialog>, or null. `:modal` is the only reliable
- * signal for showModal()-created implicit inertness; unsupported engines or
- * invalid-selector failures degrade to null (no modal filtering) rather than
- * throwing out of every scan.
+ * Is this element a currently-modal <dialog>? `:modal` is the only reliable
+ * signal for showModal()-created implicit inertness; engines without the
+ * pseudo-class degrade to false (no modal filtering) rather than throwing.
+ */
+function isModalDialog(el: Element): boolean {
+    if (el.tagName !== 'DIALOG') return false;
+    try {
+        return el.matches(':modal');
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * Pick the effective modal dialog from all currently-open modals. Platforms
+ * do not expose the top-layer stack, so when several modal dialogs are open
+ * simultaneously the LAST in document/composed order is the heuristic — later
+ * dialogs are overwhelmingly appended later and opened later. The residual
+ * (pathological reordering of stacked modals) is documented in SECURITY.md;
+ * single-modal pages — the overwhelming case — are exact.
+ */
+function topmostModal(modals: Element[]): Element | null {
+    return modals.length > 0 ? modals[modals.length - 1]! : null;
+}
+
+/**
+ * Light+shadow modal discovery for the incremental paths. The full scan does
+ * NOT use this — it collects dialogs from its own walked node array instead,
+ * at zero extra DOM cost and with exactly the scan's shadow-traversal policy.
+ * This bounded composed walk exists because document.querySelector never
+ * pierces shadow roots, where overlay frameworks sometimes host dialogs.
+ * Missing a deeper-than-budget shadow modal degrades to pre-modal-filtering
+ * behavior (candidates remain) — never to wrongful exclusion.
  */
 function findOpenModalDialog(doc: Document): Element | null {
     try {
-        return doc.querySelector('dialog:modal');
+        // Fast path: light-DOM-only documents pay two cheap selector passes
+        // (querySelectorAll on a pseudo the engine answers natively).
+        const light = doc.querySelectorAll('dialog:modal');
+        if (light.length > 0) {
+            return light[light.length - 1]!;
+        }
     } catch {
-        return null;
+        return null; // no :modal support — no filtering anywhere
     }
+    const modals: Element[] = [];
+    try {
+        walkComposedElementsBounded(doc.documentElement, { nodes: MAX_SCAN_NODES }, (el) => {
+            if (isModalDialog(el)) modals.push(el);
+        });
+    } catch {
+        // walker failures degrade to no filtering
+    }
+    return topmostModal(modals);
 }
 
 /**
@@ -820,6 +872,7 @@ export function refreshFocusables(state: SpatialNavState): void {
     // ancestor walk-ups.
     let nodes: HTMLElement[];
     const groupContainers: HTMLElement[] = [];
+    const scanModals: Element[] = [];
     const membership: Map<Element, HTMLElement | null> | null = focusGroupsEnabled ? new Map() : null;
     if (config.traverseShadowDom) {
         nodes = findFocusablesDeep(
@@ -830,7 +883,9 @@ export function refreshFocusables(state: SpatialNavState): void {
             undefined,
             undefined,
             0,
-            membership
+            membership,
+            undefined,
+            scanModals
         );
         debugLog(log, `shadow DOM traversal found ${nodes.length} focusables`);
     } else {
@@ -840,6 +895,7 @@ export function refreshFocusables(state: SpatialNavState): void {
         const collected: HTMLElement[] = [];
         const tracker = membership ? new GroupScanTracker(null, membership, groupContainers) : null;
         walkElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el, depth) => {
+            if (isModalDialog(el)) scanModals.push(el);
             const innermost = tracker ? tracker.visit(el as HTMLElement, depth) : null;
             if (el.matches(focusableSelector)) {
                 collected.push(el as HTMLElement);
@@ -947,7 +1003,10 @@ export function refreshFocusables(state: SpatialNavState): void {
         }
     }
 
-    const scanModalDialog = findOpenModalDialog(document);
+    // Modal discovery rode the scan walk itself (visitor-collected): zero
+    // extra DOM cost and exactly the scan's shadow-traversal policy. The
+    // eligibility loop must see the complete modal set, resolved here.
+    const scanModalDialog = topmostModal(scanModals);
     for (let i = 0; i < nodes.length; i++) {
         const el = nodes[i];
         if (!el) continue;
@@ -1125,7 +1184,7 @@ export function focusInitialElement(force: boolean, state: SpatialNavState): boo
  * @param el - Element to insert
  * @param state - Global state object
  */
-export function insertEntry(el: Element, state: SpatialNavState): void {
+export function insertEntry(el: Element, state: SpatialNavState, modalDialog?: Element | null): void {
     if (!el || typeof (el as HTMLElement).getBoundingClientRect !== 'function') {
         return;
     }
@@ -1139,7 +1198,13 @@ export function insertEntry(el: Element, state: SpatialNavState): void {
         return;
     }
 
-    const entry = buildEligibleFocusableEntry(el, state, findOpenModalDialog(document));
+    // undefined = caller did not batch-hoist discovery (direct external callers);
+    // null is a meaningful batch result (no modal open) and must NOT recompute.
+    const entry = buildEligibleFocusableEntry(
+        el,
+        state,
+        modalDialog === undefined ? findOpenModalDialog(document) : modalDialog
+    );
     if (!entry) {
         return;
     }
@@ -1181,6 +1246,13 @@ export function insertEntry(el: Element, state: SpatialNavState): void {
     state.focusables.splice(insertAt, 0, entry);
     state.focusableElements.splice(insertAt, 0, el as HTMLElement);
     state.focusableEntryByElement.set(el, entry);
+    // The splice shifts every entry at/after insertAt one position up. If the
+    // focused element sat at or past the insertion point, currentIndex must
+    // shift with it — otherwise it silently points at the inserted element
+    // (removeEntry already maintains the mirror-image invariant).
+    if (state.currentIndex >= insertAt) {
+        state.currentIndex += 1;
+    }
 
     // Re-index all entries
     state.focusables.forEach((e, i) => (e.index = i));
@@ -1250,6 +1322,10 @@ export function refreshAttributes(state: SpatialNavState, mutationList: Mutation
         // membership, directional caches keyed to the prior entries are not.
         invalidatePrecomputedTargets(state);
     }
+    // Modal discovery is batch-hoisted: per-mutation re-evaluation multiplied
+    // the bounded shadow-piercing search by the mutation count — an aggregate
+    // amplification the shared-budget rules exist to prevent.
+    const flushModalDialog = findOpenModalDialog(document);
     for (const mutation of mutationList) {
         if (mutation.type === 'attributes') {
             const el = mutation.target as Element;
@@ -1262,13 +1338,12 @@ export function refreshAttributes(state: SpatialNavState, mutationList: Mutation
             if (matchesSelector) {
                 // Reuse the exact full-scan visibility/disabled/geometry logic,
                 // including inherited aria-hidden and minElementSize.
-                isFocusableNow =
-                    buildEligibleFocusableEntry(el, state, findOpenModalDialog(document)) !== null;
+                isFocusableNow = buildEligibleFocusableEntry(el, state, flushModalDialog) !== null;
             }
 
             if (idx === -1 && isFocusableNow) {
                 // Element became focusable
-                insertEntry(el, state);
+                insertEntry(el, state, flushModalDialog);
             } else if (idx !== -1 && !isFocusableNow) {
                 // Element no longer focusable (hidden, disabled, or removed from DOM)
                 removeEntry(idx, state);

@@ -1975,12 +1975,16 @@ body *:focus, body *:focus-visible {
         hud.style.display = 'block';
     }
     function getElementLabelText(element) {
-        const ariaLabel = element.getAttribute('aria-label')?.trim();
+        // Every attribute source is capped BEFORE use, not just after: this debug
+        // path still runs on low-power hardware, and multi-megabyte attribute
+        // strings are attacker-controlled input.
+        const ATTR_TEXT_MAX = 256;
+        const ariaLabel = element.getAttribute('aria-label')?.slice(0, ATTR_TEXT_MAX).trim();
         if (ariaLabel)
             return ariaLabel;
         const ariaLabelledBy = element.getAttribute('aria-labelledby')?.trim();
         if (ariaLabelledBy) {
-            const ids = ariaLabelledBy.slice(0, 512).split(/\s+/).filter(Boolean);
+            const ids = ariaLabelledBy.slice(0, 512).split(/\s+/).filter(Boolean).slice(0, 8);
             for (const id of ids) {
                 const labelEl = document.getElementById(id);
                 // Bounded extraction even though this path is debug-gated: debug
@@ -1994,16 +1998,16 @@ body *:focus, body *:focus-visible {
                     return text;
             }
         }
-        const title = element.getAttribute('title')?.trim();
+        const title = element.getAttribute('title')?.slice(0, ATTR_TEXT_MAX).trim();
         if (title)
             return title;
-        const alt = element.getAttribute('alt')?.trim();
+        const alt = element.getAttribute('alt')?.slice(0, ATTR_TEXT_MAX).trim();
         if (alt)
             return alt;
         const text = getBoundedTextContent(element, 256, 64).replace(/\s+/g, ' ').trim();
         if (text)
             return text;
-        const role = element.getAttribute('role')?.trim();
+        const role = element.getAttribute('role')?.slice(0, 64).trim();
         if (role)
             return role;
         return element.tagName.toLowerCase();
@@ -4155,7 +4159,7 @@ body *:focus, body *:focus-visible {
      * @param seen - Set of already-found elements (for deduplication)
      * @returns Array of focusable elements
      */
-    function findFocusablesDeep(root, config, groupContainers = [], visited = new Set(), seen = new Set(), budget = { nodes: MAX_SCAN_NODES }, shadowDepth = 0, membership = null, inheritedContainer = null) {
+    function findFocusablesDeep(root, config, groupContainers = [], visited = new Set(), seen = new Set(), budget = { nodes: MAX_SCAN_NODES }, shadowDepth = 0, membership = null, inheritedContainer = null, modals = []) {
         const results = [];
         // Prevent infinite loops with circular shadow DOM references
         if (visited.has(root)) {
@@ -4183,6 +4187,8 @@ body *:focus, body *:focus-visible {
         // the same budget.
         try {
             walkElementsBounded(root, budget, (element, depth) => {
+                if (isModalDialog(element))
+                    modals.push(element);
                 const innermost = tracker ? tracker.visit(element, depth) : null;
                 if (!seen.has(element) && element.matches(focusableSelector)) {
                     seen.add(element);
@@ -4200,7 +4206,7 @@ body *:focus, body *:focus-visible {
                 // up front — exactly what this bounded walk exists to avoid.
                 const host = element;
                 if (host.shadowRoot && !visited.has(host.shadowRoot)) {
-                    const shadowResults = findFocusablesDeep(host.shadowRoot, config, groupContainers, visited, seen, budget, shadowDepth + 1, membership, innermost);
+                    const shadowResults = findFocusablesDeep(host.shadowRoot, config, groupContainers, visited, seen, budget, shadowDepth + 1, membership, innermost, modals);
                     // Do not use `results.push(...shadowResults)`: the scan budget
                     // permits enough matches for spread arguments to hit engine
                     // argument-count limits on hostile pages. A plain loop keeps
@@ -4635,18 +4641,63 @@ body *:focus, body *:focus-visible {
         return current !== null;
     }
     /**
-     * The currently-open modal <dialog>, or null. `:modal` is the only reliable
-     * signal for showModal()-created implicit inertness; unsupported engines or
-     * invalid-selector failures degrade to null (no modal filtering) rather than
-     * throwing out of every scan.
+     * Is this element a currently-modal <dialog>? `:modal` is the only reliable
+     * signal for showModal()-created implicit inertness; engines without the
+     * pseudo-class degrade to false (no modal filtering) rather than throwing.
+     */
+    function isModalDialog(el) {
+        if (el.tagName !== 'DIALOG')
+            return false;
+        try {
+            return el.matches(':modal');
+        }
+        catch {
+            return false;
+        }
+    }
+    /**
+     * Pick the effective modal dialog from all currently-open modals. Platforms
+     * do not expose the top-layer stack, so when several modal dialogs are open
+     * simultaneously the LAST in document/composed order is the heuristic — later
+     * dialogs are overwhelmingly appended later and opened later. The residual
+     * (pathological reordering of stacked modals) is documented in SECURITY.md;
+     * single-modal pages — the overwhelming case — are exact.
+     */
+    function topmostModal(modals) {
+        return modals.length > 0 ? modals[modals.length - 1] : null;
+    }
+    /**
+     * Light+shadow modal discovery for the incremental paths. The full scan does
+     * NOT use this — it collects dialogs from its own walked node array instead,
+     * at zero extra DOM cost and with exactly the scan's shadow-traversal policy.
+     * This bounded composed walk exists because document.querySelector never
+     * pierces shadow roots, where overlay frameworks sometimes host dialogs.
+     * Missing a deeper-than-budget shadow modal degrades to pre-modal-filtering
+     * behavior (candidates remain) — never to wrongful exclusion.
      */
     function findOpenModalDialog(doc) {
         try {
-            return doc.querySelector('dialog:modal');
+            // Fast path: light-DOM-only documents pay two cheap selector passes
+            // (querySelectorAll on a pseudo the engine answers natively).
+            const light = doc.querySelectorAll('dialog:modal');
+            if (light.length > 0) {
+                return light[light.length - 1];
+            }
         }
         catch {
-            return null;
+            return null; // no :modal support — no filtering anywhere
         }
+        const modals = [];
+        try {
+            walkComposedElementsBounded(doc.documentElement, { nodes: MAX_SCAN_NODES }, (el) => {
+                if (isModalDialog(el))
+                    modals.push(el);
+            });
+        }
+        catch {
+            // walker failures degrade to no filtering
+        }
+        return topmostModal(modals);
     }
     /**
      * Bounded composed containment: is `el` within `root`'s composed subtree?
@@ -4767,9 +4818,10 @@ body *:focus, body *:focus-visible {
         // ancestor walk-ups.
         let nodes;
         const groupContainers = [];
+        const scanModals = [];
         const membership = focusGroupsEnabled ? new Map() : null;
         if (config.traverseShadowDom) {
-            nodes = findFocusablesDeep(document, config, groupContainers, undefined, undefined, undefined, 0, membership);
+            nodes = findFocusablesDeep(document, config, groupContainers, undefined, undefined, undefined, 0, membership, undefined, scanModals);
             debugLog(log$c, `shadow DOM traversal found ${nodes.length} focusables`);
         }
         else {
@@ -4779,6 +4831,8 @@ body *:focus, body *:focus-visible {
             const collected = [];
             const tracker = membership ? new GroupScanTracker(null, membership, groupContainers) : null;
             walkElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el, depth) => {
+                if (isModalDialog(el))
+                    scanModals.push(el);
                 const innermost = tracker ? tracker.visit(el, depth) : null;
                 if (el.matches(focusableSelector)) {
                     collected.push(el);
@@ -4869,7 +4923,10 @@ body *:focus, body *:focus-visible {
                 discoverFocusGroup(el);
             }
         }
-        const scanModalDialog = findOpenModalDialog(document);
+        // Modal discovery rode the scan walk itself (visitor-collected): zero
+        // extra DOM cost and exactly the scan's shadow-traversal policy. The
+        // eligibility loop must see the complete modal set, resolved here.
+        const scanModalDialog = topmostModal(scanModals);
         for (let i = 0; i < nodes.length; i++) {
             const el = nodes[i];
             if (!el)
@@ -5020,7 +5077,7 @@ body *:focus, body *:focus-visible {
      * @param el - Element to insert
      * @param state - Global state object
      */
-    function insertEntry(el, state) {
+    function insertEntry(el, state, modalDialog) {
         if (!el || typeof el.getBoundingClientRect !== 'function') {
             return;
         }
@@ -5028,7 +5085,9 @@ body *:focus, body *:focus-visible {
             warnThrottled(log$c, 'incremental-focusable-cap', 10000, `focusable cap ${MAX_FOCUSABLE_NODES} reached; incremental insert skipped`);
             return;
         }
-        const entry = buildEligibleFocusableEntry(el, state, findOpenModalDialog(document));
+        // undefined = caller did not batch-hoist discovery (direct external callers);
+        // null is a meaningful batch result (no modal open) and must NOT recompute.
+        const entry = buildEligibleFocusableEntry(el, state, modalDialog === undefined ? findOpenModalDialog(document) : modalDialog);
         if (!entry) {
             return;
         }
@@ -5069,6 +5128,13 @@ body *:focus, body *:focus-visible {
         state.focusables.splice(insertAt, 0, entry);
         state.focusableElements.splice(insertAt, 0, el);
         state.focusableEntryByElement.set(el, entry);
+        // The splice shifts every entry at/after insertAt one position up. If the
+        // focused element sat at or past the insertion point, currentIndex must
+        // shift with it — otherwise it silently points at the inserted element
+        // (removeEntry already maintains the mirror-image invariant).
+        if (state.currentIndex >= insertAt) {
+            state.currentIndex += 1;
+        }
         // Re-index all entries
         state.focusables.forEach((e, i) => (e.index = i));
         state.focusableCount = state.focusables.length;
@@ -5131,6 +5197,10 @@ body *:focus, body *:focus-visible {
             // membership, directional caches keyed to the prior entries are not.
             invalidatePrecomputedTargets(state);
         }
+        // Modal discovery is batch-hoisted: per-mutation re-evaluation multiplied
+        // the bounded shadow-piercing search by the mutation count — an aggregate
+        // amplification the shared-budget rules exist to prevent.
+        const flushModalDialog = findOpenModalDialog(document);
         for (const mutation of mutationList) {
             if (mutation.type === 'attributes') {
                 const el = mutation.target;
@@ -5142,11 +5212,11 @@ body *:focus, body *:focus-visible {
                     // Reuse the exact full-scan visibility/disabled/geometry logic,
                     // including inherited aria-hidden and minElementSize.
                     isFocusableNow =
-                        buildEligibleFocusableEntry(el, state, findOpenModalDialog(document)) !== null;
+                        buildEligibleFocusableEntry(el, state, flushModalDialog) !== null;
                 }
                 if (idx === -1 && isFocusableNow) {
                     // Element became focusable
-                    insertEntry(el, state);
+                    insertEntry(el, state, flushModalDialog);
                 }
                 else if (idx !== -1 && !isFocusableNow) {
                     // Element no longer focusable (hidden, disabled, or removed from DOM)
@@ -5591,6 +5661,11 @@ body *:focus, body *:focus-visible {
         // wrapper changes the eligibility of every focusable inside, exactly like
         // aria-hidden — it must both be observed and force a full refresh.
         'inert',
+        // open: <dialog> showModal()/close() lifecycle — a modal dialog inverts
+        // the implicit-inertness of the entire background, so open/close must
+        // rescan just like inert/aria-hidden flips. (<details open> is likewise
+        // visibility-affecting for its content.)
+        'open',
         'tabindex',
         'contenteditable',
         'href',
@@ -5819,8 +5894,17 @@ body *:focus, body *:focus-visible {
                     if (m.type === 'childList')
                         return true;
                     if (m.type === 'attributes') {
+                        if (m.internal)
+                            return false;
                         return (m.attributeName === 'aria-hidden' ||
                             m.attributeName === 'inert' ||
+                            m.attributeName === 'open' ||
+                            // disabled is ancestor-inherited through <fieldset>: a
+                            // toggle on the fieldset changes every descendant
+                            // control's eligibility, which the per-target incremental
+                            // path cannot see. (The same mutation on a leaf control
+                            // over-triggers a full scan — bounded and rare.)
+                            m.attributeName === 'disabled' ||
                             m.attributeName === 'hidden' ||
                             m.attributeName === 'style' ||
                             m.attributeName === 'class' ||
@@ -5992,9 +6076,7 @@ body *:focus, body *:focus-visible {
                     return mutation.addedNodes.length > 0 || mutation.removedNodes.length > 0;
                 }
                 if (mutation.type === 'attributes') {
-                    if (!RELEVANT_ATTRIBUTES.includes(mutation.attributeName || ''))
-                        return false;
-                    return !isInternalAttributeMutation(mutation.target, mutation.attributeName);
+                    return RELEVANT_ATTRIBUTES.includes(mutation.attributeName || '');
                 }
                 return false;
             })
@@ -6007,6 +6089,7 @@ body *:focus, body *:focus-visible {
                         type: 'attributes',
                         target: mutation.target,
                         attributeName: mutation.attributeName,
+                        internal: isInternalAttributeMutation(mutation.target, mutation.attributeName),
                     };
                 }
                 return { type: 'childList', target: null, attributeName: null };

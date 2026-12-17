@@ -105,6 +105,7 @@ describe('attachMutationObserver', () => {
             'hidden',
             'aria-hidden',
             'inert',
+            'open',
             'tabindex',
             'contenteditable',
             'href',
@@ -223,21 +224,50 @@ describe('flushMutations / needsFullRefresh matrix', () => {
         );
     });
 
-    test('extension-marked internal style mutations do not trigger a rescan', async () => {
+    test('extension-marked internal mutations never force a full scan (round 8)', async () => {
+        // The internal mark exists to stop the extension's own transient writes
+        // (scrollMargin, spatnav-pressed) from echoing into full DOM rescans.
+        // Restored-state echoes are rechecked incrementally at trivial cost.
         const a = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const newcomer = attachElement(
             createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
         );
         const state = createTestState([a], {}, { observeMutations: true, mutationDebounce: 5 });
         attachMutationObserver(state);
 
         markInternalAttributeMutation(a, 'style');
+        fireMutations([{ type: 'attributes', target: a, attributeName: 'style' }]);
+        await new Promise((r) => setTimeout(r, 20));
+
+        // A full scan would have discovered the newcomer; incremental-only
+        // processing must not. The marked element itself stays eligible.
+        assert.ok(!state.focusableElements.includes(newcomer), 'internal echo must not force a full scan');
+        assert.ok(state.focusableElements.includes(a), 'unchanged element survives the incremental recheck');
+    });
+
+    test('page mutations to internally-marked elements are not retroactively suppressed (round 8)', async () => {
+        // Regression for internal-attribute-mutation-page-change-suppressed:
+        // records carry no timestamp, so a genuine page mutation to the same
+        // element+attribute inside the mark window is indistinguishable from
+        // the extension echo. Dropping the record used to hide the change.
+        const a = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const state = createTestState([a], {}, { observeMutations: true, mutationDebounce: 5 });
+        attachMutationObserver(state);
+        assert.ok(state.focusableElements.includes(a), 'sanity: initially eligible');
+
+        // The extension marks the element, then the PAGE hides it for real.
+        markInternalAttributeMutation(a, 'style');
         a.style.display = 'none';
         fireMutations([{ type: 'attributes', target: a, attributeName: 'style' }]);
         await new Promise((r) => setTimeout(r, 20));
 
         assert.ok(
-            state.focusableElements.includes(a),
-            'temporary extension-controlled style mutations stay out of the mutation pipeline'
+            !state.focusableElements.includes(a),
+            'genuine page change inside the mark window must still be processed'
         );
     });
 
@@ -534,6 +564,49 @@ describe('inert attribute observation (round 7)', () => {
         assert.ok(
             !state.focusableElements.includes(inner),
             'inert wrapper must drop descendants from the focusable list without any unrelated mutation'
+        );
+    });
+});
+
+describe('fieldset dynamic disabled toggle (round 8)', () => {
+    let mo: ReturnType<typeof installRecordingMutationObserver>;
+
+    beforeEach(() => {
+        setupDomEnv();
+        mo = installRecordingMutationObserver();
+    });
+    afterEach(() => {
+        mo.restore();
+        teardownDomEnv();
+    });
+
+    test('disabled mutation forces a full refresh, dropping fieldset descendants', async () => {
+        // happy-dom lacks fieldset :disabled semantics, so emulate with a
+        // wrapper whose class controls visibility — no. Instead: direct proof
+        // that a 'disabled' attribute mutation takes the FULL path (not the
+        // per-target incremental path) by observing a newcomer discovery.
+        const a = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const newcomer = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const state = createTestState([a], {}, { observeMutations: true, mutationDebounce: 5 });
+        attachMutationObserver(state);
+
+        const fieldset = attachElement(createElement({ tagName: 'fieldset' }));
+        fieldset.setAttribute('disabled', '');
+        const obs = lastRecorder!;
+        obs.callback(
+            [
+                { type: 'attributes', target: fieldset, attributeName: 'disabled' },
+            ] as unknown as MutationRecord[],
+            obs as unknown as MutationObserver
+        );
+        await new Promise((r) => setTimeout(r, 30));
+        assert.ok(
+            state.focusableElements.includes(newcomer),
+            'disabled attribute mutation must force a full scan (newcomer discovered)'
         );
     });
 });

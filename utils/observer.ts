@@ -25,6 +25,11 @@ const RELEVANT_ATTRIBUTES = [
     // wrapper changes the eligibility of every focusable inside, exactly like
     // aria-hidden — it must both be observed and force a full refresh.
     'inert',
+    // open: <dialog> showModal()/close() lifecycle — a modal dialog inverts
+    // the implicit-inertness of the entire background, so open/close must
+    // rescan just like inert/aria-hidden flips. (<details open> is likewise
+    // visibility-affecting for its content.)
+    'open',
     'tabindex',
     'contenteditable',
     'href',
@@ -46,6 +51,15 @@ type BufferedMutation = {
     type: 'childList' | 'attributes';
     target: Node | null;
     attributeName: string | null;
+    /**
+     * The extension marked this element+attribute as its own write. Records
+     * carry no timestamp, so a page mutation to the same element+attribute in
+     * the same window is indistinguishable — dropping the record entirely used
+     * to retroactively suppress genuine page changes. Instead such records are
+     * processed as incremental-only: they never force a full scan, but they DO
+     * get the targeted eligibility recheck, which is correct for both cases.
+     */
+    internal?: boolean;
 };
 
 const mutationBuffer: BufferedMutation[] = [];
@@ -272,9 +286,17 @@ function flushMutations(state: SpatialNavState): void {
             bufferedMutations.some((m) => {
                 if (m.type === 'childList') return true;
                 if (m.type === 'attributes') {
+                    if (m.internal) return false;
                     return (
                         m.attributeName === 'aria-hidden' ||
                         m.attributeName === 'inert' ||
+                        m.attributeName === 'open' ||
+                        // disabled is ancestor-inherited through <fieldset>: a
+                        // toggle on the fieldset changes every descendant
+                        // control's eligibility, which the per-target incremental
+                        // path cannot see. (The same mutation on a leaf control
+                        // over-triggers a full scan — bounded and rare.)
+                        m.attributeName === 'disabled' ||
                         m.attributeName === 'hidden' ||
                         m.attributeName === 'style' ||
                         m.attributeName === 'class' ||
@@ -452,8 +474,7 @@ export function attachMutationObserver(state: SpatialNavState): void {
                     return mutation.addedNodes.length > 0 || mutation.removedNodes.length > 0;
                 }
                 if (mutation.type === 'attributes') {
-                    if (!RELEVANT_ATTRIBUTES.includes(mutation.attributeName || '')) return false;
-                    return !isInternalAttributeMutation(mutation.target as Element, mutation.attributeName);
+                    return RELEVANT_ATTRIBUTES.includes(mutation.attributeName || '');
                 }
                 return false;
             })
@@ -466,6 +487,10 @@ export function attachMutationObserver(state: SpatialNavState): void {
                         type: 'attributes',
                         target: mutation.target,
                         attributeName: mutation.attributeName,
+                        internal: isInternalAttributeMutation(
+                            mutation.target as Element,
+                            mutation.attributeName
+                        ),
                     };
                 }
                 return { type: 'childList', target: null, attributeName: null };
