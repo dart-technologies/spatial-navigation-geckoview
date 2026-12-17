@@ -89,6 +89,17 @@
             </div>
         </section>
 
+        <section>
+            <h2>Disabled fieldset (inner button cannot receive focus)</h2>
+            <div class="row">
+                <button data-id="fs-before">FS Before</button>
+                <fieldset disabled style="display: contents; border: none">
+                    <button data-id="fs-inside">FS Inside</button>
+                </fieldset>
+                <button data-id="fs-after">FS After</button>
+            </div>
+        </section>
+
         <div id="last-activated" data-activated="(none)"></div>
 
         <script src="./spatial-navigation.js"></script>

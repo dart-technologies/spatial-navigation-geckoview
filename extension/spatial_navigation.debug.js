@@ -1021,7 +1021,14 @@ var SpatialNavigation = (function (exports) {
      */
     function walkElementsBounded(root, budget, visit) {
         const pending = [];
+        // Parallel depth stack for `pending` — each pushed sibling sits at the
+        // depth of the node it follows, so exact pre-order depth can be restored
+        // when the walk ascends. Depth 1 is a direct child of `root`. Visitors
+        // that resolve ancestor-dependent state (e.g. focus-group membership)
+        // need exact depth to know which enclosing scopes close at each step.
+        const pendingDepths = [];
         let node = root.firstElementChild;
+        let depth = 1;
         while (node) {
             if (budget.nodes <= 0) {
                 warnThrottled(log$g, 'dom-scan-node-budget', 10000, 'DOM scan hit node budget; truncating');
@@ -1030,11 +1037,20 @@ var SpatialNavigation = (function (exports) {
             budget.nodes--;
             // A visitor may stop the entire scan by returning exactly false. Any
             // other value (including undefined) preserves the historical walk.
-            if (visit(node) === false)
+            if (visit(node, depth) === false)
                 break;
-            if (node.nextElementSibling)
+            if (node.nextElementSibling) {
                 pending.push(node.nextElementSibling);
-            node = node.firstElementChild ?? pending.pop() ?? null;
+                pendingDepths.push(depth);
+            }
+            if (node.firstElementChild) {
+                node = node.firstElementChild;
+                depth++;
+            }
+            else {
+                node = pending.pop() ?? null;
+                depth = pendingDepths.pop() ?? 0;
+            }
         }
     }
     /**
@@ -1562,6 +1578,20 @@ var SpatialNavigation = (function (exports) {
      * import cycles back into the navigation layer.
      */
     const HANDLER_ID_ATTR = 'data-spatnav-handler-id';
+    /**
+     * Per-world memory of whether this JavaScript world has ever observed an
+     * installation stamp. Isolated content-script worlds cannot coordinate through
+     * window/module state, but each world gets its own copy of this module — so
+     * this flag is correctly per-world in production. It distinguishes "never
+     * stamped" (library consumers, unit fixtures — no competing world exists)
+     * from "a stamp existed and is now gone". The latter is page tampering or a
+     * document swap: a hostile page could otherwise delete the DOM stamp to
+     * revive every stale isolated-world handler at once, defeating the exact-
+     * match guard. Failing closed is safe because the page can only degrade its
+     * own navigation, and the current installation's pageshow repair path
+     * re-stamps the document on the next genuine lifecycle event.
+     */
+    let stampEverObserved = false;
     /** Returns true when `handlerId` is still the active DOM-stamped installation. */
     function isCurrentInstall(handlerId) {
         // Zero means the state never participated in stamped content-script
@@ -1572,12 +1602,17 @@ var SpatialNavigation = (function (exports) {
             return true;
         try {
             const stamped = document.documentElement.getAttribute(HANDLER_ID_ATTR);
-            // Library consumers and most unit fixtures never stamp an installation.
-            // Treat an absent stamp as no competing content-script world rather than
-            // disabling all observers; once a stamp exists, exact matching is required.
-            if (stamped === null)
-                return true;
-            return String(handlerId) === stamped;
+            if (stamped !== null) {
+                stampEverObserved = true;
+                return String(handlerId) === stamped;
+            }
+            // Absent stamp. Library consumers and most unit fixtures never stamp
+            // an installation, so an absent stamp with no observed history means
+            // no competing content-script world rather than disabled observers.
+            // Once this world has observed any stamp, its disappearance means the
+            // page removed it — exact matching can never re-validate, so fail
+            // closed and keep every stamped world inert.
+            return !stampEverObserved;
         }
         catch {
             return false;
@@ -3178,12 +3213,21 @@ body *:focus, body *:focus-visible {
     }
     /**
      * Find the nearest focus group container for an element.
+     *
+     * Used only for incremental (mutation-observer) insertion: full scans resolve
+     * membership exactly at scan time via depth-aware container tracking in
+     * utils/dom, with no depth limit. The ancestor walk here is capped because a
+     * burst of mutation insertions is unbounded in depth — but only one walk is
+     * ever performed per inserted element, so 256 trivial parent hops is trivial
+     * cost, and real-world component trees rarely exceed ~30 deep. Elements nested
+     * deeper than the cap on mutation-insertion-only paths resolve ungrouped until
+     * the next full scan; accepting that residual is inherent to ANY cap, and the
+     * alternative (an unbounded walk) lets a hostile deep DOM multiply insertion
+     * cost without limit.
      */
     function findFocusGroupContainer(element) {
         let current = element;
-        // Cap ancestor walks. A very deeply nested hostile DOM otherwise turns
-        // group discovery into O(focusables × depth) work on every refresh.
-        const MAX_ANCESTORS = 64;
+        const MAX_ANCESTORS = 256;
         for (let depth = 0; current && current !== document.body && depth < MAX_ANCESTORS; depth++) {
             if (current.hasAttribute('data-focus-group')) {
                 return current;
@@ -3341,6 +3385,66 @@ body *:focus, body *:focus-visible {
     /** Maximum focus-group containers instantiated per refresh. Bounds FocusGroup allocation and hierarchy sorting on hostile pages. */
     const MAX_FOCUS_GROUP_CONTAINERS = 512;
     /**
+     * Resolves focus-group membership during a depth-aware pre-order scan.
+     *
+     * Finding each focusable element's group by walking UP the ancestor chain is
+     * O(focusables × depth) per refresh and needs a depth cap that fails open:
+     * members deeper than the cap silently become ungrouped, dropping
+     * boundary/enter semantics exactly where containment matters. A pre-order scan
+     * already visits ancestors before descendants, so membership is instead
+     * resolved exactly at scan time by tracking which containers are open at each
+     * depth — O(1) amortized per element, correct at ANY nesting depth, and
+     * cheaper than even one walk-up in the common case.
+     *
+     * One tracker instance per walk (light tree or shadow root); instances share
+     * the membership map across the whole scan. The container open at a shadow
+     * host is inherited into the shadow walk as a never-closed seed entry,
+     * matching the composed-tree semantics of getShadowAwareParent.
+     */
+    class GroupScanTracker {
+        constructor(inheritedContainer, membership, groupContainers) {
+            this.membership = membership;
+            this.groupContainers = groupContainers;
+            this.stack = [];
+            if (inheritedContainer) {
+                // Depth 0 is shallower than any scanned element (depths start at
+                // 1), so the pop rule never closes the inherited host container.
+                this.stack.push({ depth: 0, el: inheritedContainer });
+            }
+        }
+        /**
+         * Visit one scanned element at exact pre-order depth. Records membership
+         * for focusable candidates and returns the innermost open container for
+         * the element (itself when it carries data-focus-group), matching what an
+         * unbounded ancestor walk-up would find.
+         */
+        visit(element, depth) {
+            const stack = this.stack;
+            while (stack.length > 0) {
+                const top = stack[stack.length - 1];
+                if (!top || top.depth < depth)
+                    break;
+                stack.pop();
+            }
+            let innermost = null;
+            const top = stack[stack.length - 1];
+            if (top)
+                innermost = top.el;
+            if (element.hasAttribute('data-focus-group')) {
+                if (this.groupContainers && this.groupContainers.length < MAX_FOCUS_GROUP_CONTAINERS) {
+                    this.groupContainers.push(element);
+                }
+                stack.push({ depth, el: element });
+                innermost = element;
+            }
+            return innermost;
+        }
+        /** Record scan-time group membership for a focusable candidate. */
+        record(element, container) {
+            this.membership.set(element, container);
+        }
+    }
+    /**
      * Find focusable elements including those in Shadow DOM.
      * Recursively traverses shadow roots; slotted light-DOM content needs no special
      * handling — it is the host's light children, which the same walk already visits.
@@ -3356,7 +3460,7 @@ body *:focus, body *:focus-visible {
      * @param seen - Set of already-found elements (for deduplication)
      * @returns Array of focusable elements
      */
-    function findFocusablesDeep(root, config, groupContainers = [], visited = new Set(), seen = new Set(), budget = { nodes: MAX_SCAN_NODES }, shadowDepth = 0) {
+    function findFocusablesDeep(root, config, groupContainers = [], visited = new Set(), seen = new Set(), budget = { nodes: MAX_SCAN_NODES }, shadowDepth = 0, membership = null, inheritedContainer = null) {
         const results = [];
         // Prevent infinite loops with circular shadow DOM references
         if (visited.has(root)) {
@@ -3372,6 +3476,9 @@ body *:focus, body *:focus-visible {
             visited.add(root);
         }
         const traverseShadow = !!(config && config.traverseShadowDom);
+        const tracker = membership && config.focusGroups?.enabled !== false
+            ? new GroupScanTracker(inheritedContainer, membership, groupContainers)
+            : null;
         // Single lazy, budget-bounded pre-order walk of this root's light tree. Per
         // element: collect it if focusable and descend into its shadow root. One
         // bounded walk (rather than querySelectorAll, which materializes the full
@@ -3380,15 +3487,12 @@ body *:focus, body *:focus-visible {
         // within this root; the recursion descends across shadow boundaries, sharing
         // the same budget.
         try {
-            walkElementsBounded(root, budget, (element) => {
-                if (config.focusGroups?.enabled !== false &&
-                    element.hasAttribute('data-focus-group') &&
-                    groupContainers.length < MAX_FOCUS_GROUP_CONTAINERS) {
-                    groupContainers.push(element);
-                }
+            walkElementsBounded(root, budget, (element, depth) => {
+                const innermost = tracker ? tracker.visit(element, depth) : null;
                 if (!seen.has(element) && element.matches(focusableSelector)) {
                     seen.add(element);
                     results.push(element);
+                    tracker?.record(element, innermost);
                 }
                 if (!traverseShadow) {
                     return;
@@ -3401,7 +3505,7 @@ body *:focus, body *:focus-visible {
                 // up front — exactly what this bounded walk exists to avoid.
                 const host = element;
                 if (host.shadowRoot && !visited.has(host.shadowRoot)) {
-                    const shadowResults = findFocusablesDeep(host.shadowRoot, config, groupContainers, visited, seen, budget, shadowDepth + 1);
+                    const shadowResults = findFocusablesDeep(host.shadowRoot, config, groupContainers, visited, seen, budget, shadowDepth + 1, membership, innermost);
                     // Do not use `results.push(...shadowResults)`: the scan budget
                     // permits enough matches for spread arguments to hit engine
                     // argument-count limits on hostile pages. A plain loop keeps
@@ -3826,11 +3930,27 @@ body *:focus, body *:focus-visible {
         if (isWithinExtensionChrome(el, state)) {
             return null;
         }
+        // Actually-disabled test. The `disabled` IDL property only reflects the
+        // element's own attribute; a control disabled through an ancestor
+        // <fieldset disabled> is unfocusable in reality yet passed the property
+        // check, producing phantom candidates that scoring kept selecting but
+        // HTMLElement.focus() could never focus. `:disabled` implements the
+        // full HTML semantics (fieldset ancestry, optgroup) for form elements
+        // and never matches non-form elements.
+        let actuallyDisabled = !!el.disabled;
+        try {
+            if (!actuallyDisabled && typeof el.matches === 'function') {
+                actuallyDisabled = el.matches(':disabled');
+            }
+        }
+        catch {
+            // Keep the IDL-property result on engines without :disabled.
+        }
         const style = window.getComputedStyle(el);
         if (!style ||
             style.visibility === 'hidden' ||
             style.display === 'none' ||
-            el.disabled ||
+            actuallyDisabled ||
             hasAriaHiddenAncestor(el)) {
             return null;
         }
@@ -3864,10 +3984,15 @@ body *:focus, body *:focus-visible {
             state.scrollCache = new WeakMap();
         }
         // Use Shadow DOM traversal if enabled, otherwise a lazy bounded light-DOM scan.
+        // Group membership is resolved DURING the scan via depth-aware container
+        // tracking (see GroupScanTracker): exact at any nesting depth, with none of
+        // the O(focusables × depth) cost or the fail-open depth cap of per-element
+        // ancestor walk-ups.
         let nodes;
         const groupContainers = [];
+        const membership = focusGroupsEnabled ? new Map() : null;
         if (config.traverseShadowDom) {
-            nodes = findFocusablesDeep(document, config, groupContainers);
+            nodes = findFocusablesDeep(document, config, groupContainers, undefined, undefined, undefined, 0, membership);
             debugLog(log$d, `shadow DOM traversal found ${nodes.length} focusables`);
         }
         else {
@@ -3875,14 +4000,12 @@ body *:focus, body *:focus-visible {
             // materializes the full match list) so a hostile page cannot force a
             // complete DOM enumeration before the cap below.
             const collected = [];
-            walkElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el) => {
-                if (focusGroupsEnabled &&
-                    el.hasAttribute('data-focus-group') &&
-                    groupContainers.length < MAX_FOCUS_GROUP_CONTAINERS) {
-                    groupContainers.push(el);
-                }
+            const tracker = membership ? new GroupScanTracker(null, membership, groupContainers) : null;
+            walkElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el, depth) => {
+                const innermost = tracker ? tracker.visit(el, depth) : null;
                 if (el.matches(focusableSelector)) {
                     collected.push(el);
+                    tracker?.record(el, innermost);
                 }
             });
             nodes = collected;
@@ -3895,10 +4018,15 @@ body *:focus, body *:focus-visible {
             try {
                 const selector = config.iframeSupport.selector || 'iframe';
                 const existing = new Set(nodes);
-                walkElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el) => {
+                // Containers were already collected by the primary scan; this walk
+                // only resolves membership for the extra iframe matches it adds.
+                const tracker = membership ? new GroupScanTracker(null, membership, null) : null;
+                walkElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el, depth) => {
+                    const innermost = tracker ? tracker.visit(el, depth) : null;
                     if (el.matches(selector) && !existing.has(el)) {
                         existing.add(el);
                         nodes.push(el);
+                        tracker?.record(el, innermost);
                     }
                 });
             }
@@ -3919,6 +4047,7 @@ body *:focus, body *:focus-visible {
         // so a plain `{}` would let keys like `__proto__`/`constructor` resolve to
         // inherited members and throw on `group.addMember`. See core/state.ts.
         state.focusGroups = Object.create(null);
+        let instantiatedGroups = 0;
         const discoverFocusGroup = (groupContainer) => {
             const attr = groupContainer.getAttribute('data-focus-group');
             const parsed = parseFocusGroupAttribute(attr);
@@ -3927,6 +4056,13 @@ body *:focus, body *:focus-visible {
             }
             let group = state.focusGroups[parsed.id];
             if (!group) {
+                // Enforce the instantiation cap here — not only at container
+                // collection — so members of containers beyond the cap cannot
+                // bypass it by materializing additional FocusGroup objects.
+                if (instantiatedGroups >= MAX_FOCUS_GROUP_CONTAINERS) {
+                    warnThrottled(log$d, 'focus-group-container-cap', 10000, `focus-group container cap ${MAX_FOCUS_GROUP_CONTAINERS} reached; treating further members as ungrouped`);
+                    return null;
+                }
                 // Restore old group state if available to keep lastFocused
                 const oldGroup = oldGroups[parsed.id];
                 group = new FocusGroup(parsed.id, groupContainer, parsed.options);
@@ -3934,6 +4070,7 @@ body *:focus, body *:focus-visible {
                     group.lastFocused = oldGroup.lastFocused;
                 }
                 state.focusGroups[parsed.id] = group;
+                instantiatedGroups++;
                 return group;
             }
             if (group.element !== groupContainer) {
@@ -3967,8 +4104,10 @@ body *:focus, body *:focus-visible {
             // Off-screen elements remain in the candidate list — many apps host
             // legitimate off-screen content (carousels, virtual lists). The
             // scorer applies an OFFSCREEN_PENALTY rather than excluding them.
-            // Focus Group Logic
-            const groupContainer = focusGroupsEnabled ? findFocusGroupContainer(el) : null;
+            // Focus Group Logic — membership was resolved exactly during the scan
+            // (any depth, no walk-up cap). Elements the scan never visited cannot
+            // appear in `nodes`, so a missing entry means ungrouped.
+            const groupContainer = membership ? (membership.get(el) ?? null) : null;
             if (groupContainer) {
                 discoverFocusGroup(groupContainer)?.addMember(entry);
             }
@@ -6982,12 +7121,25 @@ body *:focus, body *:focus-visible {
             ariaHasPopup,
             ariaExpanded,
         });
-        // Prefer the nearest menu-toggle element; many nav menus attach handlers to the toggle.
+        // Prefer the nearest menu-toggle element; many nav menus attach handlers
+        // to the toggle. Escalation is restricted to ancestors that are themselves
+        // SEMANTIC interactive toggles: per HTML/ARIA, interactive content cannot
+        // validly nest inside links/buttons/interactive roles, so their subtree
+        // cannot contain an independent sibling control that a center-derived
+        // click point could redirect onto. A plain wrapper carrying
+        // aria-haspopup/aria-expanded on a large container CAN validly contain
+        // many interactive descendants — escalating to it derived click
+        // coordinates from the wrapper's rect, so a user pressing Enter on one
+        // link could activate a different sibling control instead. Those cases
+        // activate the actually-focused element; click events still bubble to
+        // the wrapper's own handlers.
+        const INTERACTIVE_TOGGLE_SELECTOR = 'a, button, summary, input, select, [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="option"], [role="switch"], [role="checkbox"], [role="radio"]';
         let actionElement = activeElement;
         try {
             const menuToggle = activeElement.closest?.('[aria-haspopup], [aria-expanded]');
-            if (menuToggle)
+            if (menuToggle && menuToggle.matches?.(INTERACTIVE_TOGGLE_SELECTOR)) {
                 actionElement = menuToggle;
+            }
         }
         catch {
             // ignore
@@ -7055,10 +7207,29 @@ body *:focus, body *:focus-visible {
         if (useNativeClick && !canUseTrustedNativeClick) {
             log$6.warn('native click suppressed: target point is occluded or untestable; using untrusted JS click');
         }
+        let primeRevalidated = true;
         if (canUseTrustedNativeClick) {
             dispatchHoverPrime(clickTarget, commonOptions);
             if (typeof htmlElement.focus === 'function')
                 htmlElement.focus();
+            // CRITICAL revalidation: dispatchHoverPrime and focus() above
+            // synchronously execute page-visible handlers (pointerover/focus),
+            // and the hover events carry the exact pending click coordinates.
+            // A hostile handler therefore knows precisely where the trusted
+            // MotionEvent will land and can synchronously rearrange layout so
+            // those coordinates now hit an attacker-chosen element — a
+            // deterministic target substitution, not merely an IPC-in-flight
+            // race. Re-hit-test the SAME point after the last page-visible
+            // side effect and refuse to spend the trusted click if the hit no
+            // longer belongs to the target. Nothing after this check may touch
+            // page-visible DOM state before sendMessage.
+            const reverifiedHit = document.elementFromPoint(x, y);
+            primeRevalidated = isHitWithinTarget(reverifiedHit, clickTarget);
+            if (!primeRevalidated) {
+                log$6.warn('native click suppressed: target moved during hover/focus prime; using untrusted JS click');
+            }
+        }
+        if (canUseTrustedNativeClick && primeRevalidated) {
             debugLog(log$6, 'requesting native MotionEvent injection');
             // Convert CSS px → physical px for Android MotionEvent. Treat an
             // implausible/override-corrupted DPR as 1 rather than letting it push
@@ -7396,6 +7567,20 @@ body *:focus, body *:focus-visible {
         // interval. Try recovery once per element; a later dirty/mutation flag allows
         // one fresh attempt because eligibility may genuinely have changed.
         const unknownFocusRecovery = new WeakSet();
+        // Unsuccessful-recovery streak latch. The per-element WeakSet alone cannot
+        // stop a page that focuses an ENDLESS SUPPLY of fresh ineligible elements
+        // (e.g. tabindex="-1" divs — programmatically focusable, never scan-
+        // eligible): each new element bypasses the WeakSet, and the 150 ms
+        // throttle then caps the cost at ~6.6 FULL scans per second forever,
+        // saturating the main thread on low-power TV/AAOS hardware. After
+        // MAX_FOCUS_RECOVERY_MISSES consecutive recovery scans that fail to find
+        // their triggering element, focus-driven rescanning latches off until the
+        // DOM genuinely changes (state.dirty, set by the mutation observer). The
+        // latch is self-limiting rather than permanent because legitimate
+        // focus-recovery scenarios (virtual scroll, lazy insertion) are always
+        // accompanied by DOM mutations, which reset the budget.
+        const MAX_FOCUS_RECOVERY_MISSES = 8;
+        let focusRecoveryMisses = 0;
         window.addEventListener('keydown', function (e) {
             if (!isCurrentInstall(capturedHandlerId)) {
                 return;
@@ -7425,16 +7610,26 @@ body *:focus, body *:focus-visible {
             // used by movement and refresh scans.
             const targetElement = getActiveElement() ?? target;
             let targetIndex = state.focusableElements.indexOf(targetElement);
-            const recoveryAllowed = state.dirty || !unknownFocusRecovery.has(targetElement);
+            const recoveryAllowed = (state.dirty || !unknownFocusRecovery.has(targetElement)) &&
+                (state.dirty || focusRecoveryMisses < MAX_FOCUS_RECOVERY_MISSES);
             if (targetIndex === -1 &&
                 recoveryAllowed &&
                 now - (state.lastRefreshTime || 0) > REFRESH_THROTTLE_MS) {
+                const wasDirty = state.dirty;
                 refreshFocusables(state);
                 state.lastRefreshTime = now;
                 state.dirty = false;
                 targetIndex = state.focusableElements.indexOf(targetElement);
-                if (targetIndex === -1)
+                if (targetIndex === -1) {
                     unknownFocusRecovery.add(targetElement);
+                    // Genuine DOM changes reset the streak: the mutation-driven
+                    // scan was warranted regardless of outcome. Only scans
+                    // triggered purely by focus movement count toward the latch.
+                    focusRecoveryMisses = wasDirty ? 0 : focusRecoveryMisses + 1;
+                }
+                else {
+                    focusRecoveryMisses = 0;
+                }
             }
             // Tapping or programmatically moving focus must not leave the
             // spatial index pointed at the previous element; chevron previews

@@ -585,12 +585,21 @@ export function parseFocusGroupAttribute(attrValue: string | null): ParsedFocusG
 
 /**
  * Find the nearest focus group container for an element.
+ *
+ * Used only for incremental (mutation-observer) insertion: full scans resolve
+ * membership exactly at scan time via depth-aware container tracking in
+ * utils/dom, with no depth limit. The ancestor walk here is capped because a
+ * burst of mutation insertions is unbounded in depth — but only one walk is
+ * ever performed per inserted element, so 256 trivial parent hops is trivial
+ * cost, and real-world component trees rarely exceed ~30 deep. Elements nested
+ * deeper than the cap on mutation-insertion-only paths resolve ungrouped until
+ * the next full scan; accepting that residual is inherent to ANY cap, and the
+ * alternative (an unbounded walk) lets a hostile deep DOM multiply insertion
+ * cost without limit.
  */
 export function findFocusGroupContainer(element: HTMLElement): HTMLElement | null {
     let current: Element | null = element;
-    // Cap ancestor walks. A very deeply nested hostile DOM otherwise turns
-    // group discovery into O(focusables × depth) work on every refresh.
-    const MAX_ANCESTORS = 64;
+    const MAX_ANCESTORS = 256;
     for (let depth = 0; current && current !== document.body && depth < MAX_ANCESTORS; depth++) {
         if (current.hasAttribute('data-focus-group')) {
             return current as HTMLElement;

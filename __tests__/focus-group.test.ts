@@ -505,9 +505,9 @@ describe('focus-group hostile-input hardening', () => {
         assert.doesNotThrow(() => a.getAllDescendants());
     });
 
-    test('findFocusGroupContainer does not scan an unbounded ancestor chain', () => {
+    test('findFocusGroupContainer resolves containers within the insertion walk cap', () => {
         const top = createElement({ tagName: 'div' });
-        top.setAttribute('data-focus-group', 'too-high');
+        top.setAttribute('data-focus-group', 'high-up');
         document.body.appendChild(top);
         let parent = top;
         for (let i = 0; i < 80; i++) {
@@ -519,8 +519,102 @@ describe('focus-group hostile-input hardening', () => {
         parent.appendChild(leaf);
         assert.equal(
             findFocusGroupContainer(leaf),
+            top,
+            'legitimately deep component trees keep their group on the insertion path'
+        );
+    });
+
+    test('findFocusGroupContainer does not scan an unbounded ancestor chain', () => {
+        const top = createElement({ tagName: 'div' });
+        top.setAttribute('data-focus-group', 'too-high');
+        document.body.appendChild(top);
+        let parent = top;
+        for (let i = 0; i < 300; i++) {
+            const child = createElement({ tagName: 'div' });
+            parent.appendChild(child);
+            parent = child;
+        }
+        const leaf = createElement({ tagName: 'button' });
+        parent.appendChild(leaf);
+        assert.equal(
+            findFocusGroupContainer(leaf),
             null,
-            'ancestors beyond the bounded walk are not trusted'
+            'ancestors beyond the bounded insertion walk are not trusted'
+        );
+    });
+
+    test('scan-time membership resolution is exact beyond the old walk-up cap', () => {
+        // Regression test for the focus-group ancestor-cap fail-open: members
+        // nested deeper than the old fixed walk-up cap (64) must keep
+        // boundary/enter semantics because the scan resolves membership
+        // top-down. Depth 100 stays within the aria-hidden visibility cap
+        // (128) that bounds focusable eligibility itself.
+        const top = attachElement(createElement({ tagName: 'div', rect: { width: 400, height: 400 } }));
+        top.setAttribute('data-focus-group', 'deep');
+        let parent = top;
+        for (let i = 0; i < 100; i++) {
+            const child = createElement({ tagName: 'div', rect: { width: 400, height: 400 } });
+            parent.appendChild(child);
+            parent = child;
+        }
+        const leaf = createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } });
+        parent.appendChild(leaf);
+
+        const state = createTestState();
+        refreshFocusables(state);
+
+        const group = state.focusGroups['deep'];
+        assert.ok(group, 'container is registered');
+        const entry = state.focusables.find((e) => e.element === leaf);
+        assert.ok(entry, 'leaf is focusable');
+        assert.equal(entry.groupId, 'deep', 'member nested past the old 64 cap keeps its group');
+    });
+
+    test('scan-time membership picks the innermost nested container', () => {
+        const outer = attachElement(createElement({ tagName: 'div', rect: { width: 400, height: 400 } }));
+        outer.setAttribute('data-focus-group', 'outer');
+        const inner = createElement({ tagName: 'div', rect: { width: 300, height: 300 } });
+        inner.setAttribute('data-focus-group', 'inner');
+        outer.appendChild(inner);
+        const innerBtn = createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } });
+        inner.appendChild(innerBtn);
+        const outerBtn = createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } });
+        outer.appendChild(outerBtn);
+        // Sibling-after-close case: a button in a LATER subtree of outer, after
+        // inner's subtree has fully closed, must not inherit inner.
+        const later = createElement({ tagName: 'div', rect: { width: 200, height: 200 } });
+        outer.appendChild(later);
+        const laterBtn = createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } });
+        later.appendChild(laterBtn);
+
+        const state = createTestState();
+        refreshFocusables(state);
+
+        const entryOf = (el: HTMLElement) => state.focusables.find((e) => e.element === el);
+        assert.equal(entryOf(innerBtn)?.groupId, 'inner');
+        assert.equal(entryOf(outerBtn)?.groupId, 'outer');
+        assert.equal(
+            entryOf(laterBtn)?.groupId,
+            'outer',
+            'closed inner container does not leak into later siblings'
+        );
+    });
+
+    test('members of containers beyond the instantiation cap cannot bypass it', () => {
+        for (let i = 0; i < MAX_FOCUS_GROUP_CONTAINERS + 8; i++) {
+            const container = attachElement(
+                createElement({ tagName: 'div', rect: { width: 100, height: 100 } })
+            );
+            container.setAttribute('data-focus-group', `group-${i}`);
+            const btn = createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } });
+            container.appendChild(btn);
+        }
+        const state = createTestState();
+        refreshFocusables(state);
+        assert.equal(
+            Object.keys(state.focusGroups).length,
+            MAX_FOCUS_GROUP_CONTAINERS,
+            'member-driven instantiation is capped the same as collection-driven registration'
         );
     });
 

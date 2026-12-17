@@ -31,10 +31,17 @@ export const MAX_SCAN_NODES = 100_000;
 export function walkElementsBounded(
     root: ParentNode,
     budget: { nodes: number },
-    visit: (el: Element) => unknown
+    visit: (el: Element, depth: number) => unknown
 ): void {
     const pending: Element[] = [];
+    // Parallel depth stack for `pending` — each pushed sibling sits at the
+    // depth of the node it follows, so exact pre-order depth can be restored
+    // when the walk ascends. Depth 1 is a direct child of `root`. Visitors
+    // that resolve ancestor-dependent state (e.g. focus-group membership)
+    // need exact depth to know which enclosing scopes close at each step.
+    const pendingDepths: number[] = [];
     let node: Element | null = root.firstElementChild;
+    let depth = 1;
     while (node) {
         if (budget.nodes <= 0) {
             warnThrottled(log, 'dom-scan-node-budget', 10_000, 'DOM scan hit node budget; truncating');
@@ -43,9 +50,18 @@ export function walkElementsBounded(
         budget.nodes--;
         // A visitor may stop the entire scan by returning exactly false. Any
         // other value (including undefined) preserves the historical walk.
-        if (visit(node) === false) break;
-        if (node.nextElementSibling) pending.push(node.nextElementSibling);
-        node = node.firstElementChild ?? pending.pop() ?? null;
+        if (visit(node, depth) === false) break;
+        if (node.nextElementSibling) {
+            pending.push(node.nextElementSibling);
+            pendingDepths.push(depth);
+        }
+        if (node.firstElementChild) {
+            node = node.firstElementChild;
+            depth++;
+        } else {
+            node = pending.pop() ?? null;
+            depth = pendingDepths.pop() ?? 0;
+        }
     }
 }
 

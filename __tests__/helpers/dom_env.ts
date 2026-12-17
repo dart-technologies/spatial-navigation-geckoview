@@ -15,6 +15,7 @@
 
 import { Window } from 'happy-dom';
 import { setLogLevel } from '../../utils/logger';
+import { resetInstallationMemoryForTests } from '../../utils/installation';
 import type { FocusableEntry, SpatialNavState } from '../../core/state';
 import type { PartialSpatialNavConfig, SpatialNavConfig } from '../../core/config';
 
@@ -136,6 +137,11 @@ export function setupDomEnv(options: DomEnvOptions = {}): DomEnv {
     // Reset extension globals between runs.
     g.browser = undefined;
     g.chrome = undefined;
+
+    // Installation memory is per-world in production but module-shared in the
+    // test process; reset it so one test's stamp observations cannot fail
+    // another test's never-stamped library-mode behavior closed.
+    resetInstallationMemoryForTests();
 
     activeWindow = window;
     return { window, document: window.document as unknown as Document };

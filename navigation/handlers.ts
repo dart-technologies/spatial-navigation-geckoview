@@ -309,11 +309,26 @@ function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handl
         ariaExpanded,
     });
 
-    // Prefer the nearest menu-toggle element; many nav menus attach handlers to the toggle.
+    // Prefer the nearest menu-toggle element; many nav menus attach handlers
+    // to the toggle. Escalation is restricted to ancestors that are themselves
+    // SEMANTIC interactive toggles: per HTML/ARIA, interactive content cannot
+    // validly nest inside links/buttons/interactive roles, so their subtree
+    // cannot contain an independent sibling control that a center-derived
+    // click point could redirect onto. A plain wrapper carrying
+    // aria-haspopup/aria-expanded on a large container CAN validly contain
+    // many interactive descendants — escalating to it derived click
+    // coordinates from the wrapper's rect, so a user pressing Enter on one
+    // link could activate a different sibling control instead. Those cases
+    // activate the actually-focused element; click events still bubble to
+    // the wrapper's own handlers.
+    const INTERACTIVE_TOGGLE_SELECTOR =
+        'a, button, summary, input, select, [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="option"], [role="switch"], [role="checkbox"], [role="radio"]';
     let actionElement: Element = activeElement;
     try {
         const menuToggle = (activeElement as HTMLElement).closest?.('[aria-haspopup], [aria-expanded]');
-        if (menuToggle) actionElement = menuToggle;
+        if (menuToggle && menuToggle.matches?.(INTERACTIVE_TOGGLE_SELECTOR)) {
+            actionElement = menuToggle;
+        }
     } catch {
         // ignore
     }
@@ -397,10 +412,32 @@ function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handl
         log.warn('native click suppressed: target point is occluded or untestable; using untrusted JS click');
     }
 
+    let primeRevalidated = true;
     if (canUseTrustedNativeClick) {
         dispatchHoverPrime(clickTarget, commonOptions);
         if (typeof htmlElement.focus === 'function') htmlElement.focus();
 
+        // CRITICAL revalidation: dispatchHoverPrime and focus() above
+        // synchronously execute page-visible handlers (pointerover/focus),
+        // and the hover events carry the exact pending click coordinates.
+        // A hostile handler therefore knows precisely where the trusted
+        // MotionEvent will land and can synchronously rearrange layout so
+        // those coordinates now hit an attacker-chosen element — a
+        // deterministic target substitution, not merely an IPC-in-flight
+        // race. Re-hit-test the SAME point after the last page-visible
+        // side effect and refuse to spend the trusted click if the hit no
+        // longer belongs to the target. Nothing after this check may touch
+        // page-visible DOM state before sendMessage.
+        const reverifiedHit = document.elementFromPoint(x, y);
+        primeRevalidated = isHitWithinTarget(reverifiedHit, clickTarget);
+        if (!primeRevalidated) {
+            log.warn(
+                'native click suppressed: target moved during hover/focus prime; using untrusted JS click'
+            );
+        }
+    }
+
+    if (canUseTrustedNativeClick && primeRevalidated) {
         debugLog(log, 'requesting native MotionEvent injection');
 
         // Convert CSS px → physical px for Android MotionEvent. Treat an
@@ -788,6 +825,20 @@ export function attachHandlers(state: SpatialNavState): void {
     // interval. Try recovery once per element; a later dirty/mutation flag allows
     // one fresh attempt because eligibility may genuinely have changed.
     const unknownFocusRecovery = new WeakSet<Element>();
+    // Unsuccessful-recovery streak latch. The per-element WeakSet alone cannot
+    // stop a page that focuses an ENDLESS SUPPLY of fresh ineligible elements
+    // (e.g. tabindex="-1" divs — programmatically focusable, never scan-
+    // eligible): each new element bypasses the WeakSet, and the 150 ms
+    // throttle then caps the cost at ~6.6 FULL scans per second forever,
+    // saturating the main thread on low-power TV/AAOS hardware. After
+    // MAX_FOCUS_RECOVERY_MISSES consecutive recovery scans that fail to find
+    // their triggering element, focus-driven rescanning latches off until the
+    // DOM genuinely changes (state.dirty, set by the mutation observer). The
+    // latch is self-limiting rather than permanent because legitimate
+    // focus-recovery scenarios (virtual scroll, lazy insertion) are always
+    // accompanied by DOM mutations, which reset the budget.
+    const MAX_FOCUS_RECOVERY_MISSES = 8;
+    let focusRecoveryMisses = 0;
     window.addEventListener(
         'keydown',
         function (e) {
@@ -821,17 +872,28 @@ export function attachHandlers(state: SpatialNavState): void {
             // used by movement and refresh scans.
             const targetElement = (getActiveElement() as HTMLElement | null) ?? (target as HTMLElement);
             let targetIndex = state.focusableElements.indexOf(targetElement);
-            const recoveryAllowed = state.dirty || !unknownFocusRecovery.has(targetElement);
+            const recoveryAllowed =
+                (state.dirty || !unknownFocusRecovery.has(targetElement)) &&
+                (state.dirty || focusRecoveryMisses < MAX_FOCUS_RECOVERY_MISSES);
             if (
                 targetIndex === -1 &&
                 recoveryAllowed &&
                 now - (state.lastRefreshTime || 0) > REFRESH_THROTTLE_MS
             ) {
+                const wasDirty = state.dirty;
                 refreshFocusables(state);
                 state.lastRefreshTime = now;
                 state.dirty = false;
                 targetIndex = state.focusableElements.indexOf(targetElement);
-                if (targetIndex === -1) unknownFocusRecovery.add(targetElement);
+                if (targetIndex === -1) {
+                    unknownFocusRecovery.add(targetElement);
+                    // Genuine DOM changes reset the streak: the mutation-driven
+                    // scan was warranted regardless of outcome. Only scans
+                    // triggered purely by focus movement count toward the latch.
+                    focusRecoveryMisses = wasDirty ? 0 : focusRecoveryMisses + 1;
+                } else {
+                    focusRecoveryMisses = 0;
+                }
             }
             // Tapping or programmatically moving focus must not leave the
             // spatial index pointed at the previous element; chevron previews

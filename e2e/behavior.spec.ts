@@ -63,6 +63,16 @@ test.describe('Behavior: plain row / column navigation', () => {
         await pressAndSettle(page, 'ArrowUp');
         expect(await focusedDataId(page)).toBe('c2');
     });
+
+    test('button inside a disabled fieldset is skipped during navigation', async ({ page }) => {
+        // Regression coverage for the fieldset-disabled phantom: a control
+        // disabled through ancestor fieldset semantics must never be a
+        // navigation candidate. Before the fix it was scan-collected (its own
+        // disabled attribute is absent) yet could never actually take focus.
+        await page.locator('[data-id="fs-before"]').focus();
+        await pressAndSettle(page, 'ArrowRight');
+        expect(await focusedDataId(page)).toBe('fs-after');
+    });
 });
 
 // ---------------------------------------------------------------------------

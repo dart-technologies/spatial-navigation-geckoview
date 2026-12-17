@@ -46,6 +46,70 @@ export const MAX_FOCUS_GROUP_CONTAINERS = 512;
 export { walkElementsBounded, MAX_SCAN_NODES };
 
 /**
+ * Resolves focus-group membership during a depth-aware pre-order scan.
+ *
+ * Finding each focusable element's group by walking UP the ancestor chain is
+ * O(focusables × depth) per refresh and needs a depth cap that fails open:
+ * members deeper than the cap silently become ungrouped, dropping
+ * boundary/enter semantics exactly where containment matters. A pre-order scan
+ * already visits ancestors before descendants, so membership is instead
+ * resolved exactly at scan time by tracking which containers are open at each
+ * depth — O(1) amortized per element, correct at ANY nesting depth, and
+ * cheaper than even one walk-up in the common case.
+ *
+ * One tracker instance per walk (light tree or shadow root); instances share
+ * the membership map across the whole scan. The container open at a shadow
+ * host is inherited into the shadow walk as a never-closed seed entry,
+ * matching the composed-tree semantics of getShadowAwareParent.
+ */
+class GroupScanTracker {
+    private readonly stack: Array<{ depth: number; el: HTMLElement }> = [];
+
+    constructor(
+        inheritedContainer: HTMLElement | null,
+        private readonly membership: Map<Element, HTMLElement | null>,
+        private readonly groupContainers: HTMLElement[] | null
+    ) {
+        if (inheritedContainer) {
+            // Depth 0 is shallower than any scanned element (depths start at
+            // 1), so the pop rule never closes the inherited host container.
+            this.stack.push({ depth: 0, el: inheritedContainer });
+        }
+    }
+
+    /**
+     * Visit one scanned element at exact pre-order depth. Records membership
+     * for focusable candidates and returns the innermost open container for
+     * the element (itself when it carries data-focus-group), matching what an
+     * unbounded ancestor walk-up would find.
+     */
+    visit(element: HTMLElement, depth: number): HTMLElement | null {
+        const stack = this.stack;
+        while (stack.length > 0) {
+            const top = stack[stack.length - 1];
+            if (!top || top.depth < depth) break;
+            stack.pop();
+        }
+        let innermost: HTMLElement | null = null;
+        const top = stack[stack.length - 1];
+        if (top) innermost = top.el;
+        if (element.hasAttribute('data-focus-group')) {
+            if (this.groupContainers && this.groupContainers.length < MAX_FOCUS_GROUP_CONTAINERS) {
+                this.groupContainers.push(element);
+            }
+            stack.push({ depth, el: element });
+            innermost = element;
+        }
+        return innermost;
+    }
+
+    /** Record scan-time group membership for a focusable candidate. */
+    record(element: Element, container: HTMLElement | null): void {
+        this.membership.set(element, container);
+    }
+}
+
+/**
  * Find focusable elements including those in Shadow DOM.
  * Recursively traverses shadow roots; slotted light-DOM content needs no special
  * handling — it is the host's light children, which the same walk already visits.
@@ -68,7 +132,9 @@ function findFocusablesDeep(
     visited = new Set<Node>(),
     seen = new Set<Element>(),
     budget: { nodes: number } = { nodes: MAX_SCAN_NODES },
-    shadowDepth = 0
+    shadowDepth = 0,
+    membership: Map<Element, HTMLElement | null> | null = null,
+    inheritedContainer: HTMLElement | null = null
 ): HTMLElement[] {
     const results: HTMLElement[] = [];
 
@@ -92,6 +158,10 @@ function findFocusablesDeep(
     }
 
     const traverseShadow = !!(config && config.traverseShadowDom);
+    const tracker =
+        membership && config.focusGroups?.enabled !== false
+            ? new GroupScanTracker(inheritedContainer, membership, groupContainers)
+            : null;
 
     // Single lazy, budget-bounded pre-order walk of this root's light tree. Per
     // element: collect it if focusable and descend into its shadow root. One
@@ -101,17 +171,12 @@ function findFocusablesDeep(
     // within this root; the recursion descends across shadow boundaries, sharing
     // the same budget.
     try {
-        walkElementsBounded(root as Element | Document, budget, (element) => {
-            if (
-                config.focusGroups?.enabled !== false &&
-                element.hasAttribute('data-focus-group') &&
-                groupContainers.length < MAX_FOCUS_GROUP_CONTAINERS
-            ) {
-                groupContainers.push(element as HTMLElement);
-            }
+        walkElementsBounded(root as Element | Document, budget, (element, depth) => {
+            const innermost = tracker ? tracker.visit(element as HTMLElement, depth) : null;
             if (!seen.has(element) && element.matches(focusableSelector)) {
                 seen.add(element);
                 results.push(element as HTMLElement);
+                tracker?.record(element, innermost);
             }
 
             if (!traverseShadow) {
@@ -133,7 +198,9 @@ function findFocusablesDeep(
                     visited,
                     seen,
                     budget,
-                    shadowDepth + 1
+                    shadowDepth + 1,
+                    membership,
+                    innermost
                 );
                 // Do not use `results.push(...shadowResults)`: the scan budget
                 // permits enough matches for spread arguments to hit engine
@@ -605,12 +672,28 @@ function buildEligibleFocusableEntry(el: Element, state: SpatialNavState): Focus
         return null;
     }
 
+    // Actually-disabled test. The `disabled` IDL property only reflects the
+    // element's own attribute; a control disabled through an ancestor
+    // <fieldset disabled> is unfocusable in reality yet passed the property
+    // check, producing phantom candidates that scoring kept selecting but
+    // HTMLElement.focus() could never focus. `:disabled` implements the
+    // full HTML semantics (fieldset ancestry, optgroup) for form elements
+    // and never matches non-form elements.
+    let actuallyDisabled = !!(el as HTMLButtonElement).disabled;
+    try {
+        if (!actuallyDisabled && typeof el.matches === 'function') {
+            actuallyDisabled = el.matches(':disabled');
+        }
+    } catch {
+        // Keep the IDL-property result on engines without :disabled.
+    }
+
     const style = window.getComputedStyle(el);
     if (
         !style ||
         style.visibility === 'hidden' ||
         style.display === 'none' ||
-        (el as HTMLButtonElement).disabled ||
+        actuallyDisabled ||
         hasAriaHiddenAncestor(el)
     ) {
         return null;
@@ -652,26 +735,36 @@ export function refreshFocusables(state: SpatialNavState): void {
     }
 
     // Use Shadow DOM traversal if enabled, otherwise a lazy bounded light-DOM scan.
+    // Group membership is resolved DURING the scan via depth-aware container
+    // tracking (see GroupScanTracker): exact at any nesting depth, with none of
+    // the O(focusables × depth) cost or the fail-open depth cap of per-element
+    // ancestor walk-ups.
     let nodes: HTMLElement[];
     const groupContainers: HTMLElement[] = [];
+    const membership: Map<Element, HTMLElement | null> | null = focusGroupsEnabled ? new Map() : null;
     if (config.traverseShadowDom) {
-        nodes = findFocusablesDeep(document, config, groupContainers);
+        nodes = findFocusablesDeep(
+            document,
+            config,
+            groupContainers,
+            undefined,
+            undefined,
+            undefined,
+            0,
+            membership
+        );
         debugLog(log, `shadow DOM traversal found ${nodes.length} focusables`);
     } else {
         // Lazy, budget-bounded scan (rather than querySelectorAll, which
         // materializes the full match list) so a hostile page cannot force a
         // complete DOM enumeration before the cap below.
         const collected: HTMLElement[] = [];
-        walkElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el) => {
-            if (
-                focusGroupsEnabled &&
-                el.hasAttribute('data-focus-group') &&
-                groupContainers.length < MAX_FOCUS_GROUP_CONTAINERS
-            ) {
-                groupContainers.push(el as HTMLElement);
-            }
+        const tracker = membership ? new GroupScanTracker(null, membership, groupContainers) : null;
+        walkElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el, depth) => {
+            const innermost = tracker ? tracker.visit(el as HTMLElement, depth) : null;
             if (el.matches(focusableSelector)) {
                 collected.push(el as HTMLElement);
+                tracker?.record(el, innermost);
             }
         });
         nodes = collected;
@@ -686,10 +779,15 @@ export function refreshFocusables(state: SpatialNavState): void {
         try {
             const selector = config.iframeSupport.selector || 'iframe';
             const existing = new Set<HTMLElement>(nodes);
-            walkElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el) => {
+            // Containers were already collected by the primary scan; this walk
+            // only resolves membership for the extra iframe matches it adds.
+            const tracker = membership ? new GroupScanTracker(null, membership, null) : null;
+            walkElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el, depth) => {
+                const innermost = tracker ? tracker.visit(el as HTMLElement, depth) : null;
                 if (el.matches(selector) && !existing.has(el as HTMLElement)) {
                     existing.add(el as HTMLElement);
                     nodes.push(el as HTMLElement);
+                    tracker?.record(el, innermost);
                 }
             });
         } catch (err) {
@@ -713,6 +811,7 @@ export function refreshFocusables(state: SpatialNavState): void {
     // inherited members and throw on `group.addMember`. See core/state.ts.
     state.focusGroups = Object.create(null);
 
+    let instantiatedGroups = 0;
     const discoverFocusGroup = (groupContainer: HTMLElement): FocusGroup | null => {
         const attr = groupContainer.getAttribute('data-focus-group');
         const parsed = parseFocusGroupAttribute(attr);
@@ -721,6 +820,18 @@ export function refreshFocusables(state: SpatialNavState): void {
         }
         let group = state.focusGroups[parsed.id];
         if (!group) {
+            // Enforce the instantiation cap here — not only at container
+            // collection — so members of containers beyond the cap cannot
+            // bypass it by materializing additional FocusGroup objects.
+            if (instantiatedGroups >= MAX_FOCUS_GROUP_CONTAINERS) {
+                warnThrottled(
+                    log,
+                    'focus-group-container-cap',
+                    10_000,
+                    `focus-group container cap ${MAX_FOCUS_GROUP_CONTAINERS} reached; treating further members as ungrouped`
+                );
+                return null;
+            }
             // Restore old group state if available to keep lastFocused
             const oldGroup = oldGroups[parsed.id];
             group = new FocusGroup(parsed.id, groupContainer, parsed.options);
@@ -728,6 +839,7 @@ export function refreshFocusables(state: SpatialNavState): void {
                 group.lastFocused = oldGroup.lastFocused;
             }
             state.focusGroups[parsed.id] = group;
+            instantiatedGroups++;
             return group;
         }
         if (group.element !== groupContainer) {
@@ -769,8 +881,10 @@ export function refreshFocusables(state: SpatialNavState): void {
         // legitimate off-screen content (carousels, virtual lists). The
         // scorer applies an OFFSCREEN_PENALTY rather than excluding them.
 
-        // Focus Group Logic
-        const groupContainer = focusGroupsEnabled ? findFocusGroupContainer(el) : null;
+        // Focus Group Logic — membership was resolved exactly during the scan
+        // (any depth, no walk-up cap). Elements the scan never visited cannot
+        // appear in `nodes`, so a missing entry means ungrouped.
+        const groupContainer = membership ? (membership.get(el) ?? null) : null;
         if (groupContainer) {
             discoverFocusGroup(groupContainer)?.addMember(entry);
         }
