@@ -50,7 +50,7 @@ import { createLogger, DEBUG, debugLog, infoLog } from './utils/logger';
 import { installLegacyDeprecations } from './utils/deprecation';
 import { clearOverlaySuppression, suppressOverlay } from './utils/focus-helpers';
 import { getShadowAwareParent } from './utils/dom-walk';
-import { isCurrentInstall } from './utils/installation';
+import { isCurrentInstall, mayRepairInstallation } from './utils/installation';
 import { GeckoViewMessagingAdapter, NoopMessagingAdapter } from './messaging';
 import type { MessagingAdapter, InboundMessage } from './messaging';
 import {
@@ -353,6 +353,14 @@ function reinitializeAfterPageshow(state: SpatialNavState): void {
     // keydown listener captured the original handlerId in closure and short-
     // circuits when the DOM attribute disagrees — without this restamp the
     // listener would silently drop every keystroke after a document swap.
+    // Re-stamping is a resurrection channel, so it is gated here as well as
+    // at the pageshow listener: a superseded or never-verified world must not
+    // rebuild itself into the document no matter which caller future refactors
+    // add.
+    if (!mayRepairInstallation(state.handlerId)) {
+        debugLog(log, 'pageshow: repair refused — installation superseded or never verified');
+        return;
+    }
     document.documentElement.setAttribute(HANDLER_ID_ATTR, String(state.handlerId));
 
     if (needsOverlay) {
@@ -522,16 +530,19 @@ export function initSpatialNavigation(): void {
     // 17. Hide overlay when focus leaves the document (e.g., returning to address bar).
     // Stale injections must stay inert here too: unlike keyboard/bridge listeners
     // these otherwise have no guard and accumulate across GeckoView re-injection.
-    const isCurrentInstall = () =>
-        String(installedHandlerId) === document.documentElement.getAttribute(HANDLER_ID_ATTR);
+    // All installation guards in this module route through the latch-aware
+    // shared isCurrentInstall: raw string compares would re-validate on stamp
+    // replay (reviving listeners the supersession latch retired) and never
+    // contribute observations to the latch.
     window.addEventListener('blur', (event) => {
         if (event.isTrusted === false) return;
-        if (isCurrentInstall()) suppressOverlay(state, 'window.blur');
+        if (isCurrentInstall(installedHandlerId)) suppressOverlay(state, 'window.blur');
     });
 
     document.addEventListener('visibilitychange', (event) => {
         if (event.isTrusted === false) return;
-        if (isCurrentInstall() && document.hidden) suppressOverlay(state, 'document.hidden');
+        if (isCurrentInstall(installedHandlerId) && document.hidden)
+            suppressOverlay(state, 'document.hidden');
     });
 
     // `spatialNavigationExit` is an outbound notification for hosts, not an
@@ -577,7 +588,7 @@ export function initSpatialNavigation(): void {
     // suppress stays true, the HUD shows "suppressed", and the next
     // `scheduleOverlayUpdate` is silently early-returned.
     document.addEventListener('spatnav-clear-suppress', () => {
-        if (String(installedHandlerId) !== document.documentElement.getAttribute(HANDLER_ID_ATTR)) return;
+        if (!isCurrentInstall(installedHandlerId)) return;
         const now = Date.now();
         if (now - lastClearSuppressBridgeAt < HOST_BRIDGE_MIN_INTERVAL_MS) return;
         lastClearSuppressBridgeAt = now;
@@ -631,7 +642,7 @@ export function initSpatialNavigation(): void {
     });
 
     document.addEventListener('spatnav-engage-overlay', () => {
-        if (String(installedHandlerId) !== document.documentElement.getAttribute(HANDLER_ID_ATTR)) return;
+        if (!isCurrentInstall(installedHandlerId)) return;
         const now = Date.now();
         if (now - lastEngageOverlayBridgeAt < HOST_BRIDGE_MIN_INTERVAL_MS) return;
         lastEngageOverlayBridgeAt = now;
@@ -699,6 +710,13 @@ export function initSpatialNavigation(): void {
         // the document is preferable to leaving every listener permanently
         // inert. When a stamp is present, exact mismatch still means stale.
         if (installedHandlerId !== state.handlerId) return;
+        // Re-stamping is a resurrection channel: a superseded world must never
+        // revive itself, so repair requires the latch-aware repair gate — the
+        // world must be currently valid, never superseded, and positively
+        // self-verified. The raw foreign-stamp check below remains as
+        // belt-and-braces for the pre-observation replay window (documented
+        // in SECURITY.md).
+        if (!mayRepairInstallation(installedHandlerId)) return;
         const stampedHandlerId = document.documentElement.getAttribute(HANDLER_ID_ATTR);
         if (stampedHandlerId !== null && stampedHandlerId !== String(installedHandlerId)) return;
         const now = Date.now();

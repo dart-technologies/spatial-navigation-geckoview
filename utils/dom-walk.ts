@@ -66,6 +66,57 @@ export function walkElementsBounded(
 }
 
 /**
+ * Composed-tree variant of `walkElementsBounded` that also descends into OPEN
+ * shadow roots. Needed when a proof must inspect everything a click can hit:
+ * hit-testing retargets shadow content to the host, but the physical event
+ * pierces into the shadow tree — a light-DOM-only walk cannot prove a subtree
+ * is free of independent controls. Light children are still walked even when
+ * a shadow root suppresses their rendering; over-inspection only ever fails
+ * closed. Iterative with per-level lazy frames, so wide/deep hostile trees
+ * cost at most the shared budget. Closed shadow roots are undetectable from
+ * outside — callers needing a strict proof must treat potential hosts
+ * (custom elements) as disqualifying on their own.
+ */
+export function walkComposedElementsBounded(
+    root: ParentNode,
+    budget: { nodes: number },
+    visit: (el: Element) => unknown
+): void {
+    interface Frame {
+        nextChild: Element | null;
+    }
+    const frames: Frame[] = [{ nextChild: root.firstElementChild }];
+    while (frames.length > 0) {
+        if (budget.nodes <= 0) {
+            warnThrottled(log, 'dom-scan-node-budget', 10_000, 'DOM scan hit node budget; truncating');
+            return;
+        }
+        const frame = frames[frames.length - 1];
+        if (!frame) break;
+        const node = frame.nextChild;
+        if (!node) {
+            frames.pop();
+            continue;
+        }
+        frame.nextChild = node.nextElementSibling;
+        budget.nodes--;
+        // A visitor may stop the entire walk by returning exactly false.
+        if (visit(node) === false) return;
+        if (node.firstElementChild) {
+            frames.push({ nextChild: node.firstElementChild });
+        }
+        try {
+            const shadow = (node as HTMLElement).shadowRoot;
+            if (shadow && shadow.firstElementChild) {
+                frames.push({ nextChild: shadow.firstElementChild });
+            }
+        } catch {
+            // Detached/mock nodes may throw on shadowRoot access; skip.
+        }
+    }
+}
+
+/**
  * Read at most `maxChars` of concatenated descendant text in document order,
  * visiting at most `maxNodes` nodes. Direct `textContent` concatenates an
  * unbounded attacker-controlled subtree; focus overlays/descriptions only need

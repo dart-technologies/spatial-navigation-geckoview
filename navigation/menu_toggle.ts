@@ -13,6 +13,7 @@ import { describeElement } from '../utils/dom';
 import { scheduleOverlayUpdate } from '../utils/focus-helpers';
 import { clampToViewport } from './click_utils';
 import { walkElementsBounded } from '../utils/dom-walk';
+import { isCurrentInstall } from '../utils/installation';
 import { createLogger, debugLog } from '../utils/logger';
 import type { SpatialNavState } from '../core/state';
 
@@ -53,10 +54,10 @@ function isElementVisible(el: HTMLElement | null): boolean {
     }
 }
 
-function hasInteractiveDescendant(el: Element, selector: string): boolean {
+function hasInteractiveDescendant(el: Element, selector: string, budget: { nodes: number }): boolean {
     let found = false;
     try {
-        walkElementsBounded(el, { nodes: 1000 }, (node) => {
+        walkElementsBounded(el, budget, (node) => {
             if (node.matches(selector)) {
                 found = true;
                 return false;
@@ -69,7 +70,8 @@ function hasInteractiveDescendant(el: Element, selector: string): boolean {
     return found;
 }
 
-function looksLikeSubmenu(el: HTMLElement): boolean {
+function looksLikeSubmenu(el: HTMLElement, budget: { nodes: number }): boolean {
+    if (budget.nodes <= 0) return false;
     const tag = el.tagName.toLowerCase();
     if (tag === 'ul' || tag === 'ol') return true;
 
@@ -81,15 +83,17 @@ function looksLikeSubmenu(el: HTMLElement): boolean {
 
     return hasInteractiveDescendant(
         el,
-        'a[href], button, [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]'
+        'a[href], button, [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]',
+        budget
     );
 }
 
-function findNavigationRoot(start: Element): Element | null {
+function findNavigationRoot(start: Element, budget: { nodes: number }): Element | null {
     let current: Element | null = start;
     let depth = 0;
 
     while (current && depth < NAV_ROOT_DEPTH_LIMIT) {
+        if (budget.nodes <= 0) return null;
         const tagName = current.tagName?.toLowerCase();
         if (tagName === 'nav' || tagName === 'header') return current;
 
@@ -98,7 +102,7 @@ function findNavigationRoot(start: Element): Element | null {
 
         const id = safeGetAttr(current, 'id') || '';
         if (id && /nav/i.test(id) && id.length <= 48) {
-            if (hasInteractiveDescendant(current, 'a, [role="menuitem"], [role="link"]')) {
+            if (hasInteractiveDescendant(current, 'a, [role="menuitem"], [role="link"]', budget)) {
                 return current;
             }
         }
@@ -110,29 +114,44 @@ function findNavigationRoot(start: Element): Element | null {
     return null;
 }
 
-function findAssociatedSubmenu(toggle: Element): HTMLElement | null {
+function findAssociatedSubmenu(
+    toggle: Element,
+    budget: { nodes: number },
+    hint?: HTMLElement | null
+): HTMLElement | null {
     const ariaControls = safeGetAttr(toggle, 'aria-controls');
     if (ariaControls) {
         const controlled = document.getElementById(ariaControls);
         if (controlled && controlled.nodeType === 1) return controlled;
     }
 
+    // Submenu identity rarely changes across the three detection passes of a
+    // single activation (initial, post-hover-exit, deferred fallback) — only
+    // its visibility/expanded state does. Reusing a still-connected hint
+    // avoids repeating the bounded-but-expensive sibling/child search.
+    if (hint && hint.isConnected) return hint;
+
     const nextSibling = (toggle as HTMLElement).nextElementSibling;
-    if (nextSibling && nextSibling.nodeType === 1 && looksLikeSubmenu(nextSibling as HTMLElement)) {
+    if (nextSibling && nextSibling.nodeType === 1 && looksLikeSubmenu(nextSibling as HTMLElement, budget)) {
         return nextSibling as HTMLElement;
     }
 
-    // Common wrappers for drop-down menus.
+    // Common wrappers for drop-down menus. The child scan shares ONE node
+    // budget with every other walk in this activation: per-walk caps alone
+    // still allowed ~512 x 1000 node visits per detection (x3 detections per
+    // keypress) — a main-thread stall on low-power TV hardware. The children
+    // cap is also lowered; real menu containers have a handful of children.
     const container = (toggle as HTMLElement).closest?.(
         '.folder-parent, li, nav, header, [role="menuitem"]'
     ) as HTMLElement | null;
     if (container) {
         const children = container.children;
-        const maxChildren = Math.min(children.length, 512);
+        const maxChildren = Math.min(children.length, 64);
         for (let i = 0; i < maxChildren; i++) {
+            if (budget.nodes <= 0) return null;
             const child = children[i];
             if (!child || child === toggle) continue;
-            if (child.nodeType === 1 && looksLikeSubmenu(child as HTMLElement)) {
+            if (child.nodeType === 1 && looksLikeSubmenu(child as HTMLElement, budget)) {
                 return child as HTMLElement;
             }
         }
@@ -141,9 +160,13 @@ function findAssociatedSubmenu(toggle: Element): HTMLElement | null {
     return null;
 }
 
-function detectMenuToggleState(toggle: Element): MenuToggleState {
+function detectMenuToggleState(
+    toggle: Element,
+    budget: { nodes: number },
+    hintSubmenu?: HTMLElement | null
+): MenuToggleState {
     const ariaExpanded = safeGetAttr(toggle, 'aria-expanded');
-    const submenu = findAssociatedSubmenu(toggle);
+    const submenu = findAssociatedSubmenu(toggle, budget, hintSubmenu);
 
     if (ariaExpanded === 'true') {
         return { isOpen: true, ariaExpanded, submenu, reason: 'aria-expanded' };
@@ -316,7 +339,13 @@ export function tryCloseOpenMenuToggle(options: {
 }): boolean {
     const { actionElement, state, event, handlerId } = options;
 
-    const menuState = detectMenuToggleState(actionElement);
+    // One shared node budget for every walk this activation performs —
+    // initial detection, the post-hover-exit recheck, the navigation-root
+    // search, and the deferred fallback. Per-walk caps alone still permitted
+    // roughly half a million element visits per keypress on a hostile page.
+    const searchBudget = { nodes: 4000 };
+
+    const menuState = detectMenuToggleState(actionElement, searchBudget);
     if (!menuState.isOpen) return false;
 
     const closeHandlerId = handlerId;
@@ -326,7 +355,7 @@ export function tryCloseOpenMenuToggle(options: {
     const menuContainer =
         (actionElement as HTMLElement).closest?.('.folder-parent') || parentContainer || actionElement;
 
-    const navRoot = findNavigationRoot(actionElement);
+    const navRoot = findNavigationRoot(actionElement, searchBudget);
     const exclusions = [menuContainer, menuState.submenu, actionElement, navRoot].filter(
         Boolean
     ) as Element[];
@@ -351,7 +380,7 @@ export function tryCloseOpenMenuToggle(options: {
 
     // 2. If hover-exit closed the menu, skip the outside click entirely.
     //    Outside clicks can steal focus or accidentally trigger nav chrome.
-    const afterHover = detectMenuToggleState(actionElement);
+    const afterHover = detectMenuToggleState(actionElement, searchBudget, menuState.submenu);
     if (!afterHover.isOpen) {
         debugLog(log, `menu closed via hover-exit (${menuState.reason}) — skipping outside click`);
         state.dirty = true;
@@ -369,10 +398,11 @@ export function tryCloseOpenMenuToggle(options: {
     // 3. Still open — synthetic outside click as fallback. Defer to a later
     //    task to let any close transitions settle and avoid re-entrancy.
     setTimeout(() => {
-        const currentDomHandlerId = document.documentElement.getAttribute('data-spatnav-handler-id');
-        if (String(closeHandlerId) !== currentDomHandlerId) return;
+        // Latch-aware staleness guard — a raw stamp compare would re-validate
+        // on replay of this world's own recorded id after supersession.
+        if (!isCurrentInstall(closeHandlerId)) return;
 
-        const stillOpen = detectMenuToggleState(actionElement);
+        const stillOpen = detectMenuToggleState(actionElement, searchBudget, menuState.submenu);
         if (!stillOpen.isOpen) return;
 
         const toggleRectNow = actionElement.getBoundingClientRect();
@@ -447,8 +477,7 @@ export function tryCloseOpenMenuToggle(options: {
         // Restore focus to the toggle after the outside-click has propagated.
         // Native injection typically moves focus to the clicked element.
         setTimeout(() => {
-            const currentId2 = document.documentElement.getAttribute('data-spatnav-handler-id');
-            if (String(closeHandlerId) !== currentId2) return;
+            if (!isCurrentInstall(closeHandlerId)) return;
             try {
                 (actionElement as HTMLElement).focus?.();
                 scheduleOverlayUpdate(actionElement as HTMLElement, state);

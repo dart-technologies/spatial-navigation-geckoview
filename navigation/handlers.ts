@@ -30,8 +30,8 @@ import { HANDLER_ID_ATTR, isCurrentInstall } from '../utils/installation';
 import { markInternalAttributeMutation } from '../utils/observer';
 import { createLogger, debugLog } from '../utils/logger';
 import type { SpatialNavState } from '../core/state';
-import { clampToViewport, isHitWithinTarget, pickClickPoint } from './click_utils';
-import { walkElementsBounded } from '../utils/dom-walk';
+import { clampToViewport, isFrameLikeElement, isHitWithinTarget, pickClickPoint } from './click_utils';
+import { walkComposedElementsBounded } from '../utils/dom-walk';
 import { isMenuToggleElement, tryCloseOpenMenuToggle } from './menu_toggle';
 import type { BrowserRuntime } from '../globals';
 import type { SimulateClickMessage } from '../messaging/types';
@@ -289,12 +289,15 @@ function isEditableElement(element: Element): boolean {
 
 /**
  * Independently-interactive elements that must not exist inside a menu toggle
- * for activation escalation to be safe. Approximates the focusable/interactive
- * set conservatively — when in doubt, escalation is refused and the click
- * simply bubbles to the toggle's own handlers from the focused element.
+ * for activation escalation to be safe. Includes frame-like embeds (a click
+ * there is delivered to a different principal), label elements (activation
+ * forwards to the labelled control), control-bearing media, and the wider
+ * ARIA widget roles — conservatively over-broad, since when in doubt
+ * escalation is refused and the click simply bubbles to the toggle's own
+ * handlers from the focused element.
  */
 const INTERACTIVE_DESCENDANT_SELECTOR =
-    'a[href], button, input, select, textarea, summary, [contenteditable], [tabindex], [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="option"], [role="switch"], [role="checkbox"], [role="radio"]';
+    'a[href], button, input, select, textarea, summary, label, iframe, frame, object, embed, fencedframe, portal, webview, video[controls], audio[controls], [contenteditable], [tabindex], [role="button"], [role="link"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="tab"], [role="option"], [role="switch"], [role="checkbox"], [role="radio"], [role="treeitem"], [role="combobox"], [role="listbox"], [role="textbox"], [role="searchbox"], [role="slider"], [role="spinbutton"]';
 
 /**
  * Decide whether activation may escalate from the focused element to an
@@ -305,15 +308,33 @@ const INTERACTIVE_DESCENDANT_SELECTOR =
  * focused element itself — whether a sibling control or an interactive
  * wrapper between the focused element and the toggle — a click point derived
  * from the toggle's rect could resolve onto that element instead of the
- * control the user focused. The walk is budget-bounded; hitting the budget
- * fails closed (no escalation), which is always safe because activation of
- * the focused element still bubbles through the toggle's handlers.
+ * control the user focused. The walk is composed-tree-aware: hit-testing
+ * retargets shadow content to its host while physical clicks pierce into it,
+ * so open shadow roots are walked under the same shared budget. Closed shadow
+ * roots are undetectable from outside, and built-in elements (div/span/…)
+ * can carry them — any custom element descendant is therefore disqualifying
+ * as a potential unverifiable host. The walk is budget-bounded; hitting the
+ * budget fails closed (no escalation), which is always safe because
+ * activation of the focused element still bubbles through the toggle's
+ * handlers. Residual: a hostile page can plant a CLOSED shadow root on a
+ * plain built-in descendant, which no inspection can detect — the impact is
+ * bounded to same-principal redirection, which the page can already achieve
+ * through the trusted keydown's own user activation (documented in
+ * SECURITY.md).
  */
 function isSafeToggleEscalation(toggle: Element, focused: Element): boolean {
     let safe = true;
     const budget = { nodes: 1000 };
-    walkElementsBounded(toggle, budget, (el) => {
-        if (el !== focused && el.matches?.(INTERACTIVE_DESCENDANT_SELECTOR)) {
+    walkComposedElementsBounded(toggle, budget, (el) => {
+        if (el === focused) return undefined;
+        const tagName = el.tagName?.toLowerCase?.() ?? '';
+        // Custom elements can host CLOSED shadow roots whose contents no
+        // inspection can verify — disqualify unconditionally.
+        if (tagName.includes('-')) {
+            safe = false;
+            return false;
+        }
+        if (el.matches?.(INTERACTIVE_DESCENDANT_SELECTOR)) {
             safe = false;
             return false;
         }
@@ -425,7 +446,13 @@ function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handl
     // one of its descendants, do not click the occluder. The activation target
     // remains the element the user actually focused; trusted native injection
     // additionally requires a verified in-target hit below.
-    const clickTarget = isHitWithinTarget(initialHit, actionElement) ? initialHit : actionElement;
+    // Frame-like hits are excluded even when contained: the native event at
+    // those coordinates would be delivered into the embedded context, a
+    // different principal the vetted focused element never authorized.
+    const clickTarget =
+        isHitWithinTarget(initialHit, actionElement) && !isFrameLikeElement(initialHit)
+            ? initialHit
+            : actionElement;
 
     const picked = pickClickPoint(clickTarget);
     const x = picked.x;
@@ -448,8 +475,17 @@ function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handl
         detail: 1,
     };
 
+    // The frame-like guard is defense in depth: pickClickPoint already refuses
+    // frame-like hits, but if the activation target itself embeds a browsing
+    // context there is no same-principal recipient anywhere in its rect.
     const canUseTrustedNativeClick =
-        useNativeClick && picked.withinTarget && Number.isFinite(picked.x) && Number.isFinite(picked.y);
+        useNativeClick &&
+        picked.withinTarget &&
+        Number.isFinite(picked.x) &&
+        Number.isFinite(picked.y) &&
+        !isFrameLikeElement(actionElement) &&
+        !isFrameLikeElement(clickTarget) &&
+        !isFrameLikeElement(picked.hit);
 
     if (useNativeClick && !canUseTrustedNativeClick) {
         log.warn('native click suppressed: target point is occluded or untestable; using untrusted JS click');
@@ -872,6 +908,11 @@ export function attachHandlers(state: SpatialNavState): void {
 
     document.documentElement.setAttribute(HANDLER_ID_ATTR, String(handlerId));
     state.handlerId = handlerId;
+    // Synchronously bootstrap self-verified installation memory. The write
+    // above and this read-back execute in one uninterrupted task, so this is
+    // the single guaranteed checkpoint where the stamp is known to be this
+    // world's own — later observations can be preempted by page rewriting.
+    isCurrentInstall(handlerId);
     window.__SPATIAL_NAV_HANDLER_ID__ = handlerId;
     window.__SPATIAL_NAV_KEYDOWN_COUNT__ = 0;
 

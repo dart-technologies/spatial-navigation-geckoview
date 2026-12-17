@@ -18,6 +18,24 @@ export function clampToViewport(x: number, y: number): { x: number; y: number } 
     };
 }
 
+/**
+ * Elements whose rendered area is a window into a DIFFERENT browsing context
+ * or principal: iframes/frames (child documents, potentially cross-origin),
+ * object/embed (nested documents or plugins), fencedframe/portal/webview
+ * (isolated embeds). Hit-testing never pierces them — elementFromPoint returns
+ * the element itself — but a native MotionEvent at those coordinates is
+ * delivered to the embedded context. Spending a trusted click there makes the
+ * extension a clickjacking deputy: the user focused and vetted the wrapper,
+ * yet the gesture lands inside a principal the content script cannot inspect.
+ */
+const FRAME_LIKE_TAGS = new Set(['iframe', 'frame', 'object', 'embed', 'fencedframe', 'portal', 'webview']);
+
+export function isFrameLikeElement(el: Element | null | undefined): boolean {
+    if (!el) return false;
+    const tagName = el.tagName;
+    return typeof tagName === 'string' && FRAME_LIKE_TAGS.has(tagName.toLowerCase());
+}
+
 export function isHitWithinTarget(hit: Element | null, target: Element): boolean {
     if (!hit) return false;
     if (hit === target) return true;
@@ -56,7 +74,10 @@ export function pickClickPoint(target: Element): {
         const clamped = clampToViewport(point.x, point.y);
         if (!Number.isFinite(clamped.x) || !Number.isFinite(clamped.y)) continue;
         const hit = document.elementFromPoint(clamped.x, clamped.y);
-        if (isHitWithinTarget(hit, target)) {
+        // A frame-like hit is within-target by containment yet delivers the
+        // native event to a different principal — treat it as occluded and
+        // keep scanning for a point that provably hits same-document content.
+        if (isHitWithinTarget(hit, target) && !isFrameLikeElement(hit)) {
             return { x: clamped.x, y: clamped.y, label: point.label, hit, withinTarget: true };
         }
     }

@@ -40,10 +40,43 @@ let stampEverObserved = false;
  */
 const supersededIds = new Set<number>();
 
+/**
+ * Ids this world has positively verified as the active stamped installation at
+ * least once. Bootstrapped synchronously in `attachHandlers` immediately after
+ * stamping — the write+read cannot be interleaved by page script, so that one
+ * observation is guaranteed genuine. The pageshow repair path uses this to
+ * decide whether re-stamping is legitimate: a world that was never verifiably
+ * active has no business reviving itself into the document.
+ */
+const selfVerifiedIds = new Set<number>();
+
 /** Reset installation memory. Test-only: production worlds never re-stamp history. */
 export function resetInstallationMemoryForTests(): void {
     stampEverObserved = false;
     supersededIds.clear();
+    selfVerifiedIds.clear();
+}
+
+/**
+ * Whether this world may re-stamp `handlerId` into the document after a
+ * genuine lifecycle event (GeckoView document swap on pageshow). Re-stamping
+ * is a resurrection channel, so it is gated harder than passive observation:
+ * the id must be currently valid, must never have been superseded, and must
+ * have been positively verified as the active installation at least once.
+ * Residual (documented in SECURITY.md): DOM-only identity cannot resist a
+ * page that rewrites the stamp to a recorded stale id before the stale world
+ * ever observes the foreign stamp — such a world never latches and still
+ * believes itself current. The impact is bounded because every competing
+ * world is the same extension code, the atomic per-event keydown lock keeps
+ * handling single-owner, and the page can already deny navigation outright
+ * by deleting the stamp. Closing the residual requires a page-inaccessible
+ * ordering channel (e.g. a background-issued generation nonce), which is a
+ * protocol change deferred deliberately.
+ */
+export function mayRepairInstallation(handlerId: number): boolean {
+    if (handlerId === 0 || !Number.isFinite(handlerId)) return false;
+    if (supersededIds.has(handlerId)) return false;
+    return selfVerifiedIds.has(handlerId);
 }
 
 /** Returns true when `handlerId` is still the active DOM-stamped installation. */
@@ -72,6 +105,7 @@ export function isCurrentInstall(handlerId: number): boolean {
                 supersededIds.add(handlerId);
                 return false;
             }
+            selfVerifiedIds.add(handlerId);
             return true;
         }
         // Absent stamp. Library consumers and most unit fixtures never stamp

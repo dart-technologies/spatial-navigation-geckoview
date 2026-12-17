@@ -6,6 +6,10 @@
  *  - focus-cycle-full-rescan-amplification
  *  - menu-toggle-ancestor-click-redirection
  *  - fieldset-disabled-focusable-phantom (unit-testable portion)
+ *  - trusted-click-cross-origin-frame-redirection (round 4)
+ *  - menu-toggle-ancestor-click-redirection-bypass (round 4)
+ *  - page-tamperable-installation-identity-bypass-unfixed (round 4)
+ *  - menu-submenu-detection-aggregate-walk-dos (round 4)
  */
 
 import { test, describe, beforeEach, afterEach } from 'node:test';
@@ -519,5 +523,354 @@ describe('handler-counter-nan-installation-bypass (round 2)', () => {
         attachHandlers(state);
         const counter = document.documentElement.getAttribute('data-spatnav-handler-counter');
         assert.equal(counter, '1', 'out-of-range counter resets rather than propagating');
+    });
+});
+
+describe('trusted-click-cross-origin-frame-redirection (round 4)', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => {
+        removeBrowserBridge();
+        teardownDomEnv();
+    });
+
+    function geometricHitTest(
+        elements: Array<{ el: HTMLElement; x: number; y: number; w: number; h: number }>
+    ) {
+        document.elementFromPoint = (px: number, py: number) => {
+            for (let i = elements.length - 1; i >= 0; i--) {
+                const r = elements[i]!;
+                if (px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h) return r.el;
+            }
+            return null;
+        };
+    }
+
+    test('iframe covering the entire focused container suppresses the trusted click', () => {
+        // Focusable wrapper containing a cross-origin iframe positioned over
+        // its whole rect: containment passes for the iframe hit, but the
+        // native MotionEvent would be delivered into the child browsing
+        // context — a different principal the content script never vetted.
+        const wrapper = attachElement(
+            createElement({ tagName: 'div', rect: { x: 0, y: 0, width: 200, height: 100 } })
+        );
+        wrapper.setAttribute('tabindex', '0');
+        wrapper.setAttribute('role', 'button');
+        const frame = createElement({ tagName: 'iframe', rect: { x: 0, y: 0, width: 200, height: 100 } });
+        wrapper.appendChild(frame);
+
+        geometricHitTest([
+            { el: wrapper, x: 0, y: 0, w: 200, h: 100 },
+            { el: frame, x: 0, y: 0, w: 200, h: 100 },
+        ]);
+
+        let wrapperClicks = 0;
+        wrapper.click = () => wrapperClicks++;
+
+        setActiveElement(wrapper);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const capture = installBrowserBridge();
+
+        handleKeyDown(
+            createKeyboardEvent({ key: 'Enter', timeStamp: 910 }),
+            createTestState([wrapper], { handlerId: 1 })
+        );
+
+        assert.equal(
+            capture.count,
+            0,
+            'trusted click must never be spent where every in-target point routes into a frame'
+        );
+        assert.equal(wrapperClicks, 1, 'untrusted fallback still activates the focused wrapper');
+    });
+
+    test('iframe over only the center still yields a same-document point or nothing', () => {
+        // Partial coverage: the center hits the frame but corners hit the
+        // wrapper itself. Any trusted click spent must land OUTSIDE the
+        // frame's region — never inside it.
+        const wrapper = attachElement(
+            createElement({ tagName: 'div', rect: { x: 0, y: 0, width: 200, height: 100 } })
+        );
+        wrapper.setAttribute('tabindex', '0');
+        wrapper.setAttribute('role', 'button');
+        const frame = createElement({ tagName: 'iframe', rect: { x: 60, y: 25, width: 80, height: 50 } });
+        wrapper.appendChild(frame);
+
+        geometricHitTest([
+            { el: wrapper, x: 0, y: 0, w: 200, h: 100 },
+            { el: frame, x: 60, y: 25, w: 80, h: 50 },
+        ]);
+
+        setActiveElement(wrapper);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const capture = installBrowserBridge();
+
+        handleKeyDown(
+            createKeyboardEvent({ key: 'Enter', timeStamp: 911 }),
+            createTestState([wrapper], { handlerId: 1 })
+        );
+
+        if (capture.count > 0) {
+            const msg = capture.messages[0] as { x: number; y: number };
+            // DPR is 2 in the test env; frame css region x 60-140, y 25-75.
+            const cssX = msg.x / 2;
+            const cssY = msg.y / 2;
+            const insideFrame = cssX >= 60 && cssX < 140 && cssY >= 25 && cssY < 75;
+            assert.equal(
+                insideFrame,
+                false,
+                `trusted click must never land inside the frame region (${cssX},${cssY})`
+            );
+        }
+    });
+
+    test('object/embed hits are refused exactly like iframes', () => {
+        const wrapper = attachElement(
+            createElement({ tagName: 'div', rect: { x: 0, y: 0, width: 200, height: 100 } })
+        );
+        wrapper.setAttribute('tabindex', '0');
+        wrapper.setAttribute('role', 'button');
+        const embed = createElement({ tagName: 'embed', rect: { x: 0, y: 0, width: 200, height: 100 } });
+        wrapper.appendChild(embed);
+
+        geometricHitTest([
+            { el: wrapper, x: 0, y: 0, w: 200, h: 100 },
+            { el: embed, x: 0, y: 0, w: 200, h: 100 },
+        ]);
+
+        let wrapperClicks = 0;
+        wrapper.click = () => wrapperClicks++;
+
+        setActiveElement(wrapper);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const capture = installBrowserBridge();
+
+        handleKeyDown(
+            createKeyboardEvent({ key: 'Enter', timeStamp: 912 }),
+            createTestState([wrapper], { handlerId: 1 })
+        );
+
+        assert.equal(capture.count, 0, 'embed/object hits are equally refused');
+        assert.equal(wrapperClicks, 1);
+    });
+});
+
+describe('menu-toggle-ancestor-click-redirection-bypass (round 4)', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => {
+        removeBrowserBridge();
+        teardownDomEnv();
+    });
+
+    function geometricHitTest(
+        elements: Array<{ el: HTMLElement; x: number; y: number; w: number; h: number }>
+    ) {
+        document.elementFromPoint = (px: number, py: number) => {
+            for (let i = elements.length - 1; i >= 0; i--) {
+                const r = elements[i]!;
+                if (px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h) return r.el;
+            }
+            return null;
+        };
+    }
+
+    function buildCleanToggle() {
+        const toggle = attachElement(
+            createElement({ tagName: 'div', rect: { x: 100, y: 100, width: 200, height: 60 } })
+        );
+        toggle.setAttribute('role', 'button');
+        toggle.setAttribute('aria-haspopup', 'true');
+        toggle.setAttribute('tabindex', '0');
+        const label = createElement({ tagName: 'span', rect: { x: 110, y: 110, width: 80, height: 20 } });
+        toggle.appendChild(label);
+        geometricHitTest([
+            { el: toggle, x: 100, y: 100, w: 200, h: 60 },
+            { el: label, x: 110, y: 110, w: 80, h: 20 },
+        ]);
+        return { toggle, label };
+    }
+
+    test('custom-element descendant disqualifies escalation (potential closed-shadow host)', () => {
+        const { toggle, label } = buildCleanToggle();
+        const panel = createElement({ tagName: 'x-panel', rect: { x: 0, y: 0, width: 5, height: 5 } });
+        toggle.appendChild(panel);
+
+        setActiveElement(label);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const capture = installBrowserBridge();
+
+        handleKeyDown(
+            createKeyboardEvent({ key: 'Enter', timeStamp: 913 }),
+            createTestState([label], { handlerId: 1 })
+        );
+
+        assert.equal(capture.count, 1, 'span activation takes the native path');
+        const msg = capture.messages[0] as { x: number; y: number };
+        // label center (150,120) scaled by DPR 2 — NOT the toggle center (200,130).
+        assert.equal(msg.x, 300, 'no escalation: click derives from the focused label');
+        assert.equal(msg.y, 240);
+    });
+
+    test('open shadow root containing a button disqualifies escalation', () => {
+        const { toggle, label } = buildCleanToggle();
+        const host = createElement({ tagName: 'div', rect: { x: 0, y: 0, width: 5, height: 5 } });
+        const shadow = host.attachShadow({ mode: 'open' });
+        shadow.appendChild(document.createElement('button'));
+        toggle.appendChild(host);
+
+        setActiveElement(label);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const capture = installBrowserBridge();
+
+        handleKeyDown(
+            createKeyboardEvent({ key: 'Enter', timeStamp: 914 }),
+            createTestState([label], { handlerId: 1 })
+        );
+
+        assert.equal(capture.count, 1);
+        const msg = capture.messages[0] as { x: number; y: number };
+        assert.equal(msg.x, 300, 'shadow-interactive content blocks escalation');
+        assert.equal(msg.y, 240);
+    });
+
+    test('label descendant disqualifies escalation (activation forwarding)', () => {
+        const { toggle, label } = buildCleanToggle();
+        const fwd = createElement({ tagName: 'label', rect: { x: 0, y: 0, width: 5, height: 5 } });
+        toggle.appendChild(fwd);
+
+        setActiveElement(label);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const capture = installBrowserBridge();
+
+        handleKeyDown(
+            createKeyboardEvent({ key: 'Enter', timeStamp: 915 }),
+            createTestState([label], { handlerId: 1 })
+        );
+
+        assert.equal(capture.count, 1);
+        const msg = capture.messages[0] as { x: number; y: number };
+        assert.equal(msg.x, 300, 'label content blocks escalation');
+        assert.equal(msg.y, 240);
+    });
+
+    test('clean decorative toggle still escalates after the composed-tree hardening', () => {
+        const { label } = buildCleanToggle();
+
+        setActiveElement(label);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const capture = installBrowserBridge();
+
+        handleKeyDown(
+            createKeyboardEvent({ key: 'Enter', timeStamp: 916 }),
+            createTestState([label], { handlerId: 1 })
+        );
+
+        assert.equal(capture.count, 1, 'native path taken');
+        const msg = capture.messages[0] as { x: number; y: number };
+        // Toggle center (200,130) — escalation preserved for genuinely clean toggles.
+        assert.equal(msg.x, 400);
+        assert.equal(msg.y, 260);
+    });
+});
+
+describe('page-tamperable-installation-identity-bypass-unfixed (round 4)', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => {
+        removeBrowserBridge();
+        teardownDomEnv();
+    });
+
+    test('attachHandlers synchronously self-verifies, enabling legitimate repair', async () => {
+        const { mayRepairInstallation } = await import('../utils/installation');
+        const state = createTestState([]);
+        attachHandlers(state);
+        const stamped = Number(document.documentElement.getAttribute('data-spatnav-handler-id'));
+        assert.ok(Number.isFinite(stamped) && stamped !== 0);
+        assert.equal(
+            mayRepairInstallation(stamped),
+            true,
+            'a verifiably-active, never-superseded world may repair after document swap'
+        );
+    });
+
+    test('superseded world can never repair, even after stamp replay of its own id', async () => {
+        const { mayRepairInstallation, isCurrentInstall } = await import('../utils/installation');
+        const state = createTestState([]);
+        attachHandlers(state);
+        const ownId = Number(document.documentElement.getAttribute('data-spatnav-handler-id'));
+
+        // A newer installation supersedes this world; the world observes the
+        // foreign stamp once (any keydown/event would do this).
+        document.documentElement.setAttribute('data-spatnav-handler-id', '99999999');
+        assert.equal(isCurrentInstall(ownId), false, 'foreign stamp observed');
+        assert.equal(mayRepairInstallation(ownId), false, 'supersession latches repair off');
+
+        // Page replays the recorded stale id — exact match must not revive.
+        document.documentElement.setAttribute('data-spatnav-handler-id', String(ownId));
+        assert.equal(isCurrentInstall(ownId), false, 'replay does not revalidate');
+        assert.equal(mayRepairInstallation(ownId), false, 'replay does not restore repair rights');
+    });
+
+    test('never-active or malformed ids have no repair rights', async () => {
+        const { mayRepairInstallation } = await import('../utils/installation');
+        assert.equal(mayRepairInstallation(0), false);
+        assert.equal(mayRepairInstallation(NaN), false);
+        assert.equal(mayRepairInstallation(424242), false, 'id never verified in this world');
+    });
+});
+
+describe('menu-submenu-detection-aggregate-walk-dos (round 4)', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => {
+        removeBrowserBridge();
+        teardownDomEnv();
+    });
+
+    test('pathological menu containers cannot force half a million node visits per keypress', async () => {
+        // Container with 64+ children, each a large non-interactive subtree
+        // just under the old per-walk cap. One shared budget across the whole
+        // activation must bound total inspection work.
+        const nav = attachElement(
+            createElement({ tagName: 'nav', rect: { x: 0, y: 0, width: 800, height: 600 } })
+        );
+        const toggle = createElement({ tagName: 'button', rect: { x: 10, y: 10, width: 100, height: 40 } });
+        toggle.setAttribute('aria-haspopup', 'true');
+        toggle.setAttribute('aria-expanded', 'true');
+        nav.appendChild(toggle);
+        for (let i = 0; i < 80; i++) {
+            const child = document.createElement('div');
+            for (let j = 0; j < 900; j++) {
+                const leaf = document.createElement('div');
+                child.appendChild(leaf);
+            }
+            nav.appendChild(child);
+        }
+
+        // Count element inspections via the matches() prototype — every
+        // interactive-descendant walk node goes through it.
+        const origMatches = Element.prototype.matches;
+        let inspections = 0;
+        Element.prototype.matches = function (this: Element, selector: string) {
+            inspections++;
+            return origMatches.call(this, selector);
+        } as typeof Element.prototype.matches;
+
+        try {
+            const { tryCloseOpenMenuToggle } = await import('../navigation/menu_toggle');
+            const state = createTestState([]);
+            document.elementFromPoint = () => document.body;
+            tryCloseOpenMenuToggle({
+                actionElement: toggle,
+                state,
+                event: createKeyboardEvent({ key: 'Enter', timeStamp: 917 }),
+                handlerId: 1,
+            });
+        } finally {
+            Element.prototype.matches = origMatches;
+        }
+
+        assert.ok(
+            inspections < 6000,
+            `one activation must stay in the low thousands of inspections; got ${inspections}`
+        );
     });
 });

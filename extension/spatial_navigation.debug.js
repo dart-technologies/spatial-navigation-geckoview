@@ -1054,6 +1054,52 @@ var SpatialNavigation = (function (exports) {
         }
     }
     /**
+     * Composed-tree variant of `walkElementsBounded` that also descends into OPEN
+     * shadow roots. Needed when a proof must inspect everything a click can hit:
+     * hit-testing retargets shadow content to the host, but the physical event
+     * pierces into the shadow tree — a light-DOM-only walk cannot prove a subtree
+     * is free of independent controls. Light children are still walked even when
+     * a shadow root suppresses their rendering; over-inspection only ever fails
+     * closed. Iterative with per-level lazy frames, so wide/deep hostile trees
+     * cost at most the shared budget. Closed shadow roots are undetectable from
+     * outside — callers needing a strict proof must treat potential hosts
+     * (custom elements) as disqualifying on their own.
+     */
+    function walkComposedElementsBounded(root, budget, visit) {
+        const frames = [{ nextChild: root.firstElementChild }];
+        while (frames.length > 0) {
+            if (budget.nodes <= 0) {
+                warnThrottled(log$g, 'dom-scan-node-budget', 10000, 'DOM scan hit node budget; truncating');
+                return;
+            }
+            const frame = frames[frames.length - 1];
+            if (!frame)
+                break;
+            const node = frame.nextChild;
+            if (!node) {
+                frames.pop();
+                continue;
+            }
+            frame.nextChild = node.nextElementSibling;
+            budget.nodes--;
+            // A visitor may stop the entire walk by returning exactly false.
+            if (visit(node) === false)
+                return;
+            if (node.firstElementChild) {
+                frames.push({ nextChild: node.firstElementChild });
+            }
+            try {
+                const shadow = node.shadowRoot;
+                if (shadow && shadow.firstElementChild) {
+                    frames.push({ nextChild: shadow.firstElementChild });
+                }
+            }
+            catch {
+                // Detached/mock nodes may throw on shadowRoot access; skip.
+            }
+        }
+    }
+    /**
      * Read at most `maxChars` of concatenated descendant text in document order,
      * visiting at most `maxNodes` nodes. Direct `textContent` concatenates an
      * unbounded attacker-controlled subtree; focus overlays/descriptions only need
@@ -1607,6 +1653,38 @@ var SpatialNavigation = (function (exports) {
      * not brick the current one.
      */
     const supersededIds = new Set();
+    /**
+     * Ids this world has positively verified as the active stamped installation at
+     * least once. Bootstrapped synchronously in `attachHandlers` immediately after
+     * stamping — the write+read cannot be interleaved by page script, so that one
+     * observation is guaranteed genuine. The pageshow repair path uses this to
+     * decide whether re-stamping is legitimate: a world that was never verifiably
+     * active has no business reviving itself into the document.
+     */
+    const selfVerifiedIds = new Set();
+    /**
+     * Whether this world may re-stamp `handlerId` into the document after a
+     * genuine lifecycle event (GeckoView document swap on pageshow). Re-stamping
+     * is a resurrection channel, so it is gated harder than passive observation:
+     * the id must be currently valid, must never have been superseded, and must
+     * have been positively verified as the active installation at least once.
+     * Residual (documented in SECURITY.md): DOM-only identity cannot resist a
+     * page that rewrites the stamp to a recorded stale id before the stale world
+     * ever observes the foreign stamp — such a world never latches and still
+     * believes itself current. The impact is bounded because every competing
+     * world is the same extension code, the atomic per-event keydown lock keeps
+     * handling single-owner, and the page can already deny navigation outright
+     * by deleting the stamp. Closing the residual requires a page-inaccessible
+     * ordering channel (e.g. a background-issued generation nonce), which is a
+     * protocol change deferred deliberately.
+     */
+    function mayRepairInstallation(handlerId) {
+        if (handlerId === 0 || !Number.isFinite(handlerId))
+            return false;
+        if (supersededIds.has(handlerId))
+            return false;
+        return selfVerifiedIds.has(handlerId);
+    }
     /** Returns true when `handlerId` is still the active DOM-stamped installation. */
     function isCurrentInstall(handlerId) {
         // Exactly-zero means the state never participated in stamped content-script
@@ -1636,6 +1714,7 @@ var SpatialNavigation = (function (exports) {
                     supersededIds.add(handlerId);
                     return false;
                 }
+                selfVerifiedIds.add(handlerId);
                 return true;
             }
             // Absent stamp. Library consumers and most unit fixtures never stamp
@@ -6453,6 +6532,23 @@ body *:focus, body *:focus-visible {
             y: clamp(y, 0, maxY),
         };
     }
+    /**
+     * Elements whose rendered area is a window into a DIFFERENT browsing context
+     * or principal: iframes/frames (child documents, potentially cross-origin),
+     * object/embed (nested documents or plugins), fencedframe/portal/webview
+     * (isolated embeds). Hit-testing never pierces them — elementFromPoint returns
+     * the element itself — but a native MotionEvent at those coordinates is
+     * delivered to the embedded context. Spending a trusted click there makes the
+     * extension a clickjacking deputy: the user focused and vetted the wrapper,
+     * yet the gesture lands inside a principal the content script cannot inspect.
+     */
+    const FRAME_LIKE_TAGS = new Set(['iframe', 'frame', 'object', 'embed', 'fencedframe', 'portal', 'webview']);
+    function isFrameLikeElement(el) {
+        if (!el)
+            return false;
+        const tagName = el.tagName;
+        return typeof tagName === 'string' && FRAME_LIKE_TAGS.has(tagName.toLowerCase());
+    }
     function isHitWithinTarget(hit, target) {
         if (!hit)
             return false;
@@ -6485,7 +6581,10 @@ body *:focus, body *:focus-visible {
             if (!Number.isFinite(clamped.x) || !Number.isFinite(clamped.y))
                 continue;
             const hit = document.elementFromPoint(clamped.x, clamped.y);
-            if (isHitWithinTarget(hit, target)) {
+            // A frame-like hit is within-target by containment yet delivers the
+            // native event to a different principal — treat it as occluded and
+            // keep scanning for a point that provably hits same-document content.
+            if (isHitWithinTarget(hit, target) && !isFrameLikeElement(hit)) {
                 return { x: clamped.x, y: clamped.y, label: point.label, hit, withinTarget: true };
             }
         }
@@ -6542,10 +6641,10 @@ body *:focus, body *:focus-visible {
             return false;
         }
     }
-    function hasInteractiveDescendant(el, selector) {
+    function hasInteractiveDescendant(el, selector, budget) {
         let found = false;
         try {
-            walkElementsBounded(el, { nodes: 1000 }, (node) => {
+            walkElementsBounded(el, budget, (node) => {
                 if (node.matches(selector)) {
                     found = true;
                     return false;
@@ -6558,7 +6657,9 @@ body *:focus, body *:focus-visible {
         }
         return found;
     }
-    function looksLikeSubmenu(el) {
+    function looksLikeSubmenu(el, budget) {
+        if (budget.nodes <= 0)
+            return false;
         const tag = el.tagName.toLowerCase();
         if (tag === 'ul' || tag === 'ol')
             return true;
@@ -6568,12 +6669,14 @@ body *:focus, body *:focus-visible {
         const className = safeGetAttr(el, 'class') || '';
         if (/(menu|submenu|dropdown|child)/i.test(className))
             return true;
-        return hasInteractiveDescendant(el, 'a[href], button, [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]');
+        return hasInteractiveDescendant(el, 'a[href], button, [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]', budget);
     }
-    function findNavigationRoot(start) {
+    function findNavigationRoot(start, budget) {
         let current = start;
         let depth = 0;
         while (current && depth < NAV_ROOT_DEPTH_LIMIT) {
+            if (budget.nodes <= 0)
+                return null;
             const tagName = current.tagName?.toLowerCase();
             if (tagName === 'nav' || tagName === 'header')
                 return current;
@@ -6582,7 +6685,7 @@ body *:focus, body *:focus-visible {
                 return current;
             const id = safeGetAttr(current, 'id') || '';
             if (id && /nav/i.test(id) && id.length <= 48) {
-                if (hasInteractiveDescendant(current, 'a, [role="menuitem"], [role="link"]')) {
+                if (hasInteractiveDescendant(current, 'a, [role="menuitem"], [role="link"]', budget)) {
                     return current;
                 }
             }
@@ -6591,36 +6694,48 @@ body *:focus, body *:focus-visible {
         }
         return null;
     }
-    function findAssociatedSubmenu(toggle) {
+    function findAssociatedSubmenu(toggle, budget, hint) {
         const ariaControls = safeGetAttr(toggle, 'aria-controls');
         if (ariaControls) {
             const controlled = document.getElementById(ariaControls);
             if (controlled && controlled.nodeType === 1)
                 return controlled;
         }
+        // Submenu identity rarely changes across the three detection passes of a
+        // single activation (initial, post-hover-exit, deferred fallback) — only
+        // its visibility/expanded state does. Reusing a still-connected hint
+        // avoids repeating the bounded-but-expensive sibling/child search.
+        if (hint && hint.isConnected)
+            return hint;
         const nextSibling = toggle.nextElementSibling;
-        if (nextSibling && nextSibling.nodeType === 1 && looksLikeSubmenu(nextSibling)) {
+        if (nextSibling && nextSibling.nodeType === 1 && looksLikeSubmenu(nextSibling, budget)) {
             return nextSibling;
         }
-        // Common wrappers for drop-down menus.
+        // Common wrappers for drop-down menus. The child scan shares ONE node
+        // budget with every other walk in this activation: per-walk caps alone
+        // still allowed ~512 x 1000 node visits per detection (x3 detections per
+        // keypress) — a main-thread stall on low-power TV hardware. The children
+        // cap is also lowered; real menu containers have a handful of children.
         const container = toggle.closest?.('.folder-parent, li, nav, header, [role="menuitem"]');
         if (container) {
             const children = container.children;
-            const maxChildren = Math.min(children.length, 512);
+            const maxChildren = Math.min(children.length, 64);
             for (let i = 0; i < maxChildren; i++) {
+                if (budget.nodes <= 0)
+                    return null;
                 const child = children[i];
                 if (!child || child === toggle)
                     continue;
-                if (child.nodeType === 1 && looksLikeSubmenu(child)) {
+                if (child.nodeType === 1 && looksLikeSubmenu(child, budget)) {
                     return child;
                 }
             }
         }
         return null;
     }
-    function detectMenuToggleState(toggle) {
+    function detectMenuToggleState(toggle, budget, hintSubmenu) {
         const ariaExpanded = safeGetAttr(toggle, 'aria-expanded');
-        const submenu = findAssociatedSubmenu(toggle);
+        const submenu = findAssociatedSubmenu(toggle, budget, hintSubmenu);
         if (ariaExpanded === 'true') {
             return { isOpen: true, ariaExpanded, submenu, reason: 'aria-expanded' };
         }
@@ -6771,14 +6886,19 @@ body *:focus, body *:focus-visible {
     }
     function tryCloseOpenMenuToggle(options) {
         const { actionElement, state, event, handlerId } = options;
-        const menuState = detectMenuToggleState(actionElement);
+        // One shared node budget for every walk this activation performs —
+        // initial detection, the post-hover-exit recheck, the navigation-root
+        // search, and the deferred fallback. Per-walk caps alone still permitted
+        // roughly half a million element visits per keypress on a hostile page.
+        const searchBudget = { nodes: 4000 };
+        const menuState = detectMenuToggleState(actionElement, searchBudget);
         if (!menuState.isOpen)
             return false;
         const closeHandlerId = handlerId;
         const parent = actionElement.parentElement;
         const parentContainer = parent && parent !== document.body && parent !== document.documentElement ? parent : null;
         const menuContainer = actionElement.closest?.('.folder-parent') || parentContainer || actionElement;
-        const navRoot = findNavigationRoot(actionElement);
+        const navRoot = findNavigationRoot(actionElement, searchBudget);
         const exclusions = [menuContainer, menuState.submenu, actionElement, navRoot].filter(Boolean);
         const submenuRect = menuState.submenu ? menuState.submenu.getBoundingClientRect() : null;
         const toggleRect = actionElement.getBoundingClientRect();
@@ -6797,7 +6917,7 @@ body *:focus, body *:focus-visible {
         }
         // 2. If hover-exit closed the menu, skip the outside click entirely.
         //    Outside clicks can steal focus or accidentally trigger nav chrome.
-        const afterHover = detectMenuToggleState(actionElement);
+        const afterHover = detectMenuToggleState(actionElement, searchBudget, menuState.submenu);
         if (!afterHover.isOpen) {
             debugLog(log$7, `menu closed via hover-exit (${menuState.reason}) — skipping outside click`);
             state.dirty = true;
@@ -6815,10 +6935,11 @@ body *:focus, body *:focus-visible {
         // 3. Still open — synthetic outside click as fallback. Defer to a later
         //    task to let any close transitions settle and avoid re-entrancy.
         setTimeout(() => {
-            const currentDomHandlerId = document.documentElement.getAttribute('data-spatnav-handler-id');
-            if (String(closeHandlerId) !== currentDomHandlerId)
+            // Latch-aware staleness guard — a raw stamp compare would re-validate
+            // on replay of this world's own recorded id after supersession.
+            if (!isCurrentInstall(closeHandlerId))
                 return;
-            const stillOpen = detectMenuToggleState(actionElement);
+            const stillOpen = detectMenuToggleState(actionElement, searchBudget, menuState.submenu);
             if (!stillOpen.isOpen)
                 return;
             const toggleRectNow = actionElement.getBoundingClientRect();
@@ -6889,8 +7010,7 @@ body *:focus, body *:focus-visible {
             // Restore focus to the toggle after the outside-click has propagated.
             // Native injection typically moves focus to the clicked element.
             setTimeout(() => {
-                const currentId2 = document.documentElement.getAttribute('data-spatnav-handler-id');
-                if (String(closeHandlerId) !== currentId2)
+                if (!isCurrentInstall(closeHandlerId))
                     return;
                 try {
                     actionElement.focus?.();
@@ -7135,11 +7255,14 @@ body *:focus, body *:focus-visible {
     }
     /**
      * Independently-interactive elements that must not exist inside a menu toggle
-     * for activation escalation to be safe. Approximates the focusable/interactive
-     * set conservatively — when in doubt, escalation is refused and the click
-     * simply bubbles to the toggle's own handlers from the focused element.
+     * for activation escalation to be safe. Includes frame-like embeds (a click
+     * there is delivered to a different principal), label elements (activation
+     * forwards to the labelled control), control-bearing media, and the wider
+     * ARIA widget roles — conservatively over-broad, since when in doubt
+     * escalation is refused and the click simply bubbles to the toggle's own
+     * handlers from the focused element.
      */
-    const INTERACTIVE_DESCENDANT_SELECTOR = 'a[href], button, input, select, textarea, summary, [contenteditable], [tabindex], [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="option"], [role="switch"], [role="checkbox"], [role="radio"]';
+    const INTERACTIVE_DESCENDANT_SELECTOR = 'a[href], button, input, select, textarea, summary, label, iframe, frame, object, embed, fencedframe, portal, webview, video[controls], audio[controls], [contenteditable], [tabindex], [role="button"], [role="link"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="tab"], [role="option"], [role="switch"], [role="checkbox"], [role="radio"], [role="treeitem"], [role="combobox"], [role="listbox"], [role="textbox"], [role="searchbox"], [role="slider"], [role="spinbutton"]';
     /**
      * Decide whether activation may escalate from the focused element to an
      * ancestor menu toggle. HTML/ARIA nesting validity cannot be relied on for a
@@ -7149,15 +7272,34 @@ body *:focus, body *:focus-visible {
      * focused element itself — whether a sibling control or an interactive
      * wrapper between the focused element and the toggle — a click point derived
      * from the toggle's rect could resolve onto that element instead of the
-     * control the user focused. The walk is budget-bounded; hitting the budget
-     * fails closed (no escalation), which is always safe because activation of
-     * the focused element still bubbles through the toggle's handlers.
+     * control the user focused. The walk is composed-tree-aware: hit-testing
+     * retargets shadow content to its host while physical clicks pierce into it,
+     * so open shadow roots are walked under the same shared budget. Closed shadow
+     * roots are undetectable from outside, and built-in elements (div/span/…)
+     * can carry them — any custom element descendant is therefore disqualifying
+     * as a potential unverifiable host. The walk is budget-bounded; hitting the
+     * budget fails closed (no escalation), which is always safe because
+     * activation of the focused element still bubbles through the toggle's
+     * handlers. Residual: a hostile page can plant a CLOSED shadow root on a
+     * plain built-in descendant, which no inspection can detect — the impact is
+     * bounded to same-principal redirection, which the page can already achieve
+     * through the trusted keydown's own user activation (documented in
+     * SECURITY.md).
      */
     function isSafeToggleEscalation(toggle, focused) {
         let safe = true;
         const budget = { nodes: 1000 };
-        walkElementsBounded(toggle, budget, (el) => {
-            if (el !== focused && el.matches?.(INTERACTIVE_DESCENDANT_SELECTOR)) {
+        walkComposedElementsBounded(toggle, budget, (el) => {
+            if (el === focused)
+                return undefined;
+            const tagName = el.tagName?.toLowerCase?.() ?? '';
+            // Custom elements can host CLOSED shadow roots whose contents no
+            // inspection can verify — disqualify unconditionally.
+            if (tagName.includes('-')) {
+                safe = false;
+                return false;
+            }
+            if (el.matches?.(INTERACTIVE_DESCENDANT_SELECTOR)) {
                 safe = false;
                 return false;
             }
@@ -7254,7 +7396,12 @@ body *:focus, body *:focus-visible {
         // one of its descendants, do not click the occluder. The activation target
         // remains the element the user actually focused; trusted native injection
         // additionally requires a verified in-target hit below.
-        const clickTarget = isHitWithinTarget(initialHit, actionElement) ? initialHit : actionElement;
+        // Frame-like hits are excluded even when contained: the native event at
+        // those coordinates would be delivered into the embedded context, a
+        // different principal the vetted focused element never authorized.
+        const clickTarget = isHitWithinTarget(initialHit, actionElement) && !isFrameLikeElement(initialHit)
+            ? initialHit
+            : actionElement;
         const picked = pickClickPoint(clickTarget);
         const x = picked.x;
         const y = picked.y;
@@ -7273,7 +7420,16 @@ body *:focus, body *:focus-visible {
             buttons: 1,
             detail: 1,
         };
-        const canUseTrustedNativeClick = useNativeClick && picked.withinTarget && Number.isFinite(picked.x) && Number.isFinite(picked.y);
+        // The frame-like guard is defense in depth: pickClickPoint already refuses
+        // frame-like hits, but if the activation target itself embeds a browsing
+        // context there is no same-principal recipient anywhere in its rect.
+        const canUseTrustedNativeClick = useNativeClick &&
+            picked.withinTarget &&
+            Number.isFinite(picked.x) &&
+            Number.isFinite(picked.y) &&
+            !isFrameLikeElement(actionElement) &&
+            !isFrameLikeElement(clickTarget) &&
+            !isFrameLikeElement(picked.hit);
         if (useNativeClick && !canUseTrustedNativeClick) {
             log$6.warn('native click suppressed: target point is occluded or untestable; using untrusted JS click');
         }
@@ -7641,6 +7797,11 @@ body *:focus, body *:focus-visible {
         }
         document.documentElement.setAttribute(HANDLER_ID_ATTR, String(handlerId));
         state.handlerId = handlerId;
+        // Synchronously bootstrap self-verified installation memory. The write
+        // above and this read-back execute in one uninterrupted task, so this is
+        // the single guaranteed checkpoint where the stamp is known to be this
+        // world's own — later observations can be preempted by page rewriting.
+        isCurrentInstall(handlerId);
         window.__SPATIAL_NAV_HANDLER_ID__ = handlerId;
         window.__SPATIAL_NAV_KEYDOWN_COUNT__ = 0;
         // Capture handlerId in closure — `state.handlerId` gets overwritten by newer handlers.
@@ -9074,6 +9235,14 @@ body *:focus, body *:focus-visible {
         // keydown listener captured the original handlerId in closure and short-
         // circuits when the DOM attribute disagrees — without this restamp the
         // listener would silently drop every keystroke after a document swap.
+        // Re-stamping is a resurrection channel, so it is gated here as well as
+        // at the pageshow listener: a superseded or never-verified world must not
+        // rebuild itself into the document no matter which caller future refactors
+        // add.
+        if (!mayRepairInstallation(state.handlerId)) {
+            debugLog(log, 'pageshow: repair refused — installation superseded or never verified');
+            return;
+        }
         document.documentElement.setAttribute(HANDLER_ID_ATTR, String(state.handlerId));
         if (needsOverlay) {
             state.overlayHost = null;
@@ -9212,17 +9381,20 @@ body *:focus, body *:focus-visible {
         // 17. Hide overlay when focus leaves the document (e.g., returning to address bar).
         // Stale injections must stay inert here too: unlike keyboard/bridge listeners
         // these otherwise have no guard and accumulate across GeckoView re-injection.
-        const isCurrentInstall = () => String(installedHandlerId) === document.documentElement.getAttribute(HANDLER_ID_ATTR);
+        // All installation guards in this module route through the latch-aware
+        // shared isCurrentInstall: raw string compares would re-validate on stamp
+        // replay (reviving listeners the supersession latch retired) and never
+        // contribute observations to the latch.
         window.addEventListener('blur', (event) => {
             if (event.isTrusted === false)
                 return;
-            if (isCurrentInstall())
+            if (isCurrentInstall(installedHandlerId))
                 suppressOverlay(state, 'window.blur');
         });
         document.addEventListener('visibilitychange', (event) => {
             if (event.isTrusted === false)
                 return;
-            if (isCurrentInstall() && document.hidden)
+            if (isCurrentInstall(installedHandlerId) && document.hidden)
                 suppressOverlay(state, 'document.hidden');
         });
         // `spatialNavigationExit` is an outbound notification for hosts, not an
@@ -9267,7 +9439,7 @@ body *:focus, body *:focus-visible {
         // suppress stays true, the HUD shows "suppressed", and the next
         // `scheduleOverlayUpdate` is silently early-returned.
         document.addEventListener('spatnav-clear-suppress', () => {
-            if (String(installedHandlerId) !== document.documentElement.getAttribute(HANDLER_ID_ATTR))
+            if (!isCurrentInstall(installedHandlerId))
                 return;
             const now = Date.now();
             if (now - lastClearSuppressBridgeAt < HOST_BRIDGE_MIN_INTERVAL_MS)
@@ -9314,7 +9486,7 @@ body *:focus, body *:focus-visible {
             }
         });
         document.addEventListener('spatnav-engage-overlay', () => {
-            if (String(installedHandlerId) !== document.documentElement.getAttribute(HANDLER_ID_ATTR))
+            if (!isCurrentInstall(installedHandlerId))
                 return;
             const now = Date.now();
             if (now - lastEngageOverlayBridgeAt < HOST_BRIDGE_MIN_INTERVAL_MS)
@@ -9378,6 +9550,14 @@ body *:focus, body *:focus-visible {
             // the document is preferable to leaving every listener permanently
             // inert. When a stamp is present, exact mismatch still means stale.
             if (installedHandlerId !== state.handlerId)
+                return;
+            // Re-stamping is a resurrection channel: a superseded world must never
+            // revive itself, so repair requires the latch-aware repair gate — the
+            // world must be currently valid, never superseded, and positively
+            // self-verified. The raw foreign-stamp check below remains as
+            // belt-and-braces for the pre-observation replay window (documented
+            // in SECURITY.md).
+            if (!mayRepairInstallation(installedHandlerId))
                 return;
             const stampedHandlerId = document.documentElement.getAttribute(HANDLER_ID_ATTR);
             if (stampedHandlerId !== null && stampedHandlerId !== String(installedHandlerId))
