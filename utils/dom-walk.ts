@@ -8,7 +8,7 @@
  * is safe to depend on from anywhere.
  */
 
-import { createLogger } from './logger';
+import { createLogger, warnThrottled } from './logger';
 
 const log = createLogger('DOM');
 
@@ -31,18 +31,94 @@ export const MAX_SCAN_NODES = 100_000;
 export function walkElementsBounded(
     root: ParentNode,
     budget: { nodes: number },
-    visit: (el: Element) => void
+    visit: (el: Element) => unknown
 ): void {
     const pending: Element[] = [];
     let node: Element | null = root.firstElementChild;
     while (node) {
         if (budget.nodes <= 0) {
-            log.warn('DOM scan hit node budget; truncating');
+            warnThrottled(log, 'dom-scan-node-budget', 10_000, 'DOM scan hit node budget; truncating');
             break;
         }
         budget.nodes--;
-        visit(node);
+        // A visitor may stop the entire scan by returning exactly false. Any
+        // other value (including undefined) preserves the historical walk.
+        if (visit(node) === false) break;
         if (node.nextElementSibling) pending.push(node.nextElementSibling);
         node = node.firstElementChild ?? pending.pop() ?? null;
     }
+}
+
+/**
+ * Read at most `maxChars` of concatenated descendant text in document order,
+ * visiting at most `maxNodes` nodes. Direct `textContent` concatenates an
+ * unbounded attacker-controlled subtree; focus overlays/descriptions only need
+ * a short prefix, so use this in hot paths instead.
+ */
+export function getBoundedTextContent(root: Node, maxChars = 256, maxNodes = 1000): string {
+    let text = '';
+    let visited = 0;
+    const stack: Array<{ node: Node; nextChild: number }> = [{ node: root, nextChild: 0 }];
+
+    while (stack.length > 0 && visited < maxNodes && text.length < maxChars) {
+        const frame = stack[stack.length - 1];
+        if (!frame) break;
+        const children = frame.node.childNodes;
+        if (frame.nextChild >= children.length) {
+            stack.pop();
+            continue;
+        }
+        const child = children[frame.nextChild];
+        frame.nextChild++;
+        if (!child) continue;
+        visited++;
+        if (child.nodeType === 3) {
+            text += (child.nodeValue || '').slice(0, maxChars - text.length);
+            continue;
+        }
+        if (child.childNodes.length > 0) {
+            stack.push({ node: child, nextChild: 0 });
+        }
+    }
+
+    return text;
+}
+
+/**
+ * Parent traversal that crosses open shadow-root boundaries.
+ *
+ * `parentElement` stops at a shadow root, so visibility and containment checks
+ * built on it incorrectly treat shadow descendants as outside `aria-hidden`
+ * wrappers and focus-group containers on the host. The composed-tree parent of
+ * a top-level shadow child is the shadow host.
+ */
+export function getShadowAwareParent(element: Element): Element | null {
+    const parent = element.parentElement;
+    if (parent) return parent;
+    try {
+        const root = element.getRootNode?.();
+        if (root && root.nodeType === 11) {
+            return ((root as ShadowRoot).host as Element | null) ?? null;
+        }
+    } catch {
+        // Detached/mock nodes may not support getRootNode.
+    }
+    return null;
+}
+
+/**
+ * Shadow-inclusive containment check with a bounded ancestry walk.
+ *
+ * Native `contains()` is light-DOM-only: a container does not report nodes in
+ * its descendants' open shadow roots. Navigation boundaries are visual/composed
+ * tree concepts, so boundary enforcement must cross those roots. The depth cap
+ * also prevents pathological/cyclic host arrangements from causing unbounded work.
+ */
+export function containsShadowAware(container: Element, node: Element, maxAncestors = 128): boolean {
+    let current: Element | null = node;
+    for (let depth = 0; current && depth < maxAncestors; depth++) {
+        if (current === container) return true;
+        current = getShadowAwareParent(current);
+    }
+    return false;
 }

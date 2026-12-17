@@ -8,14 +8,14 @@
 import { describe, it, beforeEach } from 'node:test';
 import assert from 'node:assert';
 
-import type { SpatialNavConfig, Direction } from '../core/config';
+import type { PartialSpatialNavConfig, Direction } from '../core/config';
 import type { FocusableEntry } from '../core/state';
 
 // Extend globalThis for test globals
 declare global {
-    var spatialNavConfig: Partial<SpatialNavConfig> | undefined;
+    var spatialNavConfig: PartialSpatialNavConfig | undefined;
 
-    var flutterSpatialNavConfig: Partial<SpatialNavConfig> | undefined;
+    var flutterSpatialNavConfig: PartialSpatialNavConfig | undefined;
 
     var innerWidth: number;
 

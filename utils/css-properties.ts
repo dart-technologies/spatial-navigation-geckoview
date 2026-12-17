@@ -14,7 +14,8 @@
  * @see https://drafts.csswg.org/css-scroll-snap-1/
  */
 
-import { getConfig, type ScoringMode } from '../core/config';
+import { getConfig, type ScoringMode, type SpatialNavConfig } from '../core/config';
+import { getShadowAwareParent } from './dom-walk';
 
 export type NavContain = 'auto' | 'contain';
 export type NavAction = 'auto' | 'focus' | 'scroll';
@@ -29,9 +30,10 @@ export interface CSSNavProperties {
 /**
  * Get all CSS navigation properties for an element.
  */
-export function getCSSNavProperties(element: Element): CSSNavProperties {
-    const config = getConfig();
-
+export function getCSSNavProperties(
+    element: Element,
+    config: SpatialNavConfig = getConfig()
+): CSSNavProperties {
     // Return defaults if CSS properties disabled
     if (!config.useCSSProperties) {
         return {
@@ -66,8 +68,8 @@ export function getCSSNavProperties(element: Element): CSSNavProperties {
  * Get the navigation contain value for an element.
  * If 'contain', navigation should not exit this element's subtree.
  */
-export function getCSSNavContain(element: Element): NavContain {
-    return getCSSNavProperties(element).contain;
+export function getCSSNavContain(element: Element, config: SpatialNavConfig = getConfig()): NavContain {
+    return getCSSNavProperties(element, config).contain;
 }
 
 /**
@@ -76,8 +78,8 @@ export function getCSSNavContain(element: Element): NavContain {
  * - 'scroll': scroll instead of focusing
  * - 'auto': default behavior
  */
-export function getCSSNavAction(element: Element): NavAction {
-    return getCSSNavProperties(element).action;
+export function getCSSNavAction(element: Element, config: SpatialNavConfig = getConfig()): NavAction {
+    return getCSSNavProperties(element, config).action;
 }
 
 /**
@@ -85,29 +87,35 @@ export function getCSSNavAction(element: Element): NavAction {
  * - 'grid': use grid-aligned navigation
  * - 'normal': use standard geometric navigation
  */
-export function getCSSNavFunction(element: Element): NavFunction {
-    return getCSSNavProperties(element).function;
+export function getCSSNavFunction(element: Element, config: SpatialNavConfig = getConfig()): NavFunction {
+    return getCSSNavProperties(element, config).function;
 }
 
 /**
  * Find the nearest navigation container for an element.
  * A container is an element with --spatial-navigation-contain: contain.
  */
-export function findNavigationContainer(element: Element): Element | null {
-    const config = getConfig();
-
+export function findNavigationContainer(
+    element: Element,
+    config: SpatialNavConfig = getConfig()
+): Element | null {
     // Skip if CSS properties disabled
     if (!config.useCSSProperties) {
         return null;
     }
 
-    let current: Element | null = element.parentElement;
+    let current: Element | null = getShadowAwareParent(element);
+    const MAX_CSS_ANCESTORS = 64;
 
-    while (current && current !== document.documentElement) {
-        if (getCSSNavContain(current) === 'contain') {
+    for (
+        let depth = 0;
+        current && current !== document.documentElement && depth < MAX_CSS_ANCESTORS;
+        depth++
+    ) {
+        if (getCSSNavContain(current, config) === 'contain') {
             return current;
         }
-        current = current.parentElement;
+        current = getShadowAwareParent(current);
     }
 
     return null;
@@ -117,9 +125,10 @@ export function findNavigationContainer(element: Element): Element | null {
  * Get effective scoring mode for an element.
  * Combines config setting with CSS --spatial-navigation-function.
  */
-export function getEffectiveScoringMode(element: Element): ScoringMode {
-    const config = getConfig();
-
+export function getEffectiveScoringMode(
+    element: Element,
+    config: SpatialNavConfig = getConfig()
+): ScoringMode {
     // Config override takes precedence
     if (config.scoringMode === 'grid') {
         return 'grid';
@@ -127,7 +136,7 @@ export function getEffectiveScoringMode(element: Element): ScoringMode {
 
     // Check CSS property if enabled
     if (config.useCSSProperties) {
-        const cssFunction = getCSSNavFunction(element);
+        const cssFunction = getCSSNavFunction(element, config);
         if (cssFunction === 'grid') {
             return 'grid';
         }
@@ -139,18 +148,21 @@ export function getEffectiveScoringMode(element: Element): ScoringMode {
 /**
  * Check if navigation should be contained within an element's subtree.
  */
-export function isNavigationContained(element: Element): boolean {
-    return getCSSNavContain(element) === 'contain';
+export function isNavigationContained(element: Element, config: SpatialNavConfig = getConfig()): boolean {
+    return getCSSNavContain(element, config) === 'contain';
 }
 
 /**
  * Check if an element or its ancestors have containment.
  */
-export function hasNavigationContainment(element: Element): {
+export function hasNavigationContainment(
+    element: Element,
+    config: SpatialNavConfig = getConfig()
+): {
     contained: boolean;
     container: Element | null;
 } {
-    const container = findNavigationContainer(element);
+    const container = findNavigationContainer(element, config);
     return {
         contained: container !== null,
         container,
@@ -258,16 +270,20 @@ function parseScrollSnapAlign(value: string): { blockAlign: ScrollSnapAlign; inl
 
     const parts = normalized.split(/\s+/);
 
+    const valid = new Set<ScrollSnapAlign>(['none', 'start', 'end', 'center']);
+    const parsePart = (part: string | undefined): ScrollSnapAlign =>
+        valid.has(part as ScrollSnapAlign) ? (part as ScrollSnapAlign) : 'none';
+
     // Single value applies to both axes
     if (parts.length === 1) {
-        const align = parts[0] as ScrollSnapAlign;
+        const align = parsePart(parts[0]);
         return { blockAlign: align, inlineAlign: align };
     }
 
     // Two values: block (first) and inline (second)
     return {
-        blockAlign: (parts[0] || 'none') as ScrollSnapAlign,
-        inlineAlign: (parts[1] || 'none') as ScrollSnapAlign,
+        blockAlign: parsePart(parts[0]),
+        inlineAlign: parsePart(parts[1]),
     };
 }
 
@@ -343,14 +359,19 @@ export function getScrollSnapAlign(element: Element): ScrollSnapAlignInfo {
  * @returns Scroll snap container or null
  */
 export function findScrollSnapContainer(element: Element): Element | null {
-    let current: Element | null = element.parentElement;
+    let current: Element | null = getShadowAwareParent(element);
+    const MAX_SNAP_ANCESTORS = 64;
 
-    while (current && current !== document.documentElement) {
+    for (
+        let depth = 0;
+        current && current !== document.documentElement && depth < MAX_SNAP_ANCESTORS;
+        depth++
+    ) {
         const info = getScrollSnapInfo(current);
         if (info.isSnapContainer) {
             return current;
         }
-        current = current.parentElement;
+        current = getShadowAwareParent(current);
     }
 
     return null;
@@ -382,6 +403,9 @@ export function getSnapPoints(container: Element): Element[] {
     let scanned = 0;
     while (stack.length > 0 && scanned < MAX_SNAP_SCAN_NODES) {
         const frame = stack[stack.length - 1];
+        if (!frame) {
+            break;
+        }
         const kids = frame.el.children;
         if (frame.i >= kids.length) {
             stack.pop();
@@ -390,6 +414,9 @@ export function getSnapPoints(container: Element): Element[] {
         const child = kids[frame.i];
         frame.i++;
         scanned++;
+        if (!child) {
+            continue;
+        }
         if (getScrollSnapAlign(child).hasSnapAlign) {
             snapPoints.push(child);
         }
@@ -409,9 +436,10 @@ export function getSnapPoints(container: Element): Element[] {
  * @param element - Element to check
  * @returns Whether to prefer grid mode
  */
-export function shouldUseGridForScrollSnap(element: Element): boolean {
-    const config = getConfig();
-
+export function shouldUseGridForScrollSnap(
+    element: Element,
+    config: SpatialNavConfig = getConfig()
+): boolean {
     // Respect explicit config setting
     if (config.scoringMode === 'grid') {
         return true;

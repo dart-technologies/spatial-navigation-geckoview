@@ -14,21 +14,35 @@
  *    message/response bodies.
  */
 
-import { createLogger } from './utils/logger';
+import { createLogger, debugLog } from './utils/logger';
 import { createNativeSender } from './messaging/native-host';
-import { OUTBOUND_MESSAGE_TYPES } from './messaging/types';
+import { sanitizeOutboundMessage } from './messaging/schema';
 import type { BrowserRuntime } from './globals';
 
 const log = createLogger('Background');
-
-/** Known outbound message types — anything else is dropped, not relayed. */
-const ALLOWED_TYPES = new Set<string>(OUTBOUND_MESSAGE_TYPES);
 
 /** Probe-and-lock native sender shared across all relayed messages. */
 const sendToNative = createNativeSender();
 
 interface SendResponse {
     (response: { success: boolean; nativeUser?: unknown; error?: string }): void;
+}
+
+/** Strip control characters and cap native error text before logs/responses. */
+function sanitizeErrorText(error: unknown): string {
+    const raw =
+        error instanceof Error
+            ? `${error.name}: ${error.message}`
+            : typeof (error as { message?: string })?.message === 'string'
+              ? (error as { message: string }).message
+              : String(error);
+    const boundedRaw = raw.slice(0, 256);
+    let clean = '';
+    for (let i = 0; i < boundedRaw.length; i++) {
+        const code = boundedRaw.charCodeAt(i);
+        clean += code <= 0x1f || (code >= 0x7f && code <= 0x9f) ? ' ' : boundedRaw[i];
+    }
+    return clean;
 }
 
 /**
@@ -51,12 +65,15 @@ try {
     } else {
         runtime.onMessage.addListener((message: unknown, sender: unknown, sendResponse: SendResponse) => {
             const type = (message as { type?: unknown } | null)?.type;
-            log.debug(`received message: ${typeof type === 'string' ? type : '<no-type>'}`);
+            debugLog(log, `received message: ${typeof type === 'string' ? type : '<no-type>'}`);
 
-            // Reject unknown message types before they reach the native host.
-            if (typeof type !== 'string' || !ALLOWED_TYPES.has(type)) {
-                log.warn(`dropping message with unknown type: ${String(type)}`);
-                sendResponse({ success: false, error: 'unknown message type' });
+            // Validate the complete runtime payload, not just the type. The
+            // returned object is a narrowed copy with unknown keys omitted; the
+            // original content-script-controlled object is never forwarded.
+            const validation = sanitizeOutboundMessage(message);
+            if (!validation.ok) {
+                log.warn(`dropping invalid outbound message: ${validation.reason}`);
+                sendResponse({ success: false, error: validation.reason });
                 return true;
             }
 
@@ -75,37 +92,29 @@ try {
                     return true;
                 }
 
-                sendToNative(sendNative, message)
+                sendToNative(sendNative, validation.message)
                     .then((response: unknown) => {
-                        log.debug(`native response for ${type}`);
+                        debugLog(log, `native response for ${type}`);
                         sendResponse({ success: true, nativeUser: response });
                     })
                     .catch((error: unknown) => {
-                        const messageText =
-                            error instanceof Error
-                                ? `${error.name}: ${error.message}`
-                                : typeof (error as { message?: string })?.message === 'string'
-                                  ? (error as { message: string }).message
-                                  : String(error);
+                        const messageText = sanitizeErrorText(error);
                         log.error(`native relay error: ${messageText}`);
-                        sendResponse({
-                            success: false,
-                            error: (error as { message?: string })?.message || String(error),
-                        });
+                        sendResponse({ success: false, error: messageText });
                     });
             } catch (e) {
                 // Log the message only (never the raw error object) so the relay
                 // cannot leak structured data attached to a thrown value — matches
                 // the async `.catch` path above.
-                const messageText = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
+                const messageText = sanitizeErrorText(e);
                 log.error(`exception relaying to native: ${messageText}`);
-                sendResponse({ success: false, error: (e as Error)?.message || String(e) });
+                sendResponse({ success: false, error: messageText });
             }
 
             // Returning true keeps the channel open for the async sendResponse.
             return true;
         });
-        log.debug('background relay listener registered');
+        debugLog(log, 'background relay listener registered');
     }
 } catch (e) {
     log.error('error registering relay listener', e);

@@ -8,7 +8,14 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { validateUserConfig, applyPreset, CONFIG_PRESETS, getConfig, directionByName } from '../core/config';
+import {
+    validateUserConfig,
+    applyPreset,
+    CONFIG_PRESETS,
+    getConfig,
+    directionByName,
+    mergeValidatedConfig,
+} from '../core/config';
 
 const globalScope = globalThis as { spatialNavConfig?: unknown; flutterSpatialNavConfig?: unknown };
 
@@ -148,6 +155,14 @@ describe('validateUserConfig', () => {
         assert.equal((result as Record<string, unknown>).totallyMadeUpKey, undefined);
     });
 
+    test('caps attacker-controlled top-level key fanout', () => {
+        const hostile: Record<string, unknown> = {};
+        for (let i = 0; i < 70; i++) hostile[`unknown-${i}`] = 'x';
+        hostile.color = '#000';
+        const result = validateUserConfig(hostile);
+        assert.equal(result.color, undefined, 'keys beyond the 64-key validation cap are ignored');
+    });
+
     test('rejects attacker-supplied nativeAppId (trust-boundary fix)', () => {
         // Web pages must not be able to redirect native messaging to an
         // attacker-registered app. nativeAppId is not part of the public
@@ -250,12 +265,13 @@ describe('validateUserConfig', () => {
                 somethingElse: 42,
             },
         });
-        assert.deepEqual(result.focusGroups, {
-            enabled: true,
-            defaultRules: { foo: 'bar' },
-            // boundaryBehavior dropped — not in {wrap, stop, exit}
-            // somethingElse dropped — not in schema
-        });
+        assert.equal((result.focusGroups as { enabled?: boolean }).enabled, true);
+        assert.equal(
+            (result.focusGroups as { defaultRules?: Record<string, unknown> }).defaultRules?.foo,
+            'bar'
+        );
+        assert.equal((result.focusGroups as { boundaryBehavior?: unknown }).boundaryBehavior, undefined);
+        assert.equal((result.focusGroups as { somethingElse?: unknown }).somethingElse, undefined);
     });
 
     test('focusGroups rejects non-object defaultRules (Array shape blocked)', () => {
@@ -267,6 +283,40 @@ describe('validateUserConfig', () => {
         });
         // defaultRules dropped because Array.isArray rejected it
         assert.deepEqual(result.focusGroups, { enabled: true });
+    });
+});
+
+describe('mergeValidatedConfig', () => {
+    test('runtime nested patches merge rather than dropping sibling defaults', () => {
+        clearGlobalConfig();
+        const base = getConfig();
+        const patch = validateUserConfig({
+            focusGroups: { enabled: true },
+            iframeSupport: { enabled: true },
+        });
+        mergeValidatedConfig(base, patch);
+
+        assert.equal(base.focusGroups.enabled, true);
+        assert.equal(base.focusGroups.boundaryBehavior, 'exit', 'sibling default preserved');
+        assert.deepEqual(base.focusGroups.defaultRules, {}, 'sibling defaultRules preserved');
+        assert.equal(base.iframeSupport.enabled, true);
+        assert.equal(base.iframeSupport.selector, 'iframe', 'sibling selector default preserved');
+        assert.equal(base.iframeSupport.focusMethod, 'element', 'sibling focusMethod default preserved');
+    });
+
+    test('explicit nested values still override their own keys', () => {
+        clearGlobalConfig();
+        const base = getConfig();
+        mergeValidatedConfig(
+            base,
+            validateUserConfig({
+                iframeSupport: { selector: 'iframe.embed', focusMethod: 'contentWindow' },
+                focusGroups: { boundaryBehavior: 'wrap' },
+            })
+        );
+        assert.equal(base.iframeSupport.selector, 'iframe.embed');
+        assert.equal(base.iframeSupport.focusMethod, 'contentWindow');
+        assert.equal(base.focusGroups.boundaryBehavior, 'wrap');
     });
 });
 
@@ -321,6 +371,13 @@ describe('applyPreset', () => {
         assert.equal(cfg.scoringMode, 'geometric', 'config unchanged after invalid preset');
     });
 
+    test('prototype-chain preset names do not masquerade as presets', () => {
+        clearGlobalConfig();
+        applyPreset('constructor' as never);
+        const cfg = getConfig();
+        assert.equal(cfg.scoringMode, 'geometric', 'constructor must not resolve through Object.prototype');
+    });
+
     test('CONFIG_PRESETS exposes all four presets', () => {
         assert.equal(typeof CONFIG_PRESETS.tv, 'object');
         assert.equal(typeof CONFIG_PRESETS.phone, 'object');
@@ -349,7 +406,7 @@ describe('getConfig numeric clamping (hardening)', () => {
         clearGlobalConfig();
         globalScope.spatialNavConfig = { overlayZIndex: Number.MAX_SAFE_INTEGER };
         const cfg = getConfig();
-        assert.equal(cfg.overlayZIndex, 2147483646);
+        assert.equal(cfg.overlayZIndex, 2147483644);
     });
 
     test('arrowScale extreme values clamped', () => {
@@ -389,7 +446,24 @@ describe('getConfig numeric clamping (hardening)', () => {
         // NaN/Infinity are filtered out by validateUserConfig's Number.isFinite check
         // (they never reach the clamp); belt-and-suspenders verify clamp handles them too.
         globalScope.spatialNavConfig = { overlayZIndex: NaN };
-        assert.equal(getConfig().overlayZIndex, 2147483646);
+        assert.equal(getConfig().overlayZIndex, 2147483644);
+    });
+
+    test('valid zero-valued timing/threshold knobs are preserved', () => {
+        clearGlobalConfig();
+        globalScope.spatialNavConfig = {
+            mutationDebounce: 0,
+            scrollThreshold: 0,
+            virtualScrollDebounce: 0,
+            precomputeCacheTimeout: 0,
+            minElementSize: 0,
+        };
+        const cfg = getConfig();
+        assert.equal(cfg.mutationDebounce, 0);
+        assert.equal(cfg.scrollThreshold, 0);
+        assert.equal(cfg.virtualScrollDebounce, 0);
+        assert.equal(cfg.precomputeCacheTimeout, 0);
+        assert.equal(cfg.minElementSize, 0);
     });
 });
 
@@ -422,5 +496,37 @@ describe('directionByName prototype safety', () => {
             // Expected in strict mode.
         }
         assert.equal((directionByName as unknown as Record<string, unknown>)['evil'], undefined);
+    });
+});
+
+describe('config validation — hostile nested data', () => {
+    test('focusGroups.defaultRules is copied into null-prototype bounded data', () => {
+        const rules = Object.create(null);
+        Object.defineProperty(rules, '__proto__', {
+            value: { polluted: true },
+            enumerable: true,
+        });
+        rules.legitimate = 'yes';
+        const result = validateUserConfig({ focusGroups: { defaultRules: rules } });
+        const copied = (result.focusGroups as { defaultRules: Record<string, unknown> }).defaultRules;
+        assert.equal(Object.getPrototypeOf(copied), null);
+        assert.equal(copied.legitimate, 'yes');
+        assert.equal(({} as { polluted?: unknown }).polluted, undefined);
+    });
+
+    test('focusGroups.defaultRules rejects cyclic or non-JSON-like payloads', () => {
+        const cyclic: Record<string, unknown> = {};
+        cyclic.self = cyclic;
+        assert.deepEqual(validateUserConfig({ focusGroups: { defaultRules: cyclic } }).focusGroups, {});
+        const withFunction = { callback: () => true };
+        assert.deepEqual(validateUserConfig({ focusGroups: { defaultRules: withFunction } }).focusGroups, {});
+    });
+
+    test('oversized/control-character strings are rejected', () => {
+        assert.equal(validateUserConfig({ color: '1'.repeat(513) }).color, undefined);
+        assert.equal(
+            validateUserConfig({ intersectionRootMargin: '10px\n evil' }).intersectionRootMargin,
+            undefined
+        );
     });
 });

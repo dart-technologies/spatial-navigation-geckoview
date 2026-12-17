@@ -16,7 +16,7 @@
 import { Window } from 'happy-dom';
 import { setLogLevel } from '../../utils/logger';
 import type { FocusableEntry, SpatialNavState } from '../../core/state';
-import type { SpatialNavConfig } from '../../core/config';
+import type { PartialSpatialNavConfig, SpatialNavConfig } from '../../core/config';
 
 // Silence per-namespace [SpatialNav:*] logs by default — individual tests can
 // re-enable with setLogLevel('debug') if they're asserting on output.
@@ -299,9 +299,9 @@ export function createVisibleButton(
     const el = createElement({
         tagName: 'button',
         tabindex: '0',
-        id: opts.id,
-        text: opts.text,
-        attrs: opts.attrs,
+        ...(opts.id !== undefined ? { id: opts.id } : {}),
+        ...(opts.text !== undefined ? { text: opts.text } : {}),
+        ...(opts.attrs !== undefined ? { attrs: opts.attrs } : {}),
         rect: {
             x: opts.x ?? 0,
             y: opts.y ?? 0,
@@ -326,7 +326,7 @@ export function createVisibleButton(
 export function createTestState(
     elements: HTMLElement[] = [],
     overrides: Partial<SpatialNavState> = {},
-    configOverrides: Partial<SpatialNavConfig> = {}
+    configOverrides: PartialSpatialNavConfig = {}
 ): SpatialNavState {
     const focusables: FocusableEntry[] = elements.map((el, i) => {
         const r = el.getBoundingClientRect();
@@ -347,11 +347,17 @@ export function createTestState(
         } satisfies FocusableEntry;
     });
 
+    const {
+        iframeSupport: iframeSupportOverride,
+        focusGroups: focusGroupsOverride,
+        ...flatConfigOverrides
+    } = configOverrides;
+
     const baseConfig: SpatialNavConfig = {
         color: '#1565C0',
         outlineWidth: 3,
         outlineOffset: 3,
-        overlayZIndex: 2147483646,
+        overlayZIndex: 2147483644,
         arrowScale: 1,
         disabledColor: '128, 128, 128',
         overlayTheme: 'default',
@@ -372,8 +378,18 @@ export function createTestState(
         intersectionThreshold: 0,
         autoRefocus: true,
         refocusStrategy: 'closest',
-        iframeSupport: { enabled: false, selector: 'iframe', focusMethod: 'element' },
-        focusGroups: { enabled: false, defaultRules: {}, boundaryBehavior: 'exit' },
+        iframeSupport: {
+            enabled: false,
+            selector: 'iframe',
+            focusMethod: 'element',
+            ...iframeSupportOverride,
+        },
+        focusGroups: {
+            enabled: true,
+            defaultRules: {},
+            boundaryBehavior: 'exit',
+            ...focusGroupsOverride,
+        },
         traverseShadowDom: false,
         observeVirtualContainers: true,
         virtualContainerSelectors: [],
@@ -393,7 +409,7 @@ export function createTestState(
         wrapNavigation: false,
         useCSSProperties: false,
         minElementSize: 1,
-        ...configOverrides,
+        ...flatConfigOverrides,
     };
 
     const state = {
@@ -573,11 +589,11 @@ export interface SendCapture {
 }
 
 interface MockBrowserRuntime {
-    connect?: (opts: { name: string }) => unknown;
-    sendMessage?: (msg: unknown, callback?: (response: unknown) => void) => unknown;
-    sendNativeMessage?: (appId: string, msg: unknown) => Promise<unknown>;
+    connect?: ((opts: { name: string }) => unknown) | undefined;
+    sendMessage?: ((msg: unknown, callback?: (response: unknown) => void) => unknown) | undefined;
+    sendNativeMessage?: ((appId: string, msg: unknown) => Promise<unknown>) | undefined;
     lastError?: unknown;
-    onMessage?: { addListener: (cb: unknown) => void };
+    onMessage?: { addListener: (cb: unknown) => void } | undefined;
 }
 
 /**

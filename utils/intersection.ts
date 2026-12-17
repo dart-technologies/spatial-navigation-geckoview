@@ -5,10 +5,13 @@
  */
 
 import { updateEntryGeometry } from '../core/geometry';
-import { createLogger } from './logger';
+import { createLogger, debugLog } from './logger';
 import type { SpatialNavState } from '../core/state';
+import { isCurrentInstall } from './installation';
 
 const log = createLogger('Intersection');
+
+const observerConfigKeys = new WeakMap<SpatialNavState, string>();
 
 function supportsIntersectionObserver(): boolean {
     return typeof window !== 'undefined' && typeof window.IntersectionObserver !== 'undefined';
@@ -16,18 +19,23 @@ function supportsIntersectionObserver(): boolean {
 
 function createObserver(state: SpatialNavState): IntersectionObserver | null {
     if (!supportsIntersectionObserver()) {
-        log.debug('IntersectionObserver unsupported in this environment');
+        debugLog(log, 'IntersectionObserver unsupported in this environment');
         return null;
     }
 
     const config = state.config; // Assuming proper config
-    const options: IntersectionObserverInit = {
+    const makeOptions = (rootMargin: string): IntersectionObserverInit => ({
         root: null,
-        rootMargin: config.intersectionRootMargin || '200px',
-        threshold: config.intersectionThreshold || 0,
-    };
+        rootMargin,
+        threshold: config.intersectionThreshold ?? 0,
+    });
 
-    const observer = new IntersectionObserver((entries) => {
+    const callback: IntersectionObserverCallback = (entries, observer) => {
+        if (!isCurrentInstall(state.handlerId)) {
+            observer.disconnect();
+            if (state.intersectionObserver === observer) state.intersectionObserver = null;
+            return;
+        }
         entries.forEach((entry) => {
             const element = entry.target as HTMLElement;
             if (!state.focusableElements) {
@@ -43,9 +51,23 @@ function createObserver(state: SpatialNavState): IntersectionObserver | null {
                 updateEntryGeometry(focusEntry, state);
             }
         });
-    }, options);
+    };
 
-    return observer;
+    const configuredMargin = config.intersectionRootMargin || '200px';
+    try {
+        return new IntersectionObserver(callback, makeOptions(configuredMargin));
+    } catch (error) {
+        // intersectionRootMargin is consumer/page-adjacent configuration. An
+        // invalid CSS margin must degrade to the safe default, not abort every
+        // focus refresh by throwing out of the observer construction path.
+        log.warn(`invalid intersectionRootMargin "${configuredMargin}" — using 200px`, error);
+        try {
+            return new IntersectionObserver(callback, makeOptions('200px'));
+        } catch (fallbackError) {
+            log.warn('IntersectionObserver construction failed', fallbackError);
+            return null;
+        }
+    }
 }
 
 export function syncIntersectionObserver(state: SpatialNavState): void {
@@ -55,10 +77,18 @@ export function syncIntersectionObserver(state: SpatialNavState): void {
         return;
     }
 
+    const configKey = `${config.intersectionRootMargin || '200px'}\0${config.intersectionThreshold ?? 0}`;
+    if (state.intersectionObserver && observerConfigKeys.get(state) !== configKey) {
+        // IntersectionObserver options are immutable. A native config update to
+        // rootMargin/threshold must recreate the observer rather than silently
+        // keeping the stale geometry expansion contract.
+        detachIntersectionObserver(state);
+    }
+
     if (!state.intersectionObserver) {
         state.intersectionObserver = createObserver(state);
+        if (state.intersectionObserver) observerConfigKeys.set(state, configKey);
     } else {
-        // If config changed, we might need to recreate, but for now assuming just re-syncing targets
         state.intersectionObserver.disconnect();
     }
 
@@ -106,4 +136,5 @@ export function detachIntersectionObserver(state: SpatialNavState): void {
         state.intersectionObserver.disconnect();
         state.intersectionObserver = null;
     }
+    if (state) observerConfigKeys.delete(state);
 }

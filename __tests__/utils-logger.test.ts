@@ -13,7 +13,15 @@
 import { test, describe, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createLogger, setLogLevel, getLogLevel, measurePerformance, logIf, DEBUG } from '../utils/logger';
+import {
+    createLogger,
+    setLogLevel,
+    getLogLevel,
+    measurePerformance,
+    logIf,
+    warnThrottled,
+    DEBUG,
+} from '../utils/logger';
 import { setupDomEnv, teardownDomEnv, captureConsole, type ConsoleCapture } from './helpers/dom_env';
 
 describe('createLogger / log level matrix', () => {
@@ -96,8 +104,8 @@ describe('createLogger / log level matrix', () => {
         const log = createLogger('FmtNs');
         log.info('hello', { extra: 1 });
         assert.equal(cc.info.length, 1);
-        assert.equal(cc.info[0][0], '[SpatialNav:FmtNs] hello');
-        assert.deepEqual(cc.info[0][1], { extra: 1 });
+        assert.equal(cc.info[0]![0], '[SpatialNav:FmtNs] hello');
+        assert.deepEqual(cc.info[0]![1], { extra: 1 });
     });
 
     test('no-data path uses single-arg console call', () => {
@@ -105,8 +113,8 @@ describe('createLogger / log level matrix', () => {
         const log = createLogger('NoData');
         log.warn('plain');
         assert.equal(cc.warn.length, 1);
-        assert.equal(cc.warn[0].length, 1, 'one arg only');
-        assert.equal(cc.warn[0][0], '[SpatialNav:NoData] plain');
+        assert.equal(cc.warn[0]!.length, 1, 'one arg only');
+        assert.equal(cc.warn[0]![0], '[SpatialNav:NoData] plain');
     });
 });
 
@@ -131,7 +139,7 @@ describe('time/timeEnd/group', () => {
         log.timeEnd('op');
         // timeEnd → debug → console.log
         assert.equal(cc.log.length, 1);
-        assert.ok(/op: \d+(\.\d+)?ms/.test(String(cc.log[0][0])));
+        assert.ok(/op: \d+(\.\d+)?ms/.test(String(cc.log[0]![0])));
     });
 
     test('timeEnd is a no-op when no matching time() preceded it', () => {
@@ -145,7 +153,7 @@ describe('time/timeEnd/group', () => {
         log.group('section');
         log.groupEnd();
         assert.equal(cc.group.length, 1);
-        assert.equal(cc.group[0][0], '[SpatialNav:Grp] section');
+        assert.equal(cc.group[0]![0], '[SpatialNav:Grp] section');
         assert.equal(cc.groupEnd, 1);
     });
 
@@ -184,7 +192,7 @@ describe('measurePerformance / logIf', () => {
         if (DEBUG) {
             // The wrapper calls time+timeEnd → exactly one console.log line.
             assert.equal(cc.log.length, 1);
-            assert.ok(/op: /.test(String(cc.log[0][0])));
+            assert.ok(/op: /.test(String(cc.log[0]![0])));
         }
     });
 
@@ -213,6 +221,31 @@ describe('measurePerformance / logIf', () => {
     });
 });
 
+describe('warnThrottled', () => {
+    let cc: ConsoleCapture;
+
+    beforeEach(() => {
+        setupDomEnv();
+        cc = captureConsole();
+        setLogLevel('warn');
+    });
+
+    afterEach(() => {
+        cc.restore();
+        teardownDomEnv();
+        setLogLevel('silent');
+    });
+
+    test('suppresses repeat warnings inside the callsite interval', () => {
+        const log = createLogger('Throttle');
+        const key = `test-${Date.now()}-${Math.random()}`;
+        warnThrottled(log, key, 10_000, 'first');
+        warnThrottled(log, key, 10_000, 'second');
+        assert.equal(cc.warn.length, 1);
+        assert.ok(String(cc.warn[0]![0]).includes('first'));
+    });
+});
+
 describe('runtime debug opt-in', () => {
     let cc: ConsoleCapture;
 
@@ -225,16 +258,21 @@ describe('runtime debug opt-in', () => {
         cc.restore();
         teardownDomEnv();
         setLogLevel('silent');
-        (globalThis as { window?: { SPATIAL_NAV_DEBUG?: boolean } }).window!.SPATIAL_NAV_DEBUG = undefined;
+        delete (globalThis as { window?: { SPATIAL_NAV_DEBUG?: boolean } }).window!.SPATIAL_NAV_DEBUG;
     });
 
-    test('window.SPATIAL_NAV_DEBUG=true keeps debug live even at non-debug levels', () => {
+    test('window.SPATIAL_NAV_DEBUG=true elevates non-debug levels in debug builds', () => {
         // The runtime opt-in only fires when DEBUG (build-time) is true.
         if (!DEBUG) return;
-        (globalThis as { window: { SPATIAL_NAV_DEBUG?: boolean } }).window.SPATIAL_NAV_DEBUG = true;
-        setLogLevel('debug');
+        setLogLevel('warn');
         const log = createLogger('Rt');
+        log.debug('hidden before opt-in');
+        assert.equal(cc.log.length, 0);
+
+        (globalThis as { window: { SPATIAL_NAV_DEBUG?: boolean } }).window.SPATIAL_NAV_DEBUG = true;
         log.debug('still runs');
+        log.info('info also runs');
         assert.equal(cc.log.length, 1);
+        assert.equal(cc.info.length, 1);
     });
 });

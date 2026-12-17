@@ -66,7 +66,10 @@ const LOG_LEVEL_ORDER: Record<LogLevel, number> = {
     silent: 4,
 };
 
-let currentLevel: LogLevel = DEBUG ? 'debug' : 'warn';
+// Default to warning-level output even in debug bundles. Verbose debug/info
+// output is enabled either explicitly through setLogLevel('debug') or, in
+// debug builds only, through the runtime SPATIAL_NAV_DEBUG opt-in.
+let currentLevel: LogLevel = 'warn';
 
 export function setLogLevel(level: LogLevel): void {
     currentLevel = level;
@@ -77,7 +80,8 @@ export function getLogLevel(): LogLevel {
 }
 
 function shouldLog(level: LogLevel): boolean {
-    return LOG_LEVEL_ORDER[level] >= LOG_LEVEL_ORDER[currentLevel];
+    const effectiveLevel: LogLevel = DEBUG && isRuntimeDebugEnabled() ? 'debug' : currentLevel;
+    return LOG_LEVEL_ORDER[level] >= LOG_LEVEL_ORDER[effectiveLevel];
 }
 
 function formatMessage(namespace: string, message: string): string {
@@ -173,6 +177,50 @@ export function createLogger(namespace: string): Logger {
 }
 
 /**
+ * Indirection used for compile-time removal of verbose logging in production.
+ *
+ * Terser cannot prove that `log.debug(...)` method calls are side-effect-free,
+ * so their arguments (including template strings and element descriptors) were
+ * still evaluated in release bundles even though console output was suppressed.
+ * Build config marks these two free functions as pure; a statement such as
+ * `debugLog(log, expensive())` is therefore removed before `expensive()` can
+ * run. Debug/development bundles do not run that production Terser pass and
+ * retain normal logging behavior.
+ */
+export function debugLog(log: Logger, message: string, data?: unknown): void {
+    log.debug(message, data);
+}
+
+/** Compile-time-removable counterpart for verbose informational logging. */
+export function infoLog(log: Logger, message: string, data?: unknown): void {
+    log.info(message, data);
+}
+
+const throttledWarningAt = new Map<string, number>();
+
+/**
+ * Rate-limit a production-retained warning by a fixed callsite key.
+ *
+ * Several warnings sit inside attacker-influenced scan/observer paths. Without
+ * throttling, a hostile page can combine a pathological DOM with mutation
+ * traffic to turn those diagnostics into continuous console I/O. Keys must be
+ * fixed literals chosen by the caller, never page-controlled values.
+ */
+export function warnThrottled(
+    log: Logger,
+    key: string,
+    minIntervalMs: number,
+    message: string,
+    data?: unknown
+): void {
+    const now = Date.now();
+    const last = throttledWarningAt.get(key) || 0;
+    if (now - last < minIntervalMs) return;
+    throttledWarningAt.set(key, now);
+    log.warn(message, data);
+}
+
+/**
  * Pre-created loggers for common subsystems.
  */
 export const logCore = /* @__PURE__ */ createLogger('Core');
@@ -212,7 +260,7 @@ export function measurePerformance<T extends (...args: unknown[]) => unknown>(
  * when debug logging is active, avoiding the cost in production.
  */
 export function logIf(condition: boolean, logFn: () => void): void {
-    if ((DEBUG || isRuntimeDebugEnabled()) && condition) {
+    if (shouldLog('debug') && condition) {
         logFn();
     }
 }

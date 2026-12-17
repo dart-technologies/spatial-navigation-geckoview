@@ -6,7 +6,7 @@
     "lib": ["ES2020", "DOM", "DOM.Iterable"],
     "types": ["node"],
     "strict": true,
-    "noUncheckedIndexedAccess": false,
+    "noUncheckedIndexedAccess": true,
     "noImplicitOverride": true,
     "noFallthroughCasesInSwitch": true,
     "esModuleInterop": true,
@@ -24,7 +24,7 @@
     "noImplicitReturns": true,
     "allowJs": true,
     "checkJs": false,
-    "exactOptionalPropertyTypes": false,
+    "exactOptionalPropertyTypes": true,
     "useUnknownInCatchVariables": true
   },
   "include": [
@@ -33,6 +33,7 @@
     "core/**/*.ts",
     "navigation/**/*.ts",
     "utils/**/*.ts",
+    "messaging/**/*.ts",
     "src/**/*.ts",
     "background.ts"
   ],

@@ -5,6 +5,7 @@
  */
 
 // Types
+export { OUTBOUND_MESSAGE_TYPES, INBOUND_MESSAGE_TYPES } from './types';
 export type {
     OutboundMessage,
     InboundMessage,
@@ -12,6 +13,8 @@ export type {
     InboundMessageType,
     InitMessage,
     FocusExitMessage,
+    InputModalityChangeMessage,
+    SimulateClickMessage,
     ConfigUpdateMessage,
     NavigateMessage,
     RefreshMessage,

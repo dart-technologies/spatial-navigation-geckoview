@@ -12,10 +12,9 @@ import { safeGetAttr } from '../utils/json';
 import { describeElement } from '../utils/dom';
 import { scheduleOverlayUpdate } from '../utils/focus-helpers';
 import { clampToViewport } from './click_utils';
-import { createLogger } from '../utils/logger';
+import { walkElementsBounded } from '../utils/dom-walk';
+import { createLogger, debugLog } from '../utils/logger';
 import type { SpatialNavState } from '../core/state';
-import type { SimulateClickMessage } from '../messaging/types';
-import type { BrowserRuntime } from '../globals';
 
 const log = createLogger('MenuToggle');
 
@@ -54,6 +53,22 @@ function isElementVisible(el: HTMLElement | null): boolean {
     }
 }
 
+function hasInteractiveDescendant(el: Element, selector: string): boolean {
+    let found = false;
+    try {
+        walkElementsBounded(el, { nodes: 1000 }, (node) => {
+            if (node.matches(selector)) {
+                found = true;
+                return false;
+            }
+            return undefined;
+        });
+    } catch {
+        return false;
+    }
+    return found;
+}
+
 function looksLikeSubmenu(el: HTMLElement): boolean {
     const tag = el.tagName.toLowerCase();
     if (tag === 'ul' || tag === 'ol') return true;
@@ -64,13 +79,10 @@ function looksLikeSubmenu(el: HTMLElement): boolean {
     const className = safeGetAttr(el, 'class') || '';
     if (/(menu|submenu|dropdown|child)/i.test(className)) return true;
 
-    try {
-        return !!el.querySelector?.(
-            'a[href], button, [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]'
-        );
-    } catch {
-        return false;
-    }
+    return hasInteractiveDescendant(
+        el,
+        'a[href], button, [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]'
+    );
 }
 
 function findNavigationRoot(start: Element): Element | null {
@@ -86,11 +98,7 @@ function findNavigationRoot(start: Element): Element | null {
 
         const id = safeGetAttr(current, 'id') || '';
         if (id && /nav/i.test(id) && id.length <= 48) {
-            try {
-                if ((current as HTMLElement).querySelector?.('a, [role="menuitem"], [role="link"]')) {
-                    return current;
-                }
-            } catch {
+            if (hasInteractiveDescendant(current, 'a, [role="menuitem"], [role="link"]')) {
                 return current;
             }
         }
@@ -119,8 +127,11 @@ function findAssociatedSubmenu(toggle: Element): HTMLElement | null {
         '.folder-parent, li, nav, header, [role="menuitem"]'
     ) as HTMLElement | null;
     if (container) {
-        for (const child of Array.from(container.children)) {
-            if (child === toggle) continue;
+        const children = container.children;
+        const maxChildren = Math.min(children.length, 512);
+        for (let i = 0; i < maxChildren; i++) {
+            const child = children[i];
+            if (!child || child === toggle) continue;
             if (child.nodeType === 1 && looksLikeSubmenu(child as HTMLElement)) {
                 return child as HTMLElement;
             }
@@ -179,7 +190,14 @@ function looksInteractive(el: Element | null): boolean {
 
         const tabIndex = safeGetAttr(el, 'tabindex');
         if (tabIndex !== null && tabIndex !== '-1') return true;
-        return false;
+
+        // Activation behavior and delegated click handlers often live on an
+        // interactive ancestor even when elementFromPoint returns a passive
+        // child (for example a span inside a link). Treat those hits as
+        // interactive too; the outside-click fallback must not activate them.
+        return !!el.closest(
+            'a[href], button, input, select, textarea, [role="button"], [role="menuitem"], [role="link"], [tabindex]:not([tabindex="-1"])'
+        );
     } catch {
         return false;
     }
@@ -295,19 +313,18 @@ export function tryCloseOpenMenuToggle(options: {
     state: SpatialNavState;
     event: KeyboardEvent;
     handlerId: number;
-    runtimeApi: unknown;
-    canRequestNativeClick: boolean;
 }): boolean {
-    const { actionElement, state, event, handlerId, runtimeApi, canRequestNativeClick } = options;
+    const { actionElement, state, event, handlerId } = options;
 
     const menuState = detectMenuToggleState(actionElement);
     if (!menuState.isOpen) return false;
 
     const closeHandlerId = handlerId;
+    const parent = (actionElement as HTMLElement).parentElement;
+    const parentContainer =
+        parent && parent !== document.body && parent !== document.documentElement ? parent : null;
     const menuContainer =
-        (actionElement as HTMLElement).closest?.('.folder-parent') ||
-        (actionElement as HTMLElement).parentElement ||
-        (actionElement as HTMLElement);
+        (actionElement as HTMLElement).closest?.('.folder-parent') || parentContainer || actionElement;
 
     const navRoot = findNavigationRoot(actionElement);
     const exclusions = [menuContainer, menuState.submenu, actionElement, navRoot].filter(
@@ -318,7 +335,7 @@ export function tryCloseOpenMenuToggle(options: {
     const toggleRect = actionElement.getBoundingClientRect();
     const outside = pickOutsidePoint({ toggleRect, submenuRect, exclusions });
 
-    log.debug(`menu toggle OPEN (${menuState.reason}) — closing via hover-exit + outside click`, {
+    debugLog(log, `menu toggle OPEN (${menuState.reason}) — closing via hover-exit + outside click`, {
         toggle: describeElement(actionElement),
         ariaExpanded: menuState.ariaExpanded,
         submenu: menuState.submenu ? describeElement(menuState.submenu) : null,
@@ -336,7 +353,7 @@ export function tryCloseOpenMenuToggle(options: {
     //    Outside clicks can steal focus or accidentally trigger nav chrome.
     const afterHover = detectMenuToggleState(actionElement);
     if (!afterHover.isOpen) {
-        log.debug(`menu closed via hover-exit (${menuState.reason}) — skipping outside click`);
+        debugLog(log, `menu closed via hover-exit (${menuState.reason}) — skipping outside click`);
         state.dirty = true;
         try {
             (actionElement as HTMLElement).focus?.();
@@ -366,7 +383,7 @@ export function tryCloseOpenMenuToggle(options: {
             exclusions,
         });
 
-        log.debug('menu still open — outside-click fallback', {
+        debugLog(log, 'menu still open — outside-click fallback', {
             toggle: describeElement(actionElement),
             outside: {
                 label: outsideNow.label,
@@ -376,37 +393,22 @@ export function tryCloseOpenMenuToggle(options: {
             },
         });
 
-        const runtime = runtimeApi as BrowserRuntime | null;
-        // Native injection produces a Trusted MotionEvent — many sites only
-        // close menus on real input. Falls back to JS click otherwise.
-        if (canRequestNativeClick && runtime && typeof runtime.sendMessage === 'function') {
-            const dpr = window.devicePixelRatio || 1;
-            const physicalX = outsideNow.x * dpr;
-            const physicalY = outsideNow.y * dpr;
-            try {
-                log.debug('closing menu toggle via NATIVE outside click', {
-                    css: { x: outsideNow.x, y: outsideNow.y, point: outsideNow.label },
-                    dpr,
-                    final: { x: physicalX, y: physicalY },
-                });
-                const message: SimulateClickMessage = {
-                    type: 'simulateClick',
-                    x: physicalX,
-                    y: physicalY,
-                    debug: {
-                        cssX: outsideNow.x,
-                        cssY: outsideNow.y,
-                        point: outsideNow.label,
-                        hit: describeElement(outsideNow.hit),
-                        context: 'menuToggleClose',
-                    },
-                };
-                runtime.sendMessage(message);
-            } catch (e) {
-                log.warn('native outside-click failed, using JS fallback', e);
-            }
+        // SECURITY: never spend a trusted native click on an arbitrary "outside"
+        // coordinate. Unlike activation of the focused element, the user did not
+        // intend to activate whatever happens to be there; a hostile page could
+        // use that trusted user activation as a popup/fullscreen/permission
+        // oracle. The fallback below is deliberately untrusted. It is also
+        // skipped when the hit is interactive or inside an excluded menu root,
+        // because even an untrusted `.click()` on an occluder could navigate or
+        // submit something the user did not focus.
+        const hit = outsideNow.hit;
+        const safeOutsideHit = !looksInteractive(hit) && !isWithinAny(hit, exclusions);
+        if (!safeOutsideHit) {
+            log.warn('outside-click fallback suppressed: no safe non-interactive hit', {
+                hit: describeElement(hit),
+                point: outsideNow.label,
+            });
         } else {
-            const hit = outsideNow.hit;
             try {
                 if (hit && typeof hit.dispatchEvent === 'function') {
                     hit.dispatchEvent(

@@ -105,7 +105,13 @@
             window.spatialNavConfig = {
                 scoringMode: 'geometric',
                 useCSSProperties: true,
-                wrapNavigation: false,
+                // Deliberately NON-default (the default is false) so the e2e
+                // test "honors config assigned immediately after load" can
+                // distinguish a honored pre-init config assignment from the
+                // bundle simply falling back to defaults. Interior-movement
+                // assertions in behavior.spec.ts never cross a boundary, so
+                // enabling wrap here does not affect them.
+                wrapNavigation: true,
             };
 
             // No auto-focus — tests pick the starting element themselves so

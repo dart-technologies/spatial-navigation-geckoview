@@ -5,7 +5,7 @@
  */
 
 import type { SpatialNavState, FocusableEntry } from './state';
-import { walkElementsBounded, MAX_SCAN_NODES } from '../utils/dom-walk';
+import { walkElementsBounded, getShadowAwareParent, getBoundedTextContent } from '../utils/dom-walk';
 
 export interface Point {
     x: number;
@@ -58,22 +58,39 @@ export function resolveScrollKey(element: HTMLElement, state: SpatialNavState): 
         return cached;
     }
     let node: HTMLElement | null = element;
-    while (node && node !== document.body && node !== document.documentElement) {
+    const MAX_SCROLL_ANCESTORS = 64;
+    for (
+        let depth = 0;
+        node && node !== document.body && node !== document.documentElement && depth < MAX_SCROLL_ANCESTORS;
+        depth++
+    ) {
         const style = window.getComputedStyle(node);
         const overflow = (style.overflow + style.overflowX + style.overflowY).toLowerCase();
         if (overflow.includes('auto') || overflow.includes('scroll')) {
+            // IDs/classes are page-controlled and may be arbitrarily large.
+            // Bound each component before using it as a cache/grouping key;
+            // collisions only degrade scroll-group precision, they do not
+            // affect correctness of candidate selection.
+            const boundedKeyPart = (value: string): string => value.slice(0, 128);
             const key =
                 node.id && node.id.length
-                    ? '#' + node.id
+                    ? '#' + boundedKeyPart(node.id)
                     : node.className && node.className.toString().trim().length
                       ? node.tagName.toLowerCase() +
                         '.' +
-                        node.className.toString().trim().split(/\s+/).slice(0, 2).join('.')
+                        node.className
+                            .toString()
+                            .trim()
+                            .slice(0, 256)
+                            .split(/\s+/)
+                            .slice(0, 2)
+                            .map(boundedKeyPart)
+                            .join('.')
                       : node.tagName.toLowerCase();
             state.scrollCache.set(element, key);
             return key;
         }
-        node = node.parentElement;
+        node = getShadowAwareParent(node) as HTMLElement | null;
     }
     state.scrollCache.set(element, 'body');
     return 'body';
@@ -153,7 +170,7 @@ export function calculateVisualRect(element: HTMLElement): DOMRect {
                 break;
             }
             if (cursor === element) break;
-            cursor = cursor.parentElement;
+            cursor = getShadowAwareParent(cursor) as HTMLElement | null;
             safety++;
         }
         const width = Math.max(0, right - left);
@@ -240,31 +257,42 @@ export function calculateVisualRect(element: HTMLElement): DOMRect {
     // one appears — a focused element wrapping a huge media subtree can't make this
     // scan expensive. (calculateVisualRect runs per focus change, not per candidate.)
     const MAX_MEDIA_CANDIDATES = 1000;
+    const MAX_MEDIA_SCAN_NODES = 1000;
     let examinedMedia = 0;
+    let firstMediaChild: HTMLElement | null = null;
+    let firstMediaRect: DOMRect | null = null;
     let mediaScanDone = false;
-    walkElementsBounded(element, { nodes: MAX_SCAN_NODES }, (node) => {
-        if (mediaScanDone || !node.matches(mediaSelector)) return;
+    walkElementsBounded(element, { nodes: MAX_MEDIA_SCAN_NODES }, (node) => {
+        if (mediaScanDone) return false;
+        if (!node.matches(mediaSelector)) return;
         const child = node as HTMLElement;
+        const isFirstMedia = firstMediaChild === null;
+        firstMediaChild ??= child;
         examinedMedia += 1;
         if (examinedMedia >= MAX_MEDIA_CANDIDATES) mediaScanDone = true;
         // Skip explicitly-hidden children.
-        if (child.getAttribute('aria-hidden') === 'true') return;
+        if (child.getAttribute('aria-hidden') === 'true') return mediaScanDone ? false : undefined;
         const childRect = safeGetBoundingClientRect(child);
-        if (childRect.width <= 0 || childRect.height <= 0) return;
+        if (isFirstMedia) firstMediaRect = childRect;
+        if (childRect.width <= 0 || childRect.height <= 0) return mediaScanDone ? false : undefined;
         // Skip children whose computed display/visibility hides them.
         // (Robolectric/jsdom test envs always return 'block', so this
         // is a no-op there but matters in production.)
         try {
             const cs = (element.ownerDocument?.defaultView ?? window).getComputedStyle(child);
-            if (cs.display === 'none' || cs.visibility === 'hidden') return;
+            if (cs.display === 'none' || cs.visibility === 'hidden') {
+                return mediaScanDone ? false : undefined;
+            }
         } catch {
             // No window / non-browser env — accept the child.
         }
         visibleMedia.push(child);
         if (visibleMedia.length > 1) mediaScanDone = true;
+        return mediaScanDone ? false : undefined;
     });
-    if (visibleMedia.length === 1) {
-        const childRect = safeGetBoundingClientRect(visibleMedia[0]);
+    const onlyVisibleMedia = visibleMedia.length === 1 ? visibleMedia[0] : undefined;
+    if (onlyVisibleMedia) {
+        const childRect = safeGetBoundingClientRect(onlyVisibleMedia);
         const wrapperArea = Math.max(1, rect.width * rect.height);
         const childArea = childRect.width * childRect.height;
         // Only shrink when the media child dominates the wrapper
@@ -273,10 +301,10 @@ export function calculateVisualRect(element: HTMLElement): DOMRect {
         const dominates = childArea / wrapperArea >= 0.5;
         // Don't shrink if there's significant non-media visible text
         // alongside the image (caption-under-photo cards, etc.).
-        const text = element.textContent?.trim() ?? '';
+        const text = getBoundedTextContent(element, 256, 1000).trim();
         const hasSignificantText = text.length > 0;
         if (dominates && !hasSignificantText) {
-            return clipToVisibleArea(childRect, visibleMedia[0]);
+            return clipToVisibleArea(childRect, onlyVisibleMedia);
         }
     }
 
@@ -287,16 +315,22 @@ export function calculateVisualRect(element: HTMLElement): DOMRect {
     //    cards etc.), `clipToWrapperIfNeeded` intersects the expanded
     //    rect with the wrapper`s box so the ring doesn`t extend into
     //    empty space outside the visible thumbnail.
-    const visualChild = element.querySelector(mediaSelector);
+    // Expansion must likewise ignore explicitly hidden media. Using the first
+    // raw media descendant here previously let an aria-hidden/zero-visibility
+    // asset drag the focus ring away from the visible control.
+    const visualChild = visibleMedia[0] ?? null;
     if (visualChild) {
-        const childRect = safeGetBoundingClientRect(visualChild);
+        const childRect =
+            visualChild === firstMediaChild && firstMediaRect
+                ? firstMediaRect
+                : safeGetBoundingClientRect(visualChild);
         if (
             childRect.width > rect.width ||
             childRect.height > rect.height ||
             childRect.left < rect.left ||
             childRect.top < rect.top
         ) {
-            return clipToVisibleArea(childRect, visualChild as HTMLElement);
+            return clipToVisibleArea(childRect, visualChild);
         }
     }
 

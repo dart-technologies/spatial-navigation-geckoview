@@ -5,7 +5,7 @@
 import { describe, it, beforeEach } from 'node:test';
 import assert from 'node:assert';
 
-import type { SpatialNavConfig } from '../core/config';
+import type { PartialSpatialNavConfig } from '../core/config';
 import type { NavContain, NavAction, NavFunction } from '../utils/css-properties';
 
 // Mock types
@@ -22,9 +22,9 @@ interface MockDocument {
 
 // Extend globalThis for test globals
 declare global {
-    var spatialNavConfig: Partial<SpatialNavConfig> | undefined;
+    var spatialNavConfig: PartialSpatialNavConfig | undefined;
 
-    var flutterSpatialNavConfig: Partial<SpatialNavConfig> | undefined;
+    var flutterSpatialNavConfig: PartialSpatialNavConfig | undefined;
 }
 
 // Mock window and document before importing

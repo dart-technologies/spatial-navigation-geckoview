@@ -40,6 +40,11 @@ describe('detectPlatform', () => {
         assert.equal(detectPlatform(), 'geckoview');
     });
 
+    test('returns "geckoview" when only chrome.runtime.sendMessage exists', () => {
+        installChromeBridge();
+        assert.equal(detectPlatform(), 'geckoview');
+    });
+
     test('returns "react-native" when ReactNativeWebView.postMessage exists', () => {
         installReactNativeBridge();
         assert.equal(detectPlatform(), 'react-native');

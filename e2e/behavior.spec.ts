@@ -180,4 +180,21 @@ test.describe('Behavior: overlay accessibility', () => {
         await expect(host).toHaveAttribute('role', 'presentation');
         await expect(host).toHaveAttribute('aria-hidden', 'true');
     });
+
+    test('bundle exposes preset API and honors config assigned immediately after load', async ({ page }) => {
+        const api = await page.evaluate(() => {
+            const w = window as unknown as {
+                SpatialNavigation?: { applyPreset?: unknown };
+                spatialNavState?: { config?: { wrapNavigation?: boolean; useCSSProperties?: boolean } };
+            };
+            return {
+                applyPresetType: typeof w.SpatialNavigation?.applyPreset,
+                wrapNavigation: w.spatialNavState?.config?.wrapNavigation,
+                useCSSProperties: w.spatialNavState?.config?.useCSSProperties,
+            };
+        });
+        expect(api.applyPresetType).toBe('function');
+        expect(api.wrapNavigation).toBe(true);
+        expect(api.useCSSProperties).toBe(true);
+    });
 });

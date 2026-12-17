@@ -24,8 +24,13 @@ export type OutboundMessageType = (typeof OUTBOUND_MESSAGE_TYPES)[number];
 
 /**
  * Message types received from the native layer.
+ *
+ * Backed by a frozen runtime array so inbound messages can be validated at the
+ * port boundary rather than trusting every object with a string `type`.
  */
-export type InboundMessageType = 'configUpdate' | 'navigate' | 'refresh' | 'focusElement';
+export const INBOUND_MESSAGE_TYPES = Object.freeze(['configUpdate', 'navigate', 'refresh'] as const);
+
+export type InboundMessageType = (typeof INBOUND_MESSAGE_TYPES)[number];
 
 /**
  * Base message structure for outbound messages.

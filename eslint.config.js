@@ -20,9 +20,20 @@ export default tseslint.config(
             'coverage/**',
             'e2e/visual.spec.ts-snapshots/**',
             '*.config.js',
-            'scripts/**',
             '.husky/**',
         ],
+    },
+    {
+        // Node maintenance scripts are plain ESM JavaScript.
+        files: ['scripts/**/*.mjs'],
+        languageOptions: {
+            ecmaVersion: 2022,
+            sourceType: 'module',
+            globals: {
+                console: 'readonly',
+                process: 'readonly',
+            },
+        },
     },
     {
         files: ['**/*.ts'],

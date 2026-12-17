@@ -8,8 +8,9 @@
 import { refreshFocusables, refreshAttributes, getActiveElement } from './dom';
 import { scheduleOverlayUpdate, storePositionHint } from './focus-helpers';
 import { hideOverlay } from '../core/overlay';
-import { createLogger } from './logger';
+import { createLogger, debugLog } from './logger';
 import type { SpatialNavState } from '../core/state';
+import { isCurrentInstall } from './installation';
 
 const log = createLogger('Observer');
 
@@ -22,11 +23,31 @@ const RELEVANT_ATTRIBUTES = [
     'aria-hidden',
     'tabindex',
     'contenteditable',
+    'href',
+    'role',
+    'aria-haspopup',
+    'data-focus-group',
 ];
 
-// Mutation buffer for batching changes
-const mutationBuffer: MutationRecord[] = [];
+// Mutation buffer for batching changes. A page can generate mutations faster
+// than the debounce interval; without a cap those records are unbounded memory.
+const MAX_BUFFERED_MUTATIONS = 500;
+// Trailing debounce may be extended briefly by new mutations, but not forever —
+// otherwise a continuously mutating page can starve focusable refresh.
+const MAX_DEBOUNCE_EXTENSION_MS = 500;
+// Above this many attribute mutations in one flush, a single bounded full scan
+// is cheaper and more predictable than hundreds of O(n) incremental splices.
+const MAX_INCREMENTAL_ATTRIBUTE_MUTATIONS = 16;
+type BufferedMutation = {
+    type: 'childList' | 'attributes';
+    target: Node | null;
+    attributeName: string | null;
+};
+
+const mutationBuffer: BufferedMutation[] = [];
+let mutationBufferOverflowed = false;
 let mutationTimer: ReturnType<typeof setTimeout> | null = null;
+let mutationTimerStartedAt = 0;
 
 // ===== Framework Detection & Scheduling =====
 
@@ -88,8 +109,9 @@ const frameworkAdapters: Record<string, FrameworkAdapter> = {
                 const testabilities = window.getAllAngularTestabilities() as {
                     whenStable: (cb: () => void) => void;
                 }[];
-                if (testabilities && testabilities.length > 0) {
-                    testabilities[0].whenStable(callback);
+                const firstTestability = testabilities?.[0];
+                if (firstTestability) {
+                    firstTestability.whenStable(callback);
                     return;
                 }
             }
@@ -127,7 +149,7 @@ function detectFramework(state: SpatialNavState): FrameworkAdapter | null {
     for (const [, adapter] of Object.entries(frameworkAdapters)) {
         try {
             if (adapter.detect()) {
-                log.debug(`detected framework: ${adapter.name}`);
+                debugLog(log, `detected framework: ${adapter.name}`);
                 state.detectedFramework = adapter;
                 return adapter;
             }
@@ -148,19 +170,45 @@ function detectFramework(state: SpatialNavState): FrameworkAdapter | null {
  */
 function scheduleFrameworkAwareRefresh(callback: () => void, state: SpatialNavState): void {
     const config = state.config;
+    const safeCallback = (): void => {
+        try {
+            callback();
+        } catch (error) {
+            log.warn('framework-aware refresh callback failed', error);
+        }
+    };
 
     if (!config.frameworkAwareRefresh) {
         // Framework-aware refresh disabled, run immediately
-        callback();
+        safeCallback();
         return;
     }
 
     const framework = detectFramework(state);
     if (framework) {
-        framework.scheduleRefresh(callback);
+        let fired = false;
+        const runOnce = (): void => {
+            if (fired) return;
+            fired = true;
+            safeCallback();
+        };
+        try {
+            framework.scheduleRefresh(runOnce);
+            // Framework stability hooks are integration points controlled by the
+            // page/framework. A hook that never settles must not starve focusable
+            // refresh forever; the trailing fallback is idempotent when the
+            // framework callback runs first.
+            setTimeout(runOnce, MAX_DEBOUNCE_EXTENSION_MS);
+        } catch (error) {
+            // Framework hooks are page/framework-controlled integration points.
+            // A throwing or broken hook must not escape the mutation flush or
+            // permanently drop the refresh.
+            log.warn(`framework scheduler ${framework.name} failed; using direct refresh`, error);
+            runOnce();
+        }
     } else {
         // No framework detected, run immediately
-        callback();
+        safeCallback();
     }
 }
 
@@ -174,30 +222,62 @@ function flushMutations(state: SpatialNavState): void {
     if (mutationBuffer.length === 0) return;
 
     const config = state.config;
-    const debounce = config.mutationDebounce || 100;
+    const debounce = config.mutationDebounce ?? 100;
+    const now = Date.now();
 
-    if (mutationTimer) clearTimeout(mutationTimer);
+    if (mutationTimer) {
+        // Preserve normal trailing debounce for short bursts, but stop resetting
+        // the timer after MAX_DEBOUNCE_EXTENSION_MS. This bounds refresh latency
+        // even if the page mutates forever.
+        if (now - mutationTimerStartedAt < MAX_DEBOUNCE_EXTENSION_MS) {
+            clearTimeout(mutationTimer);
+        } else {
+            return;
+        }
+    } else {
+        mutationTimerStartedAt = now;
+    }
 
     mutationTimer = setTimeout(() => {
+        if (state.mutationObserver && staleObserverDisconnect(state, state.mutationObserver)) return;
+        // Snapshot and clear BEFORE framework-aware scheduling. React/Angular
+        // callbacks are asynchronous; clearing the shared buffer first used to
+        // erase the very attribute records the incremental path needed.
+        const bufferedMutations = mutationBuffer.splice(0);
+        const overflowed = mutationBufferOverflowed;
+        mutationBufferOverflowed = false;
+        mutationTimer = null;
+        mutationTimerStartedAt = 0;
         // CRITICAL: Store position hint BEFORE any refresh to enable geometric recovery
         // This prevents "popping to top" when virtual scroll recycles the focused element
         storePositionHint(state);
 
         // Force a full refresh whenever the DOM tree changes OR a visibility-
-        // affecting attribute (aria-hidden / hidden) flips. The incremental
-        // path inspects only the mutation target, but aria-hidden/hidden on a
-        // wrapper transitively excludes/restores every focusable inside —
-        // refreshFocusables uses `closest('[aria-hidden="true"]')` and the
-        // computed-style display check, both of which see ancestors. Without
-        // this, toggling a tab panel's wrapper leaves stale focusables until
-        // the next childList mutation.
-        const needsFullRefresh = mutationBuffer.some((m) => {
-            if (m.type === 'childList') return true;
-            if (m.type === 'attributes') {
-                return m.attributeName === 'aria-hidden' || m.attributeName === 'hidden';
-            }
-            return false;
-        });
+        // affecting attribute flips. The incremental path inspects only the
+        // mutation target, but aria-hidden/hidden/style/class on a wrapper
+        // transitively excludes/restores every focusable inside (class and
+        // style commonly control display/visibility through selectors or
+        // inline CSS). Without this, toggling a tab panel's wrapper leaves
+        // stale focusables until the next childList mutation.
+        const wasAlreadyDirty = state.dirty;
+        const attributeMutationCount = bufferedMutations.filter((m) => m.type === 'attributes').length;
+        const needsFullRefresh =
+            wasAlreadyDirty ||
+            overflowed ||
+            attributeMutationCount > MAX_INCREMENTAL_ATTRIBUTE_MUTATIONS ||
+            bufferedMutations.some((m) => {
+                if (m.type === 'childList') return true;
+                if (m.type === 'attributes') {
+                    return (
+                        m.attributeName === 'aria-hidden' ||
+                        m.attributeName === 'hidden' ||
+                        m.attributeName === 'style' ||
+                        m.attributeName === 'class' ||
+                        m.attributeName === 'data-focus-group'
+                    );
+                }
+                return false;
+            });
 
         // Invalidate precomputed cache
         state.dirty = true;
@@ -205,11 +285,12 @@ function flushMutations(state: SpatialNavState): void {
 
         const doRefresh = (): void => {
             if (needsFullRefresh) {
-                log.debug('childList mutation → full refresh');
+                debugLog(log, 'childList mutation → full refresh');
                 refreshFocusables(state);
             } else {
-                log.debug('attribute mutation → incremental update');
-                refreshAttributes(state, mutationBuffer);
+                debugLog(log, 'attribute mutation → incremental update');
+                refreshAttributes(state, bufferedMutations as MutationRecord[]);
+                state.dirty = false;
             }
 
             const active = getActiveElement() as HTMLElement | null;
@@ -238,7 +319,7 @@ function flushMutations(state: SpatialNavState): void {
             if (isValidFocus) {
                 scheduleOverlayUpdate(active, state);
             } else if (state.overlay) {
-                log.debug('current focus invalidated by mutation, hiding overlay', {
+                debugLog(log, 'current focus invalidated by mutation, hiding overlay', {
                     hasActive: !!active,
                     isConnected: active?.isConnected,
                     isBody: active === document.body,
@@ -249,10 +330,89 @@ function flushMutations(state: SpatialNavState): void {
 
         // Use framework-aware scheduling
         scheduleFrameworkAwareRefresh(doRefresh, state);
-
-        mutationBuffer.length = 0; // Clear buffer
-        mutationTimer = null;
     }, debounce);
+}
+
+const MAX_OWNED_CHILDLIST_NODES = 8;
+
+function isWithinExtensionOwnedNode(node: Node, state: SpatialNavState): boolean {
+    let current: Node | null = node;
+    for (let depth = 0; current && depth < 16; depth++) {
+        if (current === state.overlayHost || current === state.announcer) return true;
+        current = current.parentNode;
+    }
+    return false;
+}
+
+function childNodesAreExtensionOwned(nodeList: NodeList, state: SpatialNavState): boolean {
+    const length = Math.min(nodeList.length, MAX_OWNED_CHILDLIST_NODES);
+    for (let i = 0; i < length; i++) {
+        const node = nodeList[i];
+        if (node && !isWithinExtensionOwnedNode(node, state)) return false;
+    }
+    return nodeList.length <= MAX_OWNED_CHILDLIST_NODES;
+}
+
+function isExtensionOwnedMutation(mutation: MutationRecord, state: SpatialNavState): boolean {
+    if (isWithinExtensionOwnedNode(mutation.target, state)) return true;
+    if (mutation.type !== 'childList') return false;
+    if (mutation.addedNodes.length + mutation.removedNodes.length > MAX_OWNED_CHILDLIST_NODES) return false;
+    return (
+        childNodesAreExtensionOwned(mutation.addedNodes, state) &&
+        childNodesAreExtensionOwned(mutation.removedNodes, state)
+    );
+}
+
+const internalAttributeMutationUntil = new WeakMap<Element, Map<string, number>>();
+
+/**
+ * Mark an attribute mutation that the extension itself is about to perform.
+ *
+ * Navigation uses temporary inline `scroll-margin` and press-feedback classes.
+ * Those implementation details are not page visibility changes, but they flow
+ * through the same subtree observer and would otherwise force a full focusable
+ * rescan after every successful activation/movement. Suppression is narrowly
+ * scoped to one element/attribute for a short microtask-scale window; external
+ * mutations on other elements (or later mutations on this one) still refresh.
+ */
+export function markInternalAttributeMutation(
+    element: Element,
+    attributeName: 'style' | 'class',
+    durationMs = 50
+): void {
+    let attrs = internalAttributeMutationUntil.get(element);
+    if (!attrs) {
+        attrs = new Map();
+        internalAttributeMutationUntil.set(element, attrs);
+    }
+    attrs.set(attributeName, Date.now() + durationMs);
+}
+
+function isInternalAttributeMutation(element: Element, attributeName: string | null): boolean {
+    if (!attributeName) return false;
+    const attrs = internalAttributeMutationUntil.get(element);
+    if (!attrs) return false;
+    const expiry = attrs.get(attributeName);
+    if (expiry === undefined) return false;
+    const now = Date.now();
+    if (now <= expiry) return true;
+    attrs.delete(attributeName);
+    if (attrs.size === 0) internalAttributeMutationUntil.delete(element);
+    return false;
+}
+
+function staleObserverDisconnect(state: SpatialNavState, observer: MutationObserver): boolean {
+    if (isCurrentInstall(state.handlerId)) return false;
+    observer.disconnect();
+    if (state.mutationObserver === observer) state.mutationObserver = null;
+    mutationBuffer.length = 0;
+    mutationBufferOverflowed = false;
+    mutationTimerStartedAt = 0;
+    if (mutationTimer) {
+        clearTimeout(mutationTimer);
+        mutationTimer = null;
+    }
+    return true;
 }
 
 /**
@@ -265,23 +425,46 @@ export function attachMutationObserver(state: SpatialNavState): void {
 
     const config = state.config;
     if (config.observeMutations === false) {
-        log.debug('mutation observer disabled by config');
+        debugLog(log, 'mutation observer disabled by config');
         return;
     }
 
     const observer = new MutationObserver((mutations) => {
-        const relevantMutations = mutations.filter((mutation) => {
-            if (mutation.type === 'childList') {
-                return mutation.addedNodes.length > 0 || mutation.removedNodes.length > 0;
-            }
-            if (mutation.type === 'attributes') {
-                return RELEVANT_ATTRIBUTES.includes(mutation.attributeName || '');
-            }
-            return false;
-        });
+        if (staleObserverDisconnect(state, observer)) return;
+        const relevantMutations = mutations
+            .filter((mutation) => {
+                if (isExtensionOwnedMutation(mutation, state)) return false;
+                if (mutation.type === 'childList') {
+                    return mutation.addedNodes.length > 0 || mutation.removedNodes.length > 0;
+                }
+                if (mutation.type === 'attributes') {
+                    if (!RELEVANT_ATTRIBUTES.includes(mutation.attributeName || '')) return false;
+                    return !isInternalAttributeMutation(mutation.target as Element, mutation.attributeName);
+                }
+                return false;
+            })
+            // Copy only the fields the refresh path needs. Retaining the raw
+            // MutationRecord would also retain its added/removed NodeLists,
+            // which can be very large on virtualized or chaotic pages.
+            .map((mutation): BufferedMutation => {
+                if (mutation.type === 'attributes') {
+                    return {
+                        type: 'attributes',
+                        target: mutation.target,
+                        attributeName: mutation.attributeName,
+                    };
+                }
+                return { type: 'childList', target: null, attributeName: null };
+            });
 
         if (relevantMutations.length > 0) {
-            mutationBuffer.push(...relevantMutations);
+            const capacity = Math.max(0, MAX_BUFFERED_MUTATIONS - mutationBuffer.length);
+            if (capacity > 0) {
+                mutationBuffer.push(...relevantMutations.slice(0, capacity));
+            }
+            if (relevantMutations.length > capacity) {
+                mutationBufferOverflowed = true;
+            }
             flushMutations(state);
         }
     });
@@ -294,7 +477,7 @@ export function attachMutationObserver(state: SpatialNavState): void {
     });
 
     state.mutationObserver = observer;
-    log.debug('mutation observer attached');
+    debugLog(log, 'mutation observer attached');
 }
 
 /**
@@ -307,10 +490,12 @@ export function detachMutationObserver(state: SpatialNavState): void {
         state.mutationObserver.disconnect();
         state.mutationObserver = null;
         mutationBuffer.length = 0;
+        mutationBufferOverflowed = false;
+        mutationTimerStartedAt = 0;
         if (mutationTimer) {
             clearTimeout(mutationTimer);
             mutationTimer = null;
         }
-        log.debug('mutation observer detached');
+        debugLog(log, 'mutation observer detached');
     }
 }

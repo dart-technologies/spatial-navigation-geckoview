@@ -133,7 +133,7 @@ describe('storePositionHint', () => {
         setActiveElement(a);
         const state = createTestState([a]);
         // Forcefully strip rect from the only entry to exercise the rect-guard.
-        state.focusables[0].rect = null as unknown as DOMRect;
+        state.focusables[0]!.rect = null as unknown as DOMRect;
         storePositionHint(state);
         assert.equal(state.lastFocusPosition, null);
     });

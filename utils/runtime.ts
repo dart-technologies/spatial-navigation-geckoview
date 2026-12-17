@@ -25,8 +25,22 @@ export type PlatformType =
     | 'standalone'; // No native host
 
 interface GlobalHost {
-    browser?: { runtime?: { connect?: unknown; sendMessage?: unknown; sendNativeMessage?: unknown } };
-    chrome?: { runtime?: { connect?: unknown; sendMessage?: unknown; sendNativeMessage?: unknown } };
+    browser?: {
+        runtime?: {
+            connect?: unknown;
+            sendMessage?: unknown;
+            sendNativeMessage?: unknown;
+            connectNative?: unknown;
+        };
+    };
+    chrome?: {
+        runtime?: {
+            connect?: unknown;
+            sendMessage?: unknown;
+            sendNativeMessage?: unknown;
+            connectNative?: unknown;
+        };
+    };
     ReactNativeWebView?: { postMessage?: unknown };
     webkit?: { messageHandlers?: unknown };
     SpatialNavBridge?: unknown;
@@ -43,7 +57,12 @@ function globalHost(): GlobalHost {
 export function detectPlatform(): PlatformType {
     const g = globalHost();
 
-    if (g.browser?.runtime?.connect || g.browser?.runtime?.sendNativeMessage) {
+    if (
+        g.browser?.runtime?.sendMessage ||
+        g.browser?.runtime?.sendNativeMessage ||
+        g.chrome?.runtime?.sendMessage ||
+        g.chrome?.runtime?.sendNativeMessage
+    ) {
         return 'geckoview';
     }
     if (g.ReactNativeWebView?.postMessage) return 'react-native';

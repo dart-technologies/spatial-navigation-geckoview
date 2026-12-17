@@ -5,15 +5,48 @@
  * and prevent circular dependencies with observer.ts.
  */
 
-import { showOverlay } from '../core/overlay';
-import { updatePreviewVisuals } from '../core/preview';
+import { showOverlay, hideOverlay } from '../core/overlay';
+import { hidePreviewElements, updatePreviewVisuals } from '../core/preview';
 import { findDirectionalCandidate } from '../core/scoring';
 import { directionByName, type DirectionMap } from '../core/config';
 import { getActiveElement, describeElement } from './dom';
-import { createLogger, DEBUG } from './logger';
+import { createLogger, DEBUG, debugLog, infoLog } from './logger';
+import { isCurrentInstall } from './installation';
 import type { SpatialNavState, FocusPositionHint } from '../core/state';
 
 const log = createLogger('Focus');
+
+/**
+ * Minimum interval between expensive preview computations that were not caused
+ * by spatial navigation. Browser-generated focus events are `isTrusted` even
+ * when a page initiated them with `element.focus()`, so without this bound a
+ * page can cycle focus and turn each animation frame into four directional
+ * scoring passes. Navigation-driven updates bypass the throttle because the
+ * chevrons are part of immediate D-pad feedback; cached computations are cheap
+ * and also bypass it.
+ */
+const EXPENSIVE_PREVIEW_MIN_INTERVAL_MS = 250;
+const SUPPRESSED_WARNING_MIN_INTERVAL_MS = 1000;
+const expensivePreviewAt = new WeakMap<SpatialNavState, number>();
+const suppressedWarningAt = new WeakMap<SpatialNavState, number>();
+
+function hasFreshPreviewCache(target: HTMLElement, state: SpatialNavState, now: number): boolean {
+    const index = state.focusableElements.indexOf(target);
+    if (index === -1 || !state.precomputedTargets) return false;
+    if (state.config.precomputeCandidates === false) return false;
+    const timeout = state.config.precomputeCacheTimeout ?? 500;
+    return (
+        state.precomputedForIndex === index &&
+        !state.dirty &&
+        now - (state.precomputedTimestamp || 0) < timeout
+    );
+}
+
+function isNavigationDrivenFocus(target: HTMLElement, state: SpatialNavState, now: number): boolean {
+    const lastMove = state.lastMove;
+    if (!lastMove || now - lastMove.timestamp > EXPENSIVE_PREVIEW_MIN_INTERVAL_MS) return false;
+    return state.focusableElements.indexOf(target) === lastMove.toIndex;
+}
 
 /**
  * Schedule an overlay update with requestAnimationFrame.
@@ -23,6 +56,7 @@ const log = createLogger('Focus');
  * @param state - Global state object
  */
 export function scheduleOverlayUpdate(target: HTMLElement, state: SpatialNavState): void {
+    if (!isCurrentInstall(state.handlerId)) return;
     if (state.overlaySuppressed) {
         // [diag] If "ring vanished" coincides with this branch firing,
         // the bug is upstream — someone set `overlaySuppressed = true`
@@ -32,9 +66,13 @@ export function scheduleOverlayUpdate(target: HTMLElement, state: SpatialNavStat
         // Promoted to log.warn so prod traces show when scheduleOverlayUpdate
         // is gated (this is THE smoking-gun signal for "ring should be
         // visible but isn`t" reports).
-        log.warn(
-            `scheduleOverlayUpdate: SKIPPED — overlaySuppressed=true target=${target ? target.tagName.toLowerCase() : '(null)'}`
-        );
+        const now = Date.now();
+        if (now - (suppressedWarningAt.get(state) || 0) >= SUPPRESSED_WARNING_MIN_INTERVAL_MS) {
+            suppressedWarningAt.set(state, now);
+            log.warn(
+                `scheduleOverlayUpdate: SKIPPED — overlaySuppressed=true target=${target ? target.tagName.toLowerCase() : '(null)'}`
+            );
+        }
         // Ensure no pending overlay update re-shows the overlay after an exit.
         if (state.updateTimer) {
             cancelAnimationFrame(state.updateTimer);
@@ -50,13 +88,28 @@ export function scheduleOverlayUpdate(target: HTMLElement, state: SpatialNavStat
         cancelAnimationFrame(state.updateTimer);
     }
     state.updateTimer = requestAnimationFrame(function () {
+        if (!isCurrentInstall(state.handlerId)) {
+            state.updateTimer = null;
+            return;
+        }
         if (state.overlaySuppressed) {
             state.updateTimer = null;
             return;
         }
         showOverlay(target, state, true);
-        const dirMap = directionByName as DirectionMap;
-        updatePreviewVisuals(target, null, findDirectionalCandidate, dirMap, describeElement, state);
+        const now = Date.now();
+        const cacheFresh = hasFreshPreviewCache(target, state, now);
+        const navigationDriven = isNavigationDrivenFocus(target, state, now);
+        const lastExpensivePreview = expensivePreviewAt.get(state) || 0;
+        if (
+            cacheFresh ||
+            navigationDriven ||
+            now - lastExpensivePreview >= EXPENSIVE_PREVIEW_MIN_INTERVAL_MS
+        ) {
+            const dirMap = directionByName as DirectionMap;
+            updatePreviewVisuals(target, null, findDirectionalCandidate, dirMap, describeElement, state);
+            if (!cacheFresh) expensivePreviewAt.set(state, now);
+        }
 
         // Update instrumentation for tests
         if (state.instrumentation) {
@@ -108,7 +161,8 @@ export function storePositionHint(state: SpatialNavState): void {
     } as FocusPositionHint;
 
     if (DEBUG) {
-        log.debug(
+        debugLog(
+            log,
             `Stored position hint: ${state.lastFocusPosition.elementDesc} at (${entry.centerX.toFixed(0)}, ${entry.centerY.toFixed(0)})`
         );
     }
@@ -125,6 +179,61 @@ export function clearPendingOverlayUpdate(state: SpatialNavState): void {
         cancelAnimationFrame(state.updateTimer);
         state.updateTimer = null;
     }
+}
+
+/**
+ * Suppress the focus overlay while focus is treated as having left web content.
+ *
+ * This is an internal state transition, not a page-command surface. In
+ * particular, untrusted documents must not be able to trigger it merely by
+ * dispatching the outbound `spatialNavigationExit` notification event. For
+ * real internal boundary exits the helper starts the bounded auto-recovery
+ * timer: if focus is still on a real element after host scrolling settles,
+ * the ring returns; if focus genuinely moved to browser/native chrome, it
+ * stays hidden.
+ */
+export function suppressOverlay(state: SpatialNavState, reason: string): void {
+    const now = Date.now();
+    if (now - (suppressedWarningAt.get(state) || 0) >= SUPPRESSED_WARNING_MIN_INTERVAL_MS) {
+        suppressedWarningAt.set(state, now);
+        log.warn(
+            `suppressOverlay(reason=${reason}) scrollY=${window.scrollY} active=${document.activeElement?.tagName?.toLowerCase() ?? '(null)'}`
+        );
+    }
+    state.overlaySuppressed = true;
+    if (state.updateTimer) {
+        cancelAnimationFrame(state.updateTimer);
+        state.updateTimer = null;
+    }
+    hideOverlay(state);
+    hidePreviewElements(state);
+    debugLog(log, `overlay suppressed (${reason})`);
+
+    if (state.suppressRecoveryTimer != null) {
+        clearTimeout(state.suppressRecoveryTimer);
+        state.suppressRecoveryTimer = null;
+    }
+
+    if (reason !== 'spatialNavigationExit') return;
+
+    state.suppressRecoveryTimer = setTimeout(() => {
+        state.suppressRecoveryTimer = null;
+        if (!isCurrentInstall(state.handlerId)) return;
+        if (!state.overlaySuppressed) return;
+
+        const active = getActiveElement();
+        if (!active || active === document.body || active === document.documentElement) {
+            return;
+        }
+        if (!(active instanceof HTMLElement)) return;
+
+        state.overlaySuppressed = false;
+        infoLog(log, 'suppressOverlay auto-recover firing', {
+            activeTag: active.tagName.toLowerCase(),
+        });
+        showOverlay(active, state);
+        debugLog(log, 'overlay auto-recovered after spatialNavigationExit settle');
+    }, 350);
 }
 
 /**

@@ -18,7 +18,7 @@ export function clampToViewport(x: number, y: number): { x: number; y: number } 
     };
 }
 
-function isHitWithinTarget(hit: Element | null, target: Element): boolean {
+export function isHitWithinTarget(hit: Element | null, target: Element): boolean {
     if (!hit) return false;
     if (hit === target) return true;
     try {
@@ -33,12 +33,15 @@ export function pickClickPoint(target: Element): {
     y: number;
     label: string;
     hit: Element | null;
+    /** True only when the chosen viewport point hit the target or its descendant. */
+    withinTarget: boolean;
 } {
     const rect = target.getBoundingClientRect();
     const inset = 1;
 
+    const centerPoint = { label: 'center', x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
     const points = [
-        { label: 'center', x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 },
+        centerPoint,
         { label: 'top-left', x: rect.left + inset, y: rect.top + inset },
         { label: 'top-right', x: rect.right - inset, y: rect.top + inset },
         { label: 'bottom-left', x: rect.left + inset, y: rect.bottom - inset },
@@ -51,17 +54,24 @@ export function pickClickPoint(target: Element): {
 
     for (const point of points) {
         const clamped = clampToViewport(point.x, point.y);
+        if (!Number.isFinite(clamped.x) || !Number.isFinite(clamped.y)) continue;
         const hit = document.elementFromPoint(clamped.x, clamped.y);
         if (isHitWithinTarget(hit, target)) {
-            return { x: clamped.x, y: clamped.y, label: point.label, hit };
+            return { x: clamped.x, y: clamped.y, label: point.label, hit, withinTarget: true };
         }
     }
 
-    const fallback = clampToViewport(points[0].x, points[0].y);
+    const fallback = clampToViewport(centerPoint.x, centerPoint.y);
     return {
         x: fallback.x,
         y: fallback.y,
         label: 'center',
-        hit: document.elementFromPoint(fallback.x, fallback.y),
+        hit:
+            Number.isFinite(fallback.x) && Number.isFinite(fallback.y)
+                ? document.elementFromPoint(fallback.x, fallback.y)
+                : null,
+        // Center fallback means every verified target point was occluded or
+        // untestable. Callers must not spend a trusted native click there.
+        withinTarget: false,
     };
 }

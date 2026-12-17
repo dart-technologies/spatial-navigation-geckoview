@@ -1,7 +1,7 @@
 /**
  * Integration tests for main.ts content-script orchestrator.
  *
- * main.ts auto-invokes initSpatialNavigation() at module load, gated behind
+ * main.ts schedules initSpatialNavigation() one task after module load, gated behind
  * `process.env.NODE_ENV !== 'test'`. The test runner sets NODE_ENV=test (see
  * package.json), so importing main.ts here has no side effects and we drive
  * init explicitly.
@@ -13,13 +13,30 @@
 import { test, describe, before, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { setupDomEnv, teardownDomEnv, installBrowserBridge, removeAllBridges } from './helpers/dom_env';
+import {
+    setupDomEnv,
+    teardownDomEnv,
+    installBrowserBridge,
+    removeAllBridges,
+    attachElement,
+    createElement,
+    createTestState,
+    setActiveElement,
+} from './helpers/dom_env';
+import { directionByName } from '../core/config';
+import { moveInDirection } from '../navigation/movement';
 
 let initSpatialNavigation: () => void;
+let applyNativeConfigUpdate: (
+    config: unknown,
+    state: ReturnType<typeof createTestState>
+) => Record<string, unknown> | null;
 
 before(async () => {
     const mod = await import('../main');
     initSpatialNavigation = (mod as { initSpatialNavigation: () => void }).initSpatialNavigation;
+    applyNativeConfigUpdate = (mod as { applyNativeConfigUpdate: typeof applyNativeConfigUpdate })
+        .applyNativeConfigUpdate;
 });
 
 describe('initSpatialNavigation — happy-path init', () => {
@@ -100,6 +117,61 @@ describe('pageshow re-init debounce', () => {
         const evt = new window.Event('pageshow', { bubbles: false, cancelable: false });
         assert.doesNotThrow(() => window.dispatchEvent(evt));
     });
+
+    test('untrusted synthetic pageshow cannot force a re-init rescan', () => {
+        initSpatialNavigation();
+        const state = (
+            window as unknown as {
+                spatialNavState: { perf?: { refreshCount: number } };
+            }
+        ).spatialNavState;
+        const baseline = state.perf?.refreshCount ?? 0;
+
+        // Force the expensive re-init branch, then prove an explicitly
+        // untrusted pageshow does not enter it.
+        document.getElementById('spatnav-focus-host')?.remove();
+        const synthetic = new window.Event('pageshow', { bubbles: false, cancelable: false });
+        Object.defineProperty(synthetic, 'isTrusted', { value: false });
+        window.dispatchEvent(synthetic);
+        assert.equal(state.perf?.refreshCount ?? 0, baseline);
+
+        // happy-dom does not populate isTrusted; undefined models the existing
+        // test environment while real browser pageshow events are trusted.
+        window.dispatchEvent(new window.Event('pageshow', { bubbles: false, cancelable: false }));
+        assert.equal((state.perf?.refreshCount ?? 0) > baseline, true);
+    });
+
+    test('stale pageshow listener cannot restamp an older handler id', () => {
+        initSpatialNavigation();
+        const firstId = document.documentElement.getAttribute('data-spatnav-handler-id');
+        initSpatialNavigation();
+        const secondId = document.documentElement.getAttribute('data-spatnav-handler-id');
+        assert.ok(firstId);
+        assert.ok(secondId);
+        assert.notEqual(firstId, secondId);
+
+        // Force the re-init branch. Without the stale-listener guard, the first
+        // installation's pageshow listener runs before the current one and
+        // restamps the DOM with its older id, disabling the current key handler.
+        document.getElementById('spatnav-focus-host')?.remove();
+        window.dispatchEvent(new window.Event('pageshow', { bubbles: false, cancelable: false }));
+
+        assert.equal(document.documentElement.getAttribute('data-spatnav-handler-id'), secondId);
+    });
+    test('missing handler stamp after a document swap is repaired by the newest same-world install', () => {
+        initSpatialNavigation();
+        initSpatialNavigation();
+        const newestId = document.documentElement.getAttribute('data-spatnav-handler-id');
+        assert.ok(newestId);
+
+        // Model the document side of a swap: both the handler stamp and the
+        // overlay host vanish while the window-level listeners survive.
+        document.documentElement.removeAttribute('data-spatnav-handler-id');
+        document.getElementById('spatnav-focus-host')?.remove();
+        window.dispatchEvent(new window.Event('pageshow', { bubbles: false, cancelable: false }));
+
+        assert.equal(document.documentElement.getAttribute('data-spatnav-handler-id'), newestId);
+    });
 });
 
 describe('visibilitychange handler', () => {
@@ -141,6 +213,122 @@ describe('spatnav-clear-suppress / spatnav-engage-overlay event handlers', () =>
         initSpatialNavigation();
         const evt = new window.CustomEvent('spatnav-engage-overlay', { detail: {} });
         assert.doesNotThrow(() => window.dispatchEvent(evt));
+    });
+
+    test('page-dispatched host bridge events are rate-limited', () => {
+        initSpatialNavigation();
+        const state = (
+            window as unknown as {
+                spatialNavState: {
+                    focusables: unknown[];
+                    focusableElements: unknown[];
+                    perf: { refreshCount: number };
+                };
+            }
+        ).spatialNavState;
+        const realNow = Date.now;
+        let fakeNow = 1_000_000;
+        Date.now = () => fakeNow;
+        try {
+            // Force the engage path to need a refresh on every unthrottled dispatch.
+            state.focusables = [];
+            state.focusableElements = [];
+            const before = state.perf.refreshCount;
+            document.dispatchEvent(new window.CustomEvent('spatnav-engage-overlay', { detail: {} }));
+            const afterFirst = state.perf.refreshCount;
+
+            state.focusables = [];
+            state.focusableElements = [];
+            document.dispatchEvent(new window.CustomEvent('spatnav-engage-overlay', { detail: {} }));
+            assert.equal(
+                state.perf.refreshCount,
+                afterFirst,
+                'same-tick duplicate bridge event must not rescan'
+            );
+
+            fakeNow += 501;
+            state.focusables = [];
+            state.focusableElements = [];
+            document.dispatchEvent(new window.CustomEvent('spatnav-engage-overlay', { detail: {} }));
+            assert.ok(
+                state.perf.refreshCount > afterFirst,
+                'bridge event is accepted after the rate-limit interval'
+            );
+            assert.ok(afterFirst >= before, 'first bridge event reached the handler');
+        } finally {
+            Date.now = realNow;
+        }
+    });
+});
+
+describe('native configUpdate application', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => {
+        (globalThis as { spatialNavConfig?: unknown }).spatialNavConfig = undefined;
+        (globalThis as { flutterSpatialNavConfig?: unknown }).flutterSpatialNavConfig = undefined;
+        teardownDomEnv();
+    });
+
+    test('wrapNavigation patch updates the authoritative state config and affects movement', () => {
+        const left = attachElement(
+            createElement({ tagName: 'button', rect: { x: 50, y: 100, width: 80, height: 30 } })
+        );
+        const right = attachElement(
+            createElement({ tagName: 'button', rect: { x: 800, y: 100, width: 80, height: 30 } })
+        );
+        const state = createTestState([left, right], {}, { wrapNavigation: false });
+
+        const validated = applyNativeConfigUpdate({ wrapNavigation: true }, state);
+        assert.ok(validated);
+        assert.equal(state.config.wrapNavigation, true);
+
+        setActiveElement(right);
+        const moved = moveInDirection(directionByName.right, null, state, { notifyOnBoundary: false });
+        assert.equal(moved, true, 'native config patch must affect the next scoring decision');
+        assert.equal(document.activeElement, left);
+    });
+
+    test('observer lifecycle follows native observeMutations/observeVirtualContainers/enableAria patches', () => {
+        const button = attachElement(createElement({ tagName: 'button', rect: { width: 80, height: 30 } }));
+        const state = createTestState([button]);
+        let mutationDisconnected = 0;
+        let sentinelDisconnected = 0;
+        state.mutationObserver = {
+            disconnect: () => mutationDisconnected++,
+        } as unknown as MutationObserver;
+        state.virtualSentinelObserver = {
+            disconnect: () => sentinelDisconnected++,
+        } as unknown as IntersectionObserver;
+        state.virtualContainers = [button];
+
+        applyNativeConfigUpdate(
+            { observeMutations: false, observeVirtualContainers: false, enableAria: true },
+            state
+        );
+
+        assert.equal(mutationDisconnected, 1);
+        assert.equal(state.mutationObserver, null);
+        assert.equal(sentinelDisconnected, 1);
+        assert.equal(state.virtualSentinelObserver, null);
+        assert.deepEqual(state.virtualContainers, []);
+        assert.ok(state.announcer, 'enableAria patch installs the live-region announcer');
+    });
+
+    test('nested focusGroups patch deep-merges sibling defaults and triggers a rescan', () => {
+        const button = attachElement(createElement({ tagName: 'button', rect: { width: 80, height: 30 } }));
+        const state = createTestState([button]);
+        const before = state.perf.refreshCount;
+
+        const validated = applyNativeConfigUpdate({ focusGroups: { enabled: false } }, state);
+
+        assert.ok(validated);
+        assert.equal(state.config.focusGroups.enabled, false);
+        assert.equal(
+            state.config.focusGroups.boundaryBehavior,
+            'exit',
+            'sibling default survives nested patch'
+        );
+        assert.ok(state.perf.refreshCount > before, 'config application performs a bounded rescan');
     });
 });
 
@@ -197,13 +385,21 @@ describe('pageshow debounce + visibility branches', () => {
         Object.defineProperty(window.document, 'hidden', { value: false, configurable: true });
     });
 
-    test('spatialNavigationExit dispatches → suppressOverlay branch', () => {
+    test('page-dispatched spatialNavigationExit is outbound-only and cannot suppress the overlay', () => {
         initSpatialNavigation();
+        const state = (window as unknown as { spatialNavState: { overlaySuppressed: boolean } })
+            .spatialNavState;
+        state.overlaySuppressed = false;
         const evt = new window.Event('spatialNavigationExit', {
             bubbles: false,
             cancelable: false,
         });
         assert.doesNotThrow(() => document.dispatchEvent(evt));
+        assert.equal(
+            state.overlaySuppressed,
+            false,
+            'host notification events are not an unauthenticated inbound command channel'
+        );
     });
 
     test('window.blur dispatches → suppressOverlay branch', () => {

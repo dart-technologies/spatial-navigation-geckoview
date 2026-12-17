@@ -1,17 +1,25 @@
 # Config Presets
 
 Built-in configuration profiles for common form factors. Apply one before
-the extension initializes; user-set values still win over preset defaults.
+the first authoritative config snapshot. Browser/module initialization is
+deferred one task after the bundle evaluates, so a following inline script or
+top-level module code can still call `applyPreset()`; user-set values win over
+preset defaults.
 
 ## Quick start
 
 ```html
+<script src="./spatial-navigation.js"></script>
 <script>
-  // Set BEFORE the extension's content script runs.
-  // (For host apps, this means before `addContentScript()` in your GeckoView code.)
-  spatialNavigation.applyPreset('tv');
+  // Runs before the bundle's deferred one-task initialization.
+  SpatialNavigation.applyPreset('tv');
 </script>
 ```
+
+For the loadable WebExtension itself, host apps should instead install
+`window.spatialNavConfig` before the content script runs (or send a native
+`configUpdate` afterward): the `SpatialNavigation` global cannot exist before
+the extension bundle that creates it has evaluated.
 
 Or from JS module land:
 
@@ -106,7 +114,7 @@ const myPreset: PartialSpatialNavConfig = {
   enableAria: true,
 };
 
-updateConfig(myPreset);
+updateConfig(myPreset); // call before the spatial-navigation script initializes
 ```
 
 Or extend a built-in:
@@ -114,8 +122,12 @@ Or extend a built-in:
 ```ts
 import { CONFIG_PRESETS, updateConfig } from '@dart-technologies/spatial-navigation-geckoview/core';
 
-updateConfig({ ...CONFIG_PRESETS.tv, color: '#ff6600' });
+updateConfig({ ...CONFIG_PRESETS.tv, color: '#ff6600' }); // before initialization
 ```
+
+For runtime changes after initialization, hosts should use the native
+`configUpdate` channel rather than calling `updateConfig()` directly. See
+[CONFIGURATION.md](CONFIGURATION.md).
 
 ## Precedence
 

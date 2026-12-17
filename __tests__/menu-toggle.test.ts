@@ -3,7 +3,7 @@
  * close handling.
  *
  * Covers isMenuToggleElement matrix, tryCloseOpenMenuToggle hover-exit
- * + outside-click fallback, native vs JS click branches, handler-id stale
+ * + outside-click fallback, untrusted-click hardening, handler-id stale
  * guard, and the per-element submenu resolution paths.
  *
  * happy-dom limitation noted in plan: document.elementFromPoint returns
@@ -74,8 +74,6 @@ describe('tryCloseOpenMenuToggle — closed states', () => {
             state,
             event,
             handlerId: 1,
-            runtimeApi: null,
-            canRequestNativeClick: false,
         });
         assert.equal(result, false);
     });
@@ -89,8 +87,6 @@ describe('tryCloseOpenMenuToggle — closed states', () => {
             state,
             event,
             handlerId: 1,
-            runtimeApi: null,
-            canRequestNativeClick: false,
         });
         assert.equal(result, false);
     });
@@ -122,8 +118,6 @@ describe('tryCloseOpenMenuToggle — open via aria-expanded=true', () => {
             state,
             event,
             handlerId: 1,
-            runtimeApi: null,
-            canRequestNativeClick: false,
         });
         assert.equal(result, true);
         assert.ok(fired.includes('mouseout'), 'mouseout fired');
@@ -151,8 +145,6 @@ describe('tryCloseOpenMenuToggle — open via aria-expanded=true', () => {
             state,
             event,
             handlerId: 1,
-            runtimeApi: null,
-            canRequestNativeClick: false,
         });
         assert.equal(result, true);
         assert.equal(toggle.getAttribute('aria-expanded'), 'false');
@@ -167,7 +159,7 @@ describe('tryCloseOpenMenuToggle — outside-click fallback', () => {
         teardownDomEnv();
     });
 
-    test('uses native bridge when canRequestNativeClick is true', async () => {
+    test('never sends menu-close outside clicks to the native bridge', async () => {
         const toggle = attachElement(attachVisible(createElement({ attrs: { 'aria-expanded': 'true' } })));
         const state = createTestState([toggle]);
         const event = createKeyboardEvent({ key: 'Enter' });
@@ -183,18 +175,14 @@ describe('tryCloseOpenMenuToggle — outside-click fallback', () => {
             state,
             event,
             handlerId: 1,
-            runtimeApi: (globalThis as { browser?: { runtime: unknown } }).browser!.runtime,
-            canRequestNativeClick: true,
         });
         // Allow setTimeout(0) for outside-click.
         await new Promise((r) => setTimeout(r, 5));
-        const sim = capture.messages.find((m) => (m as { type?: string }).type === 'simulateClick') as
-            { type: string; debug: { context: string } } | undefined;
-        assert.ok(sim, 'simulateClick was sent to native bridge');
-        assert.equal(sim!.debug.context, 'menuToggleClose');
+        const sim = capture.messages.find((m) => (m as { type?: string }).type === 'simulateClick');
+        assert.equal(sim, undefined, 'trusted native clicks are reserved for the focused target');
     });
 
-    test('falls back to JS click when canRequestNativeClick is false', async () => {
+    test('uses an untrusted JS click for the outside-click fallback', async () => {
         const toggle = attachElement(attachVisible(createElement({ attrs: { 'aria-expanded': 'true' } })));
         const state = createTestState([toggle]);
         const event = createKeyboardEvent({ key: 'Enter' });
@@ -210,8 +198,6 @@ describe('tryCloseOpenMenuToggle — outside-click fallback', () => {
             state,
             event,
             handlerId: 1,
-            runtimeApi: null,
-            canRequestNativeClick: false,
         });
         await new Promise((r) => setTimeout(r, 5));
         // happy-dom's elementFromPoint returns null → JS fallback calls body.click().
@@ -242,14 +228,36 @@ describe('tryCloseOpenMenuToggle — outside-click fallback', () => {
             state,
             event,
             handlerId: 1,
-            runtimeApi: null,
-            canRequestNativeClick: false,
         });
         await new Promise((r) => setTimeout(r, 5));
         assert.ok(dispatched.includes('mousedown'));
         assert.ok(dispatched.includes('mouseup'));
         assert.ok(clicked >= 1);
 
+        document.elementFromPoint = origEFP;
+    });
+
+    test('JS fallback suppresses a passive hit inside an interactive ancestor', async () => {
+        const toggle = attachElement(attachVisible(createElement({ attrs: { 'aria-expanded': 'true' } })));
+        const anchor = attachElement(createElement({ tagName: 'a', href: 'https://example.test/' }));
+        const span = createElement({ tagName: 'span' });
+        anchor.appendChild(span);
+        let anchorClicks = 0;
+        let spanClicks = 0;
+        anchor.addEventListener('click', () => anchorClicks++);
+        span.addEventListener('click', () => spanClicks++);
+
+        const origEFP = document.elementFromPoint.bind(document);
+        document.elementFromPoint = () => span;
+
+        const state = createTestState([toggle]);
+        const event = createKeyboardEvent({ key: 'Enter' });
+        setRootAttr('data-spatnav-handler-id', '1');
+        tryCloseOpenMenuToggle({ actionElement: toggle, state, event, handlerId: 1 });
+        await new Promise((r) => setTimeout(r, 5));
+
+        assert.equal(spanClicks, 0, 'passive child hit must not be clicked');
+        assert.equal(anchorClicks, 0, 'click must not bubble into an interactive ancestor');
         document.elementFromPoint = origEFP;
     });
 
@@ -269,8 +277,6 @@ describe('tryCloseOpenMenuToggle — outside-click fallback', () => {
             state,
             event,
             handlerId: 1,
-            runtimeApi: null,
-            canRequestNativeClick: false,
         });
         // Let outside-click setTimeout fire.
         await new Promise((r) => setTimeout(r, 10));
@@ -299,8 +305,6 @@ describe('tryCloseOpenMenuToggle — outside-click fallback', () => {
             state,
             event,
             handlerId: 1,
-            runtimeApi: (globalThis as { browser?: { runtime: unknown } }).browser!.runtime,
-            canRequestNativeClick: true,
         });
         // Bump the handler-id before the setTimeout fires.
         setRootAttr('data-spatnav-handler-id', '999');
@@ -335,8 +339,6 @@ describe('findAssociatedSubmenu resolution', () => {
             state,
             event,
             handlerId: 1,
-            runtimeApi: null,
-            canRequestNativeClick: false,
         });
         assert.equal(result, true);
     });
@@ -358,8 +360,6 @@ describe('findAssociatedSubmenu resolution', () => {
             state,
             event,
             handlerId: 1,
-            runtimeApi: null,
-            canRequestNativeClick: false,
         });
         assert.equal(result, true);
     });
@@ -379,8 +379,6 @@ describe('findAssociatedSubmenu resolution', () => {
             state,
             event,
             handlerId: 1,
-            runtimeApi: null,
-            canRequestNativeClick: false,
         });
         assert.equal(result, true);
     });
@@ -405,8 +403,6 @@ describe('findNavigationRoot', () => {
             state,
             event,
             handlerId: 1,
-            runtimeApi: null,
-            canRequestNativeClick: false,
         });
         assert.equal(result, true);
     });
@@ -424,8 +420,6 @@ describe('findNavigationRoot', () => {
             state,
             event,
             handlerId: 1,
-            runtimeApi: null,
-            canRequestNativeClick: false,
         });
         assert.equal(result, true);
     });

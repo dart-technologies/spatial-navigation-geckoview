@@ -3,7 +3,7 @@
  *
  * Covers attachMutationObserver (config-off no-op, idempotent re-attach),
  * the mutation-buffer flush + debounce, needsFullRefresh matrix (childList
- * → true, aria-hidden/hidden → true, class/style → false), framework
+ * → true, aria-hidden/hidden/style/class/data-focus-group → true), framework
  * detection cache, and detachMutationObserver cleanup.
  *
  * The MutationObserver in happy-dom is real, but we manually pump the
@@ -13,7 +13,11 @@
 import { test, describe, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { attachMutationObserver, detachMutationObserver } from '../utils/observer';
+import {
+    attachMutationObserver,
+    detachMutationObserver,
+    markInternalAttributeMutation,
+} from '../utils/observer';
 import {
     setupDomEnv,
     teardownDomEnv,
@@ -92,9 +96,9 @@ describe('attachMutationObserver', () => {
         const state = createTestState([], {}, { observeMutations: true });
         attachMutationObserver(state);
         assert.equal(mo.instances.length, 1);
-        const o = mo.instances[0];
+        const o = mo.instances[0]!;
         assert.equal(o.observed.length, 1);
-        assert.deepEqual(o.observed[0].options.attributeFilter, [
+        assert.deepEqual(o.observed[0]!.options.attributeFilter, [
             'style',
             'class',
             'disabled',
@@ -102,7 +106,24 @@ describe('attachMutationObserver', () => {
             'aria-hidden',
             'tabindex',
             'contenteditable',
+            'href',
+            'role',
+            'aria-haspopup',
+            'data-focus-group',
         ]);
+    });
+
+    test('stale installation observer disconnects instead of scanning after reinjection', () => {
+        const state = createTestState([], { handlerId: 1 }, { observeMutations: true });
+        document.documentElement.setAttribute('data-spatnav-handler-id', '2');
+        attachMutationObserver(state);
+        const observer = mo.instances[0]!;
+
+        const obs = lastRecorder!;
+        obs.callback([], obs as unknown as MutationObserver);
+
+        assert.equal(observer.disconnected, true);
+        assert.equal(state.mutationObserver, null);
     });
 
     test('idempotent — second call when observer already exists is a no-op', () => {
@@ -176,6 +197,100 @@ describe('flushMutations / needsFullRefresh matrix', () => {
         assert.ok(!state.focusableElements.includes(a));
     });
 
+    test('mutations inside extension-owned overlay/announcer roots do not trigger a rescan', async () => {
+        const announcer = attachElement(createElement({ tagName: 'div', id: 'spatnav-announcer' }));
+        const injected = createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } });
+        announcer.appendChild(injected);
+        const state = createTestState([], {}, { observeMutations: true, mutationDebounce: 5 });
+        state.announcer = announcer as unknown as HTMLElement;
+        attachMutationObserver(state);
+        const docFragment = window.document.createDocumentFragment();
+
+        fireMutations([
+            {
+                type: 'childList',
+                target: announcer,
+                addedNodes: [injected] as unknown as NodeList,
+                removedNodes: docFragment.childNodes as unknown as NodeList,
+            },
+        ]);
+        await new Promise((r) => setTimeout(r, 20));
+
+        assert.ok(
+            !state.focusableElements.includes(injected as unknown as HTMLElement),
+            'extension-internal live-region mutations stay out of the page mutation pipeline'
+        );
+    });
+
+    test('extension-marked internal style mutations do not trigger a rescan', async () => {
+        const a = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const state = createTestState([a], {}, { observeMutations: true, mutationDebounce: 5 });
+        attachMutationObserver(state);
+
+        markInternalAttributeMutation(a, 'style');
+        a.style.display = 'none';
+        fireMutations([{ type: 'attributes', target: a, attributeName: 'style' }]);
+        await new Promise((r) => setTimeout(r, 20));
+
+        assert.ok(
+            state.focusableElements.includes(a),
+            'temporary extension-controlled style mutations stay out of the mutation pipeline'
+        );
+    });
+
+    test('wrapper style mutation triggers a full refresh for descendant visibility', async () => {
+        const wrap = attachElement(createElement({ tagName: 'div' }));
+        const inner = createElement({
+            tagName: 'button',
+            tabindex: '0',
+            rect: { width: 80, height: 30 },
+        });
+        (wrap as unknown as { appendChild: (n: unknown) => void }).appendChild(inner);
+        const unrelated = attachElement(
+            createElement({
+                tagName: 'button',
+                tabindex: '0',
+                id: 'style-full-scan-newcomer',
+                rect: { width: 80, height: 30 },
+            })
+        );
+        const state = createTestState(
+            [inner as unknown as HTMLElement],
+            {},
+            { observeMutations: true, mutationDebounce: 5 }
+        );
+        attachMutationObserver(state);
+
+        wrap.setAttribute('style', 'display:none');
+        // happy-dom has no layout engine, so model the real browser geometry
+        // consequence of the wrapper becoming display:none.
+        const zeroRect = {
+            x: 0,
+            y: 0,
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            width: 0,
+            height: 0,
+            toJSON: () => ({}),
+        } as DOMRect;
+        (inner as unknown as HTMLElement).getBoundingClientRect = () => zeroRect;
+        fireMutations([{ type: 'attributes', target: wrap, attributeName: 'style' }]);
+        await new Promise((r) => setTimeout(r, 20));
+
+        assert.ok(
+            !state.focusableElements.includes(inner as unknown as HTMLElement),
+            'descendant hidden by the wrapper is removed'
+        );
+        assert.ok(
+            state.focusableElements.includes(unrelated),
+            'full scan semantics also pick up unrelated focusables'
+        );
+    });
+
     test('aria-hidden flip triggers a FULL refresh (not incremental)', async () => {
         const wrap = attachElement(createElement({ tagName: 'div' }));
         const inner = createElement({
@@ -196,6 +311,119 @@ describe('flushMutations / needsFullRefresh matrix', () => {
         await new Promise((r) => setTimeout(r, 20));
         // Full refresh removes the inner button because its ancestor is aria-hidden.
         assert.ok(!state.focusableElements.includes(inner as unknown as HTMLElement));
+    });
+
+    test('data-focus-group mutation triggers a full refresh and discovers group hierarchy', async () => {
+        const wrap = attachElement(createElement({ tagName: 'div' }));
+        const inner = createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } });
+        (wrap as unknown as { appendChild: (n: unknown) => void }).appendChild(inner);
+        const state = createTestState(
+            [inner as unknown as HTMLElement],
+            {},
+            { observeMutations: true, mutationDebounce: 5, focusGroups: { enabled: true } }
+        );
+        attachMutationObserver(state);
+
+        wrap.setAttribute('data-focus-group', 'sidebar;boundary=contain');
+        fireMutations([{ type: 'attributes', target: wrap, attributeName: 'data-focus-group' }]);
+        await new Promise((r) => setTimeout(r, 20));
+
+        assert.ok(state.focusGroups.sidebar, 'dynamic focus-group container is discovered');
+        assert.equal(
+            state.focusGroups.sidebar!.members.some((entry) => entry.element === inner),
+            true,
+            'existing descendant focusable is assigned to the new group'
+        );
+    });
+
+    test('mutation-buffer overflow forces a full refresh instead of unbounded retention', async () => {
+        const mutated = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const unrelatedNewcomer = attachElement(
+            createElement({
+                tagName: 'button',
+                tabindex: '0',
+                id: 'overflow-newcomer',
+                rect: { width: 80, height: 30 },
+            })
+        );
+        const state = createTestState([], {}, { observeMutations: true, mutationDebounce: 5 });
+        attachMutationObserver(state);
+
+        const records = Array.from({ length: 501 }, () => ({
+            type: 'attributes',
+            target: mutated,
+            attributeName: 'class',
+        }));
+        fireMutations(records as Partial<MutationRecord>[]);
+        await new Promise((r) => setTimeout(r, 20));
+
+        assert.ok(state.focusableElements.includes(mutated), 'mutated element is discovered');
+        assert.ok(
+            state.focusableElements.includes(unrelatedNewcomer),
+            'overflow fell back to a full scan, so an unrelated new focusable is also discovered'
+        );
+    });
+
+    test('continuous mutations cannot starve refresh beyond the bounded extension window', async () => {
+        const victim = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const state = createTestState([], {}, { observeMutations: true, mutationDebounce: 200 });
+        attachMutationObserver(state);
+
+        const realNow = Date.now;
+        const t0 = realNow();
+        try {
+            Date.now = () => t0;
+            fireMutations([{ type: 'attributes', target: victim, attributeName: 'class' }]);
+            await new Promise((r) => setTimeout(r, 50));
+
+            // Simulate a continuous mutation stream whose wall-clock start is now
+            // beyond the maximum debounce extension. This second mutation must not
+            // push the flush another full debounce interval into the future.
+            Date.now = () => t0 + 600;
+            fireMutations([{ type: 'attributes', target: victim, attributeName: 'class' }]);
+        } finally {
+            Date.now = realNow;
+        }
+
+        await new Promise((r) => setTimeout(r, 170));
+        assert.ok(
+            state.focusableElements.includes(victim),
+            'flush happened at the bounded first-mutation deadline rather than being starved'
+        );
+    });
+
+    test('large attribute batches fall back to one full scan instead of hundreds of incremental splices', async () => {
+        const target = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const unrelated = attachElement(
+            createElement({
+                tagName: 'button',
+                tabindex: '0',
+                id: 'large-batch-full-scan-newcomer',
+                rect: { width: 80, height: 30 },
+            })
+        );
+        const state = createTestState([target], {}, { observeMutations: true, mutationDebounce: 5 });
+        attachMutationObserver(state);
+
+        fireMutations(
+            Array.from({ length: 17 }, () => ({
+                type: 'attributes',
+                target,
+                attributeName: 'tabindex',
+            })) as unknown as MutationRecord[]
+        );
+        await new Promise((r) => setTimeout(r, 20));
+
+        assert.ok(
+            state.focusableElements.includes(unrelated),
+            'large attribute fanout uses full-scan semantics rather than per-record incremental updates'
+        );
     });
 
     test('filters irrelevant attributes (only RELEVANT_ATTRIBUTES make it past the filter)', async () => {
@@ -278,7 +506,7 @@ describe('detachMutationObserver', () => {
     test('disconnects observer and clears state.mutationObserver', () => {
         const state = createTestState([], {}, { observeMutations: true });
         attachMutationObserver(state);
-        const obs = mo.instances[0];
+        const obs = mo.instances[0]!;
         detachMutationObserver(state);
         assert.equal(obs.disconnected, true);
         assert.equal(state.mutationObserver, null);

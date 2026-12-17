@@ -69,6 +69,18 @@ v3.0.1 and later explicitly hardened these surfaces. New reports against these a
 - **Overlay rendering** (`core/overlay.ts`) — color values pass through `parseColor()` before reaching the shadow-DOM stylesheet.
 - **State isolation** (`core/state.ts`) — module-cache-only reads; `window.spatialNavState` is publish-only.
 - **Build-time gating** (`utils/logger.ts`, `main.ts`, build config) — `DEBUG` and `SPATIAL_NAV_DEBUG` are tree-shaken from production bundles, including the page-callable debug API; the debug bundle is not in `web_accessible_resources`.
+- **DOM/event amplification guards** (`utils/dom-walk.ts`, `utils/observer.ts`, `utils/focus-helpers.ts`, `main.ts`) — bounded lazy DOM walks, capped mutation buffering/starvation windows, trusted-event checks, focus-rescan throttles, preview-computation throttles, and host-bridge rate limits.
+- **Trusted native activation** (`navigation/click_utils.ts`) — viewport hit-test validation, descendant verification, occlusion fallback to untrusted activation, device-pixel-ratio checks, and bounded physical coordinates before any native `simulateClick` message.
+- **Frame surface** (`extension/manifest.json`) — the privileged content script is injected only into top-level frames, and `web_accessible_resources` remains empty.
+
+## Integrator security notes
+
+- **Native click injection is coordinate-based and inherently time-of-check/time-of-use limited.** The extension hit-tests immediately before sending and suppresses occluded points, but a hostile page can still race layout changes while the native IPC is in flight. Hosts should inject promptly, treat these clicks as user-gesture-equivalent, and must not use them as the sole authorization signal for sensitive native actions.
+- **The legacy `flutter-modality-control:*` document-title channel is page-spoofable.** It exists only for compatibility. New host code should consume schema-validated native `inputModalityChange` messages and must not make security decisions from the title channel.
+- **`spatnav-clear-suppress` / `spatnav-engage-overlay` are cross-world CustomEvents and cannot be authenticated.** The extension treats their effects as unprivileged and rate-limits them; hosts must not use them to carry secrets or security decisions.
+- **`spatialNavigationExit` is outbound-only.** Hosts may listen for it, but the extension does not consume page-dispatched copies as commands; overlay suppression/recovery is driven internally before the notification is emitted.
+- **The stale-installation guard is DOM-stamped and therefore page-visible.** Isolated content-script worlds cannot coordinate through memory, so the active installation id is stamped on `documentElement`. A hostile page can remove or rewrite that attribute; worst case, stale worlds reactivate and duplicate bounded work (scans, overlay scheduling). Keypress handling itself stays single-owner because each event is additionally serialized through the atomic `data-spatnav-event-lock` attribute, so navigation and native messaging cannot be amplified per key event. Hosts should treat any residual duplication as a nuisance-level CPU cost, not a trust boundary.
+- **Native hosts remain part of the trusted computing base.** Inbound `navigate`, `refresh`, and `configUpdate` commands are schema-checked, but a compromised native host can still drive navigation and configuration. Keep host-side native-messaging handlers locked to the intended extension id and validate their own inputs.
 
 ## Acknowledgements
 

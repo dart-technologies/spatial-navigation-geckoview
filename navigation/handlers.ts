@@ -19,15 +19,18 @@
  *    The lock release is critical — without it, subsequent presses get blocked.
  */
 
-import { directionByKey, directionByName, type Direction, type DirectionMap } from '../core/config';
+import { directionByKey, directionByName, type DirectionMap } from '../core/config';
 import { updatePreviewTargets } from '../core/preview';
+import { updateEntryGeometry } from '../core/geometry';
 import { moveInDirection, ensureValidFocus } from './movement';
 import { refreshFocusables, getActiveElement, describeElement } from '../utils/dom';
 import { findDirectionalCandidate, type NavigationCandidate } from '../core/scoring';
 import { safeGetAttr } from '../utils/json';
-import { createLogger } from '../utils/logger';
+import { HANDLER_ID_ATTR, isCurrentInstall } from '../utils/installation';
+import { markInternalAttributeMutation } from '../utils/observer';
+import { createLogger, debugLog } from '../utils/logger';
 import type { SpatialNavState } from '../core/state';
-import { clampToViewport, pickClickPoint } from './click_utils';
+import { clampToViewport, isHitWithinTarget, pickClickPoint } from './click_utils';
 import { isMenuToggleElement, tryCloseOpenMenuToggle } from './menu_toggle';
 import type { BrowserRuntime } from '../globals';
 import type { SimulateClickMessage } from '../messaging/types';
@@ -56,7 +59,7 @@ const REFRESH_THROTTLE_MS = 150;
 const CLICK_ANIMATION_MS = 150;
 
 /** DOM attributes used for cross-world coordination. */
-export const HANDLER_ID_ATTR = 'data-spatnav-handler-id';
+export { HANDLER_ID_ATTR };
 const HANDLER_COUNTER_ATTR = 'data-spatnav-handler-counter';
 const EVENT_LOCK_ATTR = 'data-spatnav-event-lock';
 
@@ -79,11 +82,21 @@ const NON_EDITABLE_INPUT_TYPES = new Set(['button', 'submit', 'reset', 'checkbox
 export function handleKeyDown(event: KeyboardEvent, state: SpatialNavState): void {
     if (!event) return;
 
+    // Page-dispatched KeyboardEvents are untrusted. Treating them as user input
+    // would let hostile page JS use the extension as a confused deputy: one
+    // synthetic Enter keydown could be upgraded into a trusted native click.
+    // Real Gecko/GeckoView input is trusted; happy-dom does not implement the
+    // property at all, so only an explicit false is rejected.
+    if (event.isTrusted === false) {
+        debugLog(log, `ignoring untrusted keydown: ${event.key}`);
+        return;
+    }
+
     // 1. Stale-handler guard — see file header.
     const myHandlerId = state.handlerId;
     const currentDomHandlerId = document.documentElement.getAttribute(HANDLER_ID_ATTR);
-    if (String(myHandlerId) !== currentDomHandlerId) {
-        log.debug(`stale handler blocked: my=${myHandlerId} current=${currentDomHandlerId}`);
+    if (!isCurrentInstall(myHandlerId)) {
+        debugLog(log, `stale handler blocked: my=${myHandlerId} current=${currentDomHandlerId}`);
         return;
     }
 
@@ -93,7 +106,7 @@ export function handleKeyDown(event: KeyboardEvent, state: SpatialNavState): voi
     const currentLock = document.documentElement.getAttribute(EVENT_LOCK_ATTR);
 
     if (currentLock === eventLockKey) {
-        log.debug(`event lock hit: ${eventLockKey}`);
+        debugLog(log, `event lock hit: ${eventLockKey}`);
         return;
     }
 
@@ -115,10 +128,7 @@ export function handleKeyDown(event: KeyboardEvent, state: SpatialNavState): voi
         setTimeout(clearLock, 0);
     }
 
-    // 3. Stop other handlers (older handlers without the lock check) from running.
-    event.stopImmediatePropagation();
-
-    // 4. Track keydown stats for the debug API.
+    // 3. Track keydown stats for the debug API.
     const debugNow = Date.now();
     window.__SPATIAL_NAV_KEYDOWN_COUNT__ = (window.__SPATIAL_NAV_KEYDOWN_COUNT__ || 0) + 1;
     const callCount = window.__SPATIAL_NAV_KEYDOWN_COUNT__;
@@ -126,38 +136,58 @@ export function handleKeyDown(event: KeyboardEvent, state: SpatialNavState): voi
     const lastKey = window.__SPATIAL_NAV_LAST_KEY__ || '';
     const timeSinceLast = debugNow - lastTime;
 
-    log.debug(`keydown #${callCount} key="${event.key}" handler=${myHandlerId} since=${timeSinceLast}ms`);
+    debugLog(log, `keydown #${callCount} key="${event.key}" handler=${myHandlerId} since=${timeSinceLast}ms`);
 
     window.__SPATIAL_NAV_LAST_KEY_TIME__ = debugNow;
     window.__SPATIAL_NAV_LAST_KEY__ = event.key;
 
-    // 5. Drop rapid same-key repeats — likely synthetic-event duplicates.
-    if (event.key === lastKey && timeSinceLast < RAPID_REPEAT_THRESHOLD_MS && timeSinceLast > 0) {
-        log.debug(`rapid repeat blocked: "${event.key}" within ${timeSinceLast}ms`);
+    // 4. Drop rapid same-key repeats — likely synthetic-event duplicates.
+    // Scope the filter to keys this handler can consume. Applying it to typing
+    // keys would swallow fast legitimate input such as a double letter inside
+    // a text field; ordinary typing must always continue to the page.
+    const isNavigationOrActivationKey =
+        directionByKey[event.key] !== undefined || event.key === 'Enter' || event.key === ' ';
+    if (
+        isNavigationOrActivationKey &&
+        event.key === lastKey &&
+        timeSinceLast < RAPID_REPEAT_THRESHOLD_MS &&
+        timeSinceLast > 0
+    ) {
+        debugLog(log, `rapid repeat blocked: "${event.key}" within ${timeSinceLast}ms`);
         event.preventDefault();
         event.stopPropagation();
         event.stopImmediatePropagation();
         return;
     }
 
-    // 6. ENTER and SPACE — activate the focused element.
+    // 5. ENTER and SPACE — activate the focused element. Editable elements are
+    // deliberately left alone so typing a space/newline still reaches page and
+    // browser handlers.
     if (event.key === 'Enter' || event.key === ' ') {
-        // Mark hardware-nav so the next real pointer event flips us back to
-        // touch (the modality watcher in `main.ts` reads this).
-        state.lastReportedModality = 'hardware-nav';
-        handleActivationKey(event, state, myHandlerId);
+        const activeElement = getActiveElement();
+        if (!activeElement || !isEditableElement(activeElement)) {
+            // Mark hardware-nav so the next real pointer event flips us back to
+            // touch (the modality watcher in `main.ts` reads this). Stop same-target
+            // duplicate handlers only now that we know this key is ours; unrelated
+            // typing keys must continue to propagate to the page.
+            state.lastReportedModality = 'hardware-nav';
+            event.stopImmediatePropagation();
+            handleActivationKey(event, state, myHandlerId);
+        }
         return;
     }
 
-    // 7. Arrow keys — directional navigation.
-    const keyMap = directionByKey as Record<string, Direction>;
-    if (!keyMap[event.key]) return;
+    // 6. Arrow keys — directional navigation.
+    const direction = directionByKey[event.key];
+    if (!direction) return;
 
     // We're committed to handling a directional key; mark hardware-nav so the
-    // pointer watcher resumes transition reporting.
+    // pointer watcher resumes transition reporting, and suppress duplicate
+    // same-target handlers without interfering with ordinary typing keys.
     state.lastReportedModality = 'hardware-nav';
+    event.stopImmediatePropagation();
 
-    log.debug(`directional key: ${event.key}`);
+    debugLog(log, `directional key: ${event.key}`);
 
     const now = Date.now();
     const lastRefresh = state.lastRefreshTime || 0;
@@ -172,7 +202,7 @@ export function handleKeyDown(event: KeyboardEvent, state: SpatialNavState): voi
         state.lastRefreshTime = Date.now();
 
         if (state.focusables.length === 0) {
-            log.debug('no focusable elements found');
+            debugLog(log, 'no focusable elements found');
             // Block default to keep focus from escaping to the address bar.
             event.preventDefault();
             event.stopPropagation();
@@ -190,24 +220,24 @@ export function handleKeyDown(event: KeyboardEvent, state: SpatialNavState): voi
 
     const currentActive = validActive as HTMLElement;
     const currentIndex = currentActive ? state.focusableElements.indexOf(currentActive) : -1;
-    log.debug(`current focus: ${describeElement(currentActive)} (index=${currentIndex})`);
+    debugLog(log, `current focus: ${describeElement(currentActive)} (index=${currentIndex})`);
 
     const dirMap = directionByName as DirectionMap;
-    const targets = updatePreviewTargets(
-        currentIndex,
-        findDirectionalCandidate,
-        dirMap,
-        state
-    ) as unknown as PreviewTargets;
-    log.debug('next targets', {
+    // Directional chevrons require all four candidates. When previews are
+    // disabled, computing them on every keypress would quadruple scoring work
+    // for no observable benefit; movement below computes only the requested
+    // direction.
+    const targets = (state.previewEnabled
+        ? updatePreviewTargets(currentIndex, findDirectionalCandidate, dirMap, state)
+        : { up: null, down: null, left: null, right: null }) as unknown as PreviewTargets;
+    debugLog(log, 'next targets', {
         up: targets.up?.data ? describeElement(targets.up.data.element) : null,
         down: targets.down?.data ? describeElement(targets.down.data.element) : null,
         left: targets.left?.data ? describeElement(targets.left.data.element) : null,
         right: targets.right?.data ? describeElement(targets.right.data.element) : null,
     });
 
-    const direction = keyMap[event.key];
-    log.debug(`moving direction: ${direction.name}`);
+    debugLog(log, `moving direction: ${direction.name}`);
 
     // First attempt — silent on boundary so we don't fire focusExit
     // twice per user keypress. The retry below carries the boundary
@@ -218,7 +248,7 @@ export function handleKeyDown(event: KeyboardEvent, state: SpatialNavState): voi
     const afterActive = getActiveElement();
 
     if (!moved) {
-        log.debug('movement failed — retrying with forced refresh');
+        debugLog(log, 'movement failed — retrying with forced refresh');
         refreshFocusables(state);
         state.lastRefreshTime = Date.now();
 
@@ -226,17 +256,17 @@ export function handleKeyDown(event: KeyboardEvent, state: SpatialNavState): voi
         // single user keypress produces at most one focusExit.
         const retryMoved = moveInDirection(direction, event, state, { notifyOnBoundary: true });
         if (!retryMoved) {
-            log.debug(`boundary reached: ${direction.name}`);
+            debugLog(log, `boundary reached: ${direction.name}`);
             state.lastBoundary = direction.name;
             event.preventDefault();
             event.stopPropagation();
         } else {
-            log.debug('retry succeeded');
+            debugLog(log, 'retry succeeded');
             const newActive = getActiveElement();
             if (newActive) scheduleOverlayUpdate(newActive as HTMLElement, state);
         }
     } else {
-        log.debug(`new focus: ${describeElement(afterActive)}`);
+        debugLog(log, `new focus: ${describeElement(afterActive)}`);
         if (afterActive) scheduleOverlayUpdate(afterActive as HTMLElement, state);
     }
 }
@@ -245,17 +275,24 @@ export function handleKeyDown(event: KeyboardEvent, state: SpatialNavState): voi
 // Enter / Space activation
 // =============================================================================
 
+function isEditableElement(element: Element): boolean {
+    const tagName = element.tagName.toLowerCase();
+    const htmlElement = element as HTMLElement;
+    const inputElement = element as HTMLInputElement;
+    return (
+        htmlElement.isContentEditable ||
+        tagName === 'textarea' ||
+        (tagName === 'input' && !NON_EDITABLE_INPUT_TYPES.has(inputElement.type || ''))
+    );
+}
+
 function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handlerId: number): void {
     const activeElement = getActiveElement();
     if (!activeElement) return;
 
     const tagName = activeElement.tagName.toLowerCase();
     const htmlElement = activeElement as HTMLElement;
-    const inputElement = activeElement as HTMLInputElement;
-    const isEditable =
-        htmlElement.isContentEditable ||
-        tagName === 'textarea' ||
-        (tagName === 'input' && !NON_EDITABLE_INPUT_TYPES.has(inputElement.type || ''));
+    const isEditable = isEditableElement(activeElement);
 
     if (isEditable) return;
 
@@ -264,7 +301,7 @@ function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handl
     const ariaHasPopup = safeGetAttr(activeElement, 'aria-haspopup');
     const ariaExpanded = safeGetAttr(activeElement, 'aria-expanded');
 
-    log.debug(`${event.key === ' ' ? 'SPACE' : 'ENTER'} on ${describeElement(activeElement)}`, {
+    debugLog(log, `${event.key === ' ' ? 'SPACE' : 'ENTER'} on ${describeElement(activeElement)}`, {
         tagName,
         role,
         hasHref: !!href,
@@ -306,15 +343,13 @@ function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handl
             state,
             event,
             handlerId,
-            runtimeApi,
-            canRequestNativeClick,
         });
         if (didClose) return;
     }
 
     const useNativeClick = canRequestNativeClick && wantsNativeClick;
 
-    log.debug(`click strategy: ${useNativeClick ? 'NATIVE' : 'JS .click()'}`, {
+    debugLog(log, `click strategy: ${useNativeClick ? 'NATIVE' : 'JS .click()'}`, {
         actionTag,
         actionRole,
         isMenuToggle,
@@ -328,13 +363,17 @@ function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handl
         actionRect.top + actionRect.height / 2
     );
     const initialHit = document.elementFromPoint(actionCenter.x, actionCenter.y) || actionElement;
-    const clickTarget = isMenuToggle ? actionElement : initialHit;
+    // If the center hit-test is an occluder rather than the focused target or
+    // one of its descendants, do not click the occluder. The activation target
+    // remains the element the user actually focused; trusted native injection
+    // additionally requires a verified in-target hit below.
+    const clickTarget = isHitWithinTarget(initialHit, actionElement) ? initialHit : actionElement;
 
     const picked = pickClickPoint(clickTarget);
     const x = picked.x;
     const y = picked.y;
 
-    log.debug('hit-test', {
+    debugLog(log, 'hit-test', {
         action: describeElement(actionElement),
         clickTarget: describeElement(clickTarget),
         actionCenter: { x: actionCenter.x, y: actionCenter.y, hit: describeElement(initialHit) },
@@ -351,24 +390,44 @@ function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handl
         detail: 1,
     };
 
-    if (useNativeClick) {
+    const canUseTrustedNativeClick =
+        useNativeClick && picked.withinTarget && Number.isFinite(picked.x) && Number.isFinite(picked.y);
+
+    if (useNativeClick && !canUseTrustedNativeClick) {
+        log.warn('native click suppressed: target point is occluded or untestable; using untrusted JS click');
+    }
+
+    if (canUseTrustedNativeClick) {
         dispatchHoverPrime(clickTarget, commonOptions);
         if (typeof htmlElement.focus === 'function') htmlElement.focus();
 
-        log.debug('requesting native MotionEvent injection');
+        debugLog(log, 'requesting native MotionEvent injection');
 
-        // Convert CSS px → physical px for Android MotionEvent.
-        const dpr = window.devicePixelRatio || 1.0;
+        // Convert CSS px → physical px for Android MotionEvent. Treat an
+        // implausible/override-corrupted DPR as 1 rather than letting it push
+        // the trusted coordinate outside the schema bounds.
+        const rawDpr = window.devicePixelRatio || 1.0;
+        const dpr = Number.isFinite(rawDpr) && rawDpr > 0 && rawDpr <= 10 ? rawDpr : 1.0;
         const finalX = x * dpr;
         const finalY = y * dpr;
-
-        log.debug('native injection request', {
+        debugLog(log, 'native injection request', {
             css: { x, y, point: picked.label },
             dpr,
             final: { x: finalX, y: finalY },
         });
 
         try {
+            if (
+                !Number.isFinite(finalX) ||
+                !Number.isFinite(finalY) ||
+                finalX < 0 ||
+                finalY < 0 ||
+                finalX > 100_000 ||
+                finalY > 100_000
+            ) {
+                throw new Error('native click coordinate outside safe bounds');
+            }
+
             const message: SimulateClickMessage = {
                 type: 'simulateClick',
                 x: finalX,
@@ -385,7 +444,7 @@ function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handl
                 if (result && typeof result.then === 'function') {
                     result
                         .then((response: unknown) => {
-                            log.debug('background relay success (promise)', response);
+                            debugLog(log, 'background relay success (promise)', response);
                         })
                         .catch((error: unknown) => {
                             log.error('background relay failed (promise)', error);
@@ -398,7 +457,7 @@ function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handl
                     if (error) {
                         log.error('background relay failed (lastError)', error);
                     } else {
-                        log.debug('background relay success (callback)', response);
+                        debugLog(log, 'background relay success (callback)', response);
                     }
                 });
             }
@@ -520,10 +579,15 @@ function applyClickFeedback(state: SpatialNavState, activeElement: HTMLElement):
     state.overlay.classList.remove('click-animate');
     void state.overlay.offsetWidth; // force reflow so the animation restarts
     state.overlay.classList.add('click-animate');
+    const pressedClassWasPresent = activeElement.classList.contains('spatnav-pressed');
+    markInternalAttributeMutation(activeElement, 'class');
     activeElement.classList.add('spatnav-pressed');
     setTimeout(() => {
         if (state.overlay) state.overlay.classList.remove('click-animate');
-        activeElement.classList.remove('spatnav-pressed');
+        if (!pressedClassWasPresent) {
+            markInternalAttributeMutation(activeElement, 'class');
+            activeElement.classList.remove('spatnav-pressed');
+        }
     }, CLICK_ANIMATION_MS);
 }
 
@@ -544,7 +608,11 @@ export function attachScrollListener(state: SpatialNavState): void {
     const config = state.config;
 
     if (config.observeScroll === false) {
-        log.debug('scroll listener disabled by config');
+        debugLog(log, 'scroll listener disabled by config');
+        return;
+    }
+    if (state.scrollListenerAttached) {
+        debugLog(log, 'scroll listener already attached');
         return;
     }
 
@@ -554,9 +622,19 @@ export function attachScrollListener(state: SpatialNavState): void {
     window.addEventListener(
         'scroll',
         (event) => {
+            // This listener is singleton-per-state (`state.scrollListenerAttached`
+            // is never reset on same-world re-init), so it deliberately reads the
+            // live state id: same-world re-stamping keeps the singleton active,
+            // while a cross-world stale closure retains its old id and stays inert.
+            if (!isCurrentInstall(state.handlerId)) return;
+            if (state.config.observeScroll === false) return;
             if (scrollTimer) return;
 
             scrollTimer = requestAnimationFrame(() => {
+                if (!isCurrentInstall(state.handlerId) || state.config.observeScroll === false) {
+                    scrollTimer = null;
+                    return;
+                }
                 const rawTarget = event && event.target ? event.target : window;
                 if (!rawTarget) {
                     scrollTimer = null;
@@ -585,6 +663,7 @@ export function attachScrollListener(state: SpatialNavState): void {
                     return;
                 }
 
+                const hadCachedPosition = scrollPositions.has(target as Window | Element);
                 const cached = scrollPositions.get(target as Window | Element) || {
                     scrollY: currentScrollY,
                     scrollX: currentScrollX,
@@ -612,37 +691,42 @@ export function attachScrollListener(state: SpatialNavState): void {
                 // increase the worst-case overhead — it just keeps the
                 // ring honest during smooth-scroll animations.
                 //
-                // Kept the `cached`/`deltaY`/`deltaX` plumbing because
-                // a 0-px scroll event means nothing meaningful changed
-                // (e.g., the page emits a stub scroll event right after
-                // an instant scrollIntoView that already landed); skip
-                // those.
-                if (deltaY > 0 || deltaX > 0) {
+                // The first scroll event observed for a target is treated as
+                // movement even though there is no prior baseline: using the
+                // already-scrolled position as its own baseline used to swallow
+                // exactly the first (and sometimes only, for instant scrolling)
+                // update. Subsequent 0-px stub events still skip because their
+                // deltas compare against the cached position.
+                if (!hadCachedPosition || deltaY > 0 || deltaX > 0) {
                     const active = getActiveElement() as HTMLElement | null;
                     if (active && state.currentIndex !== -1) {
                         const currentEntry = state.focusables[state.currentIndex];
-                        if (currentEntry) {
-                            const rect = active.getBoundingClientRect();
-                            currentEntry.left = rect.left;
-                            currentEntry.top = rect.top;
-                            currentEntry.right = rect.right;
-                            currentEntry.bottom = rect.bottom;
-                            currentEntry.centerX = rect.left + rect.width / 2;
-                            currentEntry.centerY = rect.top + rect.height / 2;
-                            currentEntry.rect = rect;
+                        // Focus events normally keep currentIndex synchronized,
+                        // but a removal/recycle race can leave the index
+                        // pointing at a different entry. Never write the active
+                        // element's geometry into that mismatched entry.
+                        if (currentEntry && currentEntry.element === active) {
+                            updateEntryGeometry(currentEntry, state);
+                            const rect = currentEntry.rect;
+                            if (!rect) {
+                                scrollTimer = null;
+                                return;
+                            }
 
                             // [diag] Scroll tick → overlay update path.
                             // log.debug: fires on every requestAnimationFrame
                             // scroll batch, so log.info would flood debug
                             // bundles. Production strips this entirely.
-                            log.debug(
+                            debugLog(
+                                log,
                                 `scroll listener: update dY=${deltaY} dX=${deltaX} rectT=${rect.top.toFixed(1)} VPh=${window.innerHeight} suppressed=${state.overlaySuppressed} active=${active.tagName.toLowerCase()}${active.id ? '#' + active.id : ''}`
                             );
 
                             scheduleOverlayUpdate(active, state);
                         }
                     } else {
-                        log.debug(
+                        debugLog(
+                            log,
                             `scroll listener: NO active focusable hasActive=${!!active} currentIndex=${state.currentIndex}`
                         );
                     }
@@ -687,7 +771,7 @@ export function attachHandlers(state: SpatialNavState): void {
     const handlerId = (Date.now() % 100000) * 1000 + newCounter * 100 + Math.floor(Math.random() * 100);
 
     if (state.handlersAttached) {
-        log.debug('state already has handlers, skipping');
+        debugLog(log, 'state already has handlers, skipping');
         return;
     }
 
@@ -698,11 +782,16 @@ export function attachHandlers(state: SpatialNavState): void {
 
     // Capture handlerId in closure — `state.handlerId` gets overwritten by newer handlers.
     const capturedHandlerId = handlerId;
+    // Browser-generated focus events remain trusted even when page JS initiated
+    // them with element.focus(). A page could otherwise cycle focus over the same
+    // permanently-ineligible elements and force a full DOM scan every throttle
+    // interval. Try recovery once per element; a later dirty/mutation flag allows
+    // one fresh attempt because eligibility may genuinely have changed.
+    const unknownFocusRecovery = new WeakSet<Element>();
     window.addEventListener(
         'keydown',
         function (e) {
-            const currentDomHandlerId = document.documentElement.getAttribute(HANDLER_ID_ATTR);
-            if (String(capturedHandlerId) !== currentDomHandlerId) {
+            if (!isCurrentInstall(capturedHandlerId)) {
                 return;
             }
             handleKeyDown(e, state);
@@ -713,10 +802,42 @@ export function attachHandlers(state: SpatialNavState): void {
     window.addEventListener(
         'focus',
         function (e) {
+            // Synthetic focus events are page-controlled and must not be able
+            // to force repeated full DOM rescans through the extension.
+            if (e.isTrusted === false) return;
+            if (!isCurrentInstall(capturedHandlerId)) return;
             const target = e.target;
             if (target === window || target === document) return;
-            refreshFocusables(state);
-            scheduleOverlayUpdate(target as HTMLElement, state);
+            // Focus movement alone does not change selector eligibility, and
+            // mutation observations already cover DOM changes. Only rescan when
+            // focus lands on an element outside the cached list, and throttle
+            // that recovery path: pages can programmatically focus elements in
+            // a loop, and those browser-generated focus events are trusted even
+            // though they are ultimately page-initiated.
+            const now = Date.now();
+            // Focus events are retargeted to the shadow host at this document
+            // boundary. Resolve the deepest open-shadow active element so focus
+            // inside shadow DOM synchronizes with the same candidate identity
+            // used by movement and refresh scans.
+            const targetElement = (getActiveElement() as HTMLElement | null) ?? (target as HTMLElement);
+            let targetIndex = state.focusableElements.indexOf(targetElement);
+            const recoveryAllowed = state.dirty || !unknownFocusRecovery.has(targetElement);
+            if (
+                targetIndex === -1 &&
+                recoveryAllowed &&
+                now - (state.lastRefreshTime || 0) > REFRESH_THROTTLE_MS
+            ) {
+                refreshFocusables(state);
+                state.lastRefreshTime = now;
+                state.dirty = false;
+                targetIndex = state.focusableElements.indexOf(targetElement);
+                if (targetIndex === -1) unknownFocusRecovery.add(targetElement);
+            }
+            // Tapping or programmatically moving focus must not leave the
+            // spatial index pointed at the previous element; chevron previews
+            // and the next directional press are relative to the actual focus.
+            if (targetIndex !== -1) state.currentIndex = targetIndex;
+            scheduleOverlayUpdate(targetElement, state);
         },
         true
     );

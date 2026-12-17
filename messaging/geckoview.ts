@@ -1,36 +1,46 @@
 /**
  * GeckoView Messaging Adapter
  *
- * Implements native messaging for the GeckoView WebExtension environment.
- * Uses `browser.runtime.connect()` for a persistent connection to the
- * background script, falling back to `browser.runtime.sendNativeMessage()`
- * for one-shot messages when no persistent channel is available.
+ * Uses `runtime.sendNativeMessage()` for reliable probe-and-lock outbound
+ * delivery. Once the allowlisted host is known, the adapter opens a direct
+ * `runtime.connectNative()` port so native-initiated commands can flow back
+ * into the content script. If no native direct channel is usable, outbound
+ * messages fall back to the extension background relay via `runtime.sendMessage`.
+ *
+ * The previous implementation connected a `runtime.connect()` port to the
+ * background script, but background.ts had no `runtime.onConnect` listener —
+ * outbound init/modality messages were silently blackholed. Direct GeckoView
+ * native messaging is both the documented API and the smaller trust boundary.
  *
  * Reconnect strategy:
- *   - Each disconnect schedules a reconnect with exponential backoff
+ *   - Each disconnect/transport failure schedules a retry with exponential backoff
  *   - Backoff is capped at MAX_RECONNECT_DELAY_MS (30s) to prevent
  *     unbounded growth on a flapping native side
  *   - Outbound queue is bounded at MAX_QUEUE_SIZE so a long disconnect
  *     can't blow up memory
+ *   - Queue flushing processes at most the messages present when the flush
+ *     began, so synchronous requeueing cannot livelock the content script
  *
  * @see https://firefox-source-docs.mozilla.org/mobile/android/geckoview/consumer/web-extensions.html
  */
 
 import { BaseMessagingAdapter } from './adapter';
-import { createLogger } from '../utils/logger';
+import { createLogger, debugLog, warnThrottled } from '../utils/logger';
 import { createNativeSender } from './native-host';
+import { isValidInboundMessage, sanitizeOutboundMessage } from './schema';
 import type { OutboundMessage, InboundMessage } from './types';
 
 const log = createLogger('Messaging');
 
 interface BrowserPort {
     postMessage: (message: unknown) => void;
+    disconnect?: () => void;
     onMessage: { addListener: (callback: (message: unknown) => void) => void };
     onDisconnect: { addListener: (callback: () => void) => void };
 }
 
 interface BrowserRuntime {
-    connect?: (options: { name: string }) => BrowserPort;
+    sendMessage?: (message: unknown) => Promise<unknown> | undefined;
     sendNativeMessage?: (appId: string, message: unknown) => Promise<unknown>;
     connectNative?: (appId: string) => BrowserPort;
 }
@@ -45,22 +55,6 @@ declare const browser: { runtime?: BrowserRuntime } | undefined;
 function getBrowser(): { runtime?: BrowserRuntime } | undefined {
     if (typeof browser !== 'undefined') return browser;
     return undefined;
-}
-
-const PORT_NAME = 'spatial-nav-content';
-
-/**
- * Runtime type guard for messages arriving on the native port. The native host
- * is trusted, so this is defense-in-depth: a malformed payload (missing or
- * non-string `type`) is dropped at the boundary instead of being cast and
- * dispatched downstream.
- */
-function isInboundMessage(message: unknown): message is InboundMessage {
-    return (
-        typeof message === 'object' &&
-        message !== null &&
-        typeof (message as { type?: unknown }).type === 'string'
-    );
 }
 
 /** Cap reconnect backoff so a flapping native peer doesn't push delay to infinity. */
@@ -78,7 +72,10 @@ const MAX_QUEUE_SIZE = 100;
 /**
  * GeckoView WebExtension messaging adapter.
  *
- * Connects to the background script which relays messages to the native app.
+ * Outbound delivery is one-shot first because `sendNativeMessage` provides a
+ * reliable success/failure signal for probe-and-lock. The persistent native
+ * port is established only after that lock exists, avoiding blind delivery to
+ * the wrong allowlist candidate.
  */
 export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
     readonly id = 'geckoview';
@@ -88,56 +85,43 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
     private messageQueue: OutboundMessage[] = [];
     private reconnectAttempts = 0;
     private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    private manuallyDisconnected = false;
 
     /** Probe-and-lock sender over the hard-coded native-app-id allowlist. */
     private readonly sendToNative = createNativeSender();
-
-    constructor() {
-        super();
-    }
 
     isAvailable(): boolean {
         const b = getBrowser();
         return (
             b?.runtime !== undefined &&
-            (typeof b.runtime.connect === 'function' || typeof b.runtime.sendNativeMessage === 'function')
+            (typeof b.runtime.sendNativeMessage === 'function' || typeof b.runtime.sendMessage === 'function')
         );
     }
 
     async connect(): Promise<void> {
         if (!this.isAvailable()) {
-            throw new Error('GeckoView WebExtension API not available');
+            const error = new Error('GeckoView WebExtension API not available');
+            this.emitError(error);
+            throw error;
         }
 
+        this.manuallyDisconnected = false;
         this.setState('connecting');
 
         try {
-            const b = getBrowser();
-            if (b?.runtime?.connect) {
-                this.port = b.runtime.connect({ name: PORT_NAME });
-
-                this.port.onMessage.addListener((message) => {
-                    if (!isInboundMessage(message)) {
-                        log.warn('dropping malformed inbound message');
-                        return;
-                    }
-                    this.handleMessage(message);
-                });
-
-                this.port.onDisconnect.addListener(() => {
-                    this.handleDisconnect();
-                });
-
-                this.setState('connected');
-                this.reconnectAttempts = 0;
-                this.flushQueue();
-
-                log.debug('connected to background script');
-            } else {
-                // No persistent connection — `sendNativeMessage` only.
-                this.setState('connected');
-                log.debug('using sendNativeMessage mode (no persistent connection)');
-            }
+            // If an earlier one-shot send already locked the native host, open
+            // the bidirectional port now. Otherwise the first successful send
+            // establishes the lock and opens the port from its `.then` handler.
+            const portOpened = this.establishNativePort();
+            this.setState('connected');
+            // Do not reset the retry counter merely because the local connect()
+            // call completed. When no native host is registered the first queued
+            // send fails asynchronously; resetting here would make the backoff
+            // cap ineffective and retry forever. Only an opened port or a
+            // successful native/relay response below proves connectivity.
+            if (portOpened) this.reconnectAttempts = 0;
+            this.flushQueue();
+            debugLog(log, this.port ? 'connected to native host port' : 'using one-shot native messaging');
         } catch (error) {
             this.emitError(error as Error);
             throw error;
@@ -145,56 +129,139 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
     }
 
     disconnect(): void {
+        this.manuallyDisconnected = true;
         if (this.reconnectTimer) {
             clearTimeout(this.reconnectTimer);
             this.reconnectTimer = null;
         }
+        const port = this.port;
         this.port = null;
+        try {
+            port?.disconnect?.();
+        } catch {
+            // A broken port must not prevent local teardown.
+        }
         this.messageQueue = [];
         this.reconnectAttempts = 0;
         this.setState('disconnected');
-        log.debug('disconnected');
+        debugLog(log, 'disconnected');
     }
 
     send(message: OutboundMessage): boolean {
-        const fullMessage = {
+        const stamped = {
             ...message,
             timestamp: message.timestamp ?? Date.now(),
         };
+        const validation = sanitizeOutboundMessage(stamped);
+        if (!validation.ok) {
+            // Invalid messages are programmer/protocol errors. Never queue them:
+            // retrying cannot make an invalid payload valid, and queueing it
+            // would let it crowd out valid messages.
+            log.warn(`dropping invalid outbound message: ${validation.reason}`);
+            return false;
+        }
+        const fullMessage = validation.message;
 
-        // Try persistent connection first.
+        // Prefer the persistent native port once it exists. It is opened only
+        // after probe-and-lock has selected the registered allowlisted host.
         if (this.port) {
             try {
                 this.port.postMessage(fullMessage);
                 return true;
             } catch (error) {
-                log.warn('port send failed, falling back', error);
+                warnThrottled(
+                    log,
+                    'native-port-send-failed',
+                    10_000,
+                    'native port send failed, falling back',
+                    error
+                );
                 this.port = null;
             }
         }
 
-        // Fallback to sendNativeMessage, selecting the host from the hard-coded
-        // NATIVE_APP_IDS allowlist via probe-and-lock (never page-controlled).
-        //
-        // `sendToNative` is promise-returning, so a synchronous try/catch only
-        // catches launch-path errors (e.g. the API throws synchronously). The
-        // async failure case (native host not installed, runtime rejects the
-        // message) lands as a promise rejection — we attach `.catch` so the
-        // message gets queued for retry and we never leak an unhandled rejection.
         const b = getBrowser();
         const runtime = b?.runtime;
+
+        // Direct one-shot native send. This path performs host probe-and-lock;
+        // after it succeeds we can safely open connectNative() to the locked id
+        // for native-initiated inbound commands.
         if (runtime?.sendNativeMessage) {
-            // Bound closure preserves `this === runtime` for the native call.
             const sendNative = (appId: string, msg: unknown) => runtime.sendNativeMessage!(appId, msg);
             try {
-                this.sendToNative(sendNative, fullMessage).catch((err) => {
-                    log.warn('sendNativeMessage rejected, requeueing', err);
-                    this.queueMessage(fullMessage);
-                });
+                this.sendToNative(sendNative, fullMessage)
+                    .then(() => {
+                        this.reconnectAttempts = 0;
+                        this.establishNativePort();
+                    })
+                    .catch((err) => {
+                        warnThrottled(
+                            log,
+                            'send-native-rejected',
+                            10_000,
+                            'sendNativeMessage rejected, requeueing',
+                            err
+                        );
+                        this.queueMessage(fullMessage);
+                        this.scheduleReconnect();
+                    });
                 return true;
             } catch (err) {
-                log.warn('sendNativeMessage threw, requeueing', err);
+                warnThrottled(log, 'send-native-threw', 10_000, 'sendNativeMessage threw, requeueing', err);
                 this.queueMessage(fullMessage);
+                this.scheduleReconnect();
+                return false;
+            }
+        }
+
+        // Last resort: relay through background.ts. This keeps init/modality
+        // delivery working in WebExtension environments where content scripts
+        // cannot call sendNativeMessage directly. Inbound native pushes require
+        // connectNative and are unavailable on this fallback.
+        if (runtime?.sendMessage) {
+            try {
+                const response = runtime.sendMessage(fullMessage);
+                if (response && typeof response.then === 'function') {
+                    response
+                        .then((relayResponse) => {
+                            const relayResult = relayResponse as
+                                { success?: unknown; error?: unknown } | undefined;
+                            if (relayResult?.success === true) {
+                                this.reconnectAttempts = 0;
+                            } else if (relayResult?.success === false) {
+                                log.warn(
+                                    'background relay reported native failure, requeueing',
+                                    typeof relayResult.error === 'string'
+                                        ? relayResult.error
+                                        : 'unknown error'
+                                );
+                                this.queueMessage(fullMessage);
+                                this.scheduleReconnect();
+                            }
+                        })
+                        .catch((err) => {
+                            warnThrottled(
+                                log,
+                                'background-relay-rejected',
+                                10_000,
+                                'background relay rejected, requeueing',
+                                err
+                            );
+                            this.queueMessage(fullMessage);
+                            this.scheduleReconnect();
+                        });
+                }
+                return true;
+            } catch (err) {
+                warnThrottled(
+                    log,
+                    'background-relay-threw',
+                    10_000,
+                    'background relay threw, requeueing',
+                    err
+                );
+                this.queueMessage(fullMessage);
+                this.scheduleReconnect();
                 return false;
             }
         }
@@ -204,18 +271,74 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
         return false;
     }
 
+    /**
+     * Open the direct native port after the probe-and-lock sender has selected
+     * a host. Returns false when ports are unsupported or connection fails;
+     * one-shot outbound messaging remains usable in that case.
+     */
+    private establishNativePort(): boolean {
+        if (this.port) return true;
+        const runtime = getBrowser()?.runtime;
+        const appId = this.sendToNative.getLockedAppId();
+        if (!runtime?.connectNative || !appId) return false;
+
+        try {
+            const port = runtime.connectNative(appId);
+            if (
+                !port ||
+                typeof port.postMessage !== 'function' ||
+                !port.onMessage?.addListener ||
+                !port.onDisconnect?.addListener
+            ) {
+                throw new Error('connectNative returned an invalid port');
+            }
+
+            port.onMessage.addListener((message) => {
+                if (!isValidInboundMessage(message)) {
+                    log.warn('dropping malformed or unknown inbound message');
+                    return;
+                }
+                this.handleMessage(message);
+            });
+
+            port.onDisconnect.addListener(() => {
+                this.handleDisconnect();
+            });
+
+            this.port = port;
+            debugLog(log, 'connected native port', appId);
+            return true;
+        } catch (error) {
+            debugLog(log, 'connectNative unavailable for locked host', error);
+            return false;
+        }
+    }
+
     private handleMessage(message: InboundMessage): void {
-        log.debug('message received', message?.type);
+        debugLog(log, 'message received', message?.type);
         this.dispatchMessage(message);
     }
 
     private handleDisconnect(): void {
-        log.debug('port disconnected');
+        if (this.manuallyDisconnected) {
+            debugLog(log, 'native port disconnected after manual teardown');
+            return;
+        }
+        debugLog(log, 'native port disconnected');
         this.port = null;
         this.setState('disconnected');
+        this.scheduleReconnect();
+    }
 
+    private scheduleReconnect(): void {
+        if (this.reconnectTimer) return;
         if (this.reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
-            log.warn(`max reconnect attempts (${MAX_RECONNECT_ATTEMPTS}) reached — giving up`);
+            warnThrottled(
+                log,
+                'max-reconnect-attempts',
+                30_000,
+                `max reconnect attempts (${MAX_RECONNECT_ATTEMPTS}) reached — giving up`
+            );
             return;
         }
 
@@ -225,14 +348,15 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
         const exponentialDelay = INITIAL_RECONNECT_DELAY_MS * Math.pow(2, this.reconnectAttempts - 1);
         const cappedDelay = Math.min(exponentialDelay, MAX_RECONNECT_DELAY_MS);
 
-        log.debug(
+        debugLog(
+            log,
             `reconnect attempt ${this.reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS} in ${cappedDelay}ms`
         );
 
         this.reconnectTimer = setTimeout(() => {
             this.reconnectTimer = null;
             this.connect().catch((error) => {
-                log.warn('reconnect failed', error);
+                warnThrottled(log, 'reconnect-failed', 10_000, 'reconnect failed', error);
             });
         }, cappedDelay);
     }
@@ -241,16 +365,19 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
         this.messageQueue.push(message);
         if (this.messageQueue.length > MAX_QUEUE_SIZE) {
             const dropped = this.messageQueue.shift();
-            log.debug('queue full, dropped oldest message', dropped?.type);
+            debugLog(log, 'queue full, dropped oldest message', dropped?.type);
         }
     }
 
     private flushQueue(): void {
-        while (this.messageQueue.length > 0) {
+        // Snapshot the initial length. `send()` may synchronously requeue a
+        // failed message; without this bound the while-loop can chase its own
+        // tail forever and freeze the content-script event loop.
+        const initialLength = this.messageQueue.length;
+        for (let i = 0; i < initialLength; i++) {
             const message = this.messageQueue.shift();
-            if (message) {
-                this.send(message);
-            }
+            if (!message) break;
+            this.send(message);
         }
     }
 }

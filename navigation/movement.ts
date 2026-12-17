@@ -7,8 +7,6 @@
 
 import { updateEntryGeometry, isRectVisible } from '../core/geometry';
 import { findDirectionalCandidate, type NavigationCandidate } from '../core/scoring';
-import { hidePreviewElements } from '../core/preview';
-import { hideOverlay } from '../core/overlay';
 import {
     getActiveElement,
     simulatePointerEvents,
@@ -19,8 +17,10 @@ import {
 import { dispatchNavEvent } from '../utils/events';
 import { directionByName, type Direction, type DirectionMap, type SpatialNavConfig } from '../core/config';
 import { sendFocusExit } from '../utils/bridge';
-import { clearOverlaySuppression } from '../utils/focus-helpers';
-import { createLogger } from '../utils/logger';
+import { clearOverlaySuppression, suppressOverlay } from '../utils/focus-helpers';
+import { createLogger, DEBUG, debugLog, infoLog, warnThrottled } from '../utils/logger';
+import { isCurrentInstall } from '../utils/installation';
+import { markInternalAttributeMutation } from '../utils/observer';
 import type {
     SpatialNavState,
     FocusableEntry,
@@ -117,6 +117,7 @@ export function precomputeCandidates(state: SpatialNavState): void {
     };
 
     schedulePrecompute(() => {
+        if (!isCurrentInstall(state.handlerId)) return;
         const active = getActiveElement();
         // active may be Element, but state.focusableElements is HTMLElement[]
         const currentIndex =
@@ -142,9 +143,9 @@ export function precomputeCandidates(state: SpatialNavState): void {
         state.precomputedTargets = targets as unknown as PrecomputedTargets_State;
         state.precomputedForIndex = currentIndex;
         state.precomputedTimestamp = Date.now();
-        state.dirty = false;
-
-        log.debug(`pre-computed candidates for index ${currentIndex}`);
+        // Candidate computation is not a DOM scan. `dirty` remains owned by
+        // refreshFocusables so a mutation cannot be hidden by an idle cache fill.
+        debugLog(log, `pre-computed candidates for index ${currentIndex}`);
     });
 }
 
@@ -162,22 +163,25 @@ function getCachedOrComputeCandidate(
     state: SpatialNavState
 ): NavigationCandidate | null {
     const config = state.config;
-    const cacheTimeout = config.precomputeCacheTimeout || 500;
+    const cacheTimeout = config.precomputeCacheTimeout ?? 500;
 
     const cacheAge = Date.now() - (state.precomputedTimestamp || 0);
     const cacheValid =
+        config.precomputeCandidates !== false &&
         state.precomputedForIndex === currentIndex &&
         !state.dirty &&
         cacheAge < cacheTimeout &&
         state.precomputedTargets;
 
-    if (
-        cacheValid &&
-        state.precomputedTargets &&
-        (state.precomputedTargets[direction.name] as NavigationCandidate)
-    ) {
-        log.debug(`using cached candidate for ${direction.name}`);
-        return state.precomputedTargets[direction.name];
+    if (cacheValid && state.precomputedTargets) {
+        const cached = state.precomputedTargets[direction.name];
+        // Null is a meaningful cache entry: it means this direction was
+        // already scored as a boundary. Treating null as a cache miss used
+        // to make boundary keys re-scan the entire candidate list.
+        if (cached !== undefined) {
+            debugLog(log, `using cached candidate for ${direction.name}`);
+            return cached;
+        }
     }
 
     return findDirectionalCandidate(currentIndex, direction, state);
@@ -253,6 +257,9 @@ export function moveInDirection(
     }
 
     const currentEntry = state.focusables[currentIndex];
+    if (!currentEntry) {
+        return false;
+    }
     updateEntryGeometry(currentEntry, state);
 
     // Use cached candidate if available and fresh
@@ -270,13 +277,40 @@ export function moveInDirection(
         const trapInfo = detectFocusTrap(currentEntry.element, config);
 
         // Dispatch navnotarget event with trap info
-        dispatchNavEvent('navnotarget', currentEntry.element, {
+        const navEventDetails: {
+            dir: string;
+            inTrap: boolean;
+            trapElement?: Element;
+            escapeElement?: Element | null;
+            escapeKey?: string;
+        } = {
             dir: direction.name,
             inTrap: !!trapInfo,
-            trapElement: trapInfo?.trap,
-            escapeElement: trapInfo?.closeButton ?? undefined,
-            escapeKey: trapInfo?.escapeKey,
-        });
+        };
+        if (trapInfo?.trap) navEventDetails.trapElement = trapInfo.trap;
+        if (trapInfo?.closeButton) navEventDetails.escapeElement = trapInfo.closeButton;
+        if (trapInfo?.escapeKey !== undefined) navEventDetails.escapeKey = trapInfo.escapeKey;
+        dispatchNavEvent('navnotarget', currentEntry.element, navEventDetails);
+
+        // Focus-group containment is part of the boundary decision, not just
+        // candidate scoring. Otherwise a `boundary=contain` or `boundary=stop`
+        // group would filter every outside candidate and then paradoxically
+        // emit the very focus-exit notification the boundary mode exists to
+        // prevent. `boundary=wrap` still reports canExit=true: when wrapping
+        // is impossible (for example a one-member group), normal exit remains
+        // available as a recovery path.
+        const currentGroup = currentEntry.groupId ? state.focusGroups[currentEntry.groupId] : undefined;
+        if (currentGroup && !currentGroup.canExit()) {
+            if (state.nextTargets) {
+                state.nextTargets[direction.name] = null;
+            }
+            state.currentTrap = trapInfo;
+            debugLog(
+                log,
+                `boundary ${direction.name}: focus group ${currentGroup.id} mode ${currentGroup.getEffectiveOptions().boundary} suppresses exit`
+            );
+            return false;
+        }
 
         if (notifyOnBoundary) {
             // `boundaryScrollBehavior` controls what happens here:
@@ -320,9 +354,9 @@ export function moveInDirection(
                             top: delta,
                             behavior: reducedMotion ? 'auto' : 'smooth',
                         });
-                        log.debug(`boundary scroll: ${direction.name} by ${delta}px`);
+                        debugLog(log, `boundary scroll: ${direction.name} by ${delta}px`);
                     } catch (e) {
-                        log.debug('boundary scroll failed', e);
+                        debugLog(log, 'boundary scroll failed', e);
                     }
                     if (state.nextTargets) {
                         state.nextTargets[direction.name] = null;
@@ -335,7 +369,7 @@ export function moveInDirection(
                 // address bar above the WebView). Mark the fall-through
                 // so we skip the local overlay suppress below.
                 fellThroughFromScroll = true;
-                log.debug(`boundary ${direction.name}: no scroll room, falling through to exit`);
+                debugLog(log, `boundary ${direction.name}: no scroll room, falling through to exit`);
             }
 
             if (boundaryBehavior === 'none') {
@@ -359,15 +393,15 @@ export function moveInDirection(
                 }
             }
 
-            log.debug(`boundary reached, notifying native: ${direction.name}`);
+            debugLog(log, `boundary reached, notifying native: ${direction.name}`);
             sendFocusExit(direction.name, !!trapInfo)
                 .then((result) => {
                     if (!result.success) {
-                        log.debug('focusExit relay error', result.error);
+                        debugLog(log, 'focusExit relay error', result.error);
                     }
                 })
                 .catch((e) => {
-                    log.debug('focusExit error', e);
+                    debugLog(log, 'focusExit error', e);
                 });
 
             if (!fellThroughFromScroll) {
@@ -391,16 +425,15 @@ export function moveInDirection(
                 }
 
                 // Hide overlay & previews while focus exits to native UI.
-                // Without suppression, mutation/scroll observers can re-show the overlay.
-                state.overlaySuppressed = true;
-                if (state.updateTimer) {
-                    cancelAnimationFrame(state.updateTimer);
-                    state.updateTimer = null;
-                }
-                hideOverlay(state);
-                hidePreviewElements(state);
+                // This is deliberately an internal call rather than a listener
+                // on the outbound CustomEvent: page scripts can dispatch that
+                // event type themselves, so it must not be an unauthenticated
+                // command channel back into overlay state. The helper also
+                // starts the bounded auto-recovery timer for real exits.
+                suppressOverlay(state, 'spatialNavigationExit');
             } else {
-                log.debug(
+                debugLog(
+                    log,
                     'scroll-fall-through exit — skipping local overlay suppress; ' +
                         'host handler decides whether focus actually leaves'
                 );
@@ -425,7 +458,7 @@ export function moveInDirection(
 
     if (!canMove) {
         // Web app called preventDefault() on navbeforefocus — cancel navigation.
-        log.debug('navigation cancelled by navbeforefocus handler');
+        debugLog(log, 'navigation cancelled by navbeforefocus handler');
         if (event) {
             event.preventDefault();
             event.stopPropagation();
@@ -451,9 +484,12 @@ export function moveInDirection(
     // logcat at navigation rate. Switch to the .debug.js bundle to
     // capture these via adb when diagnosing "DOWN went somewhere
     // unexpected" reports.
-    log.info(
-        `moveInDirection(${direction.name}) from=${describeElement(currentEntry.element)} to=${describeElement(target.data.element)} passIndex=${target.passIndex ?? 0}`
-    );
+    if (DEBUG) {
+        infoLog(
+            log,
+            `moveInDirection(${direction.name}) from=${describeElement(currentEntry.element)} to=${describeElement(target.data.element)} passIndex=${target.passIndex ?? 0}`
+        );
+    }
 
     simulatePointerEvents(currentEntry.element, target.data.element);
 
@@ -466,6 +502,12 @@ export function moveInDirection(
     // FIX: Update state.currentIndex immediately so scroll listeners and other logic
     // see the correct active element.
     state.currentIndex = target.index;
+
+    // Keep focus-group enterMode=last memory current without waiting for the
+    // next full/incremental scan to observe the focus change.
+    if (target.data.groupId) {
+        state.focusGroups[target.data.groupId]?.updateLastFocused(target.data);
+    }
 
     // Clear trap state when successfully moving
     state.currentTrap = null;
@@ -489,6 +531,7 @@ export function moveInDirection(
     precomputeCandidates(state);
 
     requestAnimationFrame(function () {
+        if (!isCurrentInstall(state.handlerId)) return;
         try {
             const style = window.getComputedStyle(target.data.element);
             const snapAlign = style.scrollSnapAlign;
@@ -527,6 +570,11 @@ export function moveInDirection(
             const SCROLL_BUFFER = '16px';
             const prevScrollMargin = el.style.scrollMargin;
             try {
+                // This temporary implementation detail is not a page-driven
+                // visibility mutation. Mark it before assignment so the
+                // extension's own observer does not turn every successful
+                // move into a trailing full DOM rescan.
+                markInternalAttributeMutation(el, 'style');
                 el.style.scrollMargin = SCROLL_BUFFER;
                 el.scrollIntoView({ block: block, inline: inline });
             } finally {
@@ -579,7 +627,7 @@ export function ensureValidFocus(state: SpatialNavState): Element | null {
         }
     }
 
-    log.debug('focus lost, attempting recovery');
+    debugLog(log, 'focus lost, attempting recovery');
 
     // 1. Recover via stored element description from the last overlay update.
     const lastOverlay = state.instrumentation?.lastOverlay;
@@ -588,7 +636,7 @@ export function ensureValidFocus(state: SpatialNavState): Element | null {
             return describeElement(entry.element) === lastOverlay;
         });
         if (recovered?.element && applyFocus(recovered.element, state)) {
-            log.debug(`recovered via lastOverlay: ${lastOverlay}`);
+            debugLog(log, `recovered via lastOverlay: ${lastOverlay}`);
             state.currentIndex = state.focusableElements.indexOf(recovered.element);
             return recovered.element;
         }
@@ -600,7 +648,7 @@ export function ensureValidFocus(state: SpatialNavState): Element | null {
     const hintAgeMs = positionHint ? Date.now() - positionHint.timestamp : Infinity;
 
     if (positionHint && hintAgeMs < POSITION_HINT_EXPIRY_MS && state.focusables.length > 0) {
-        log.debug(`using position hint (${hintAgeMs}ms old)`);
+        debugLog(log, `using position hint (${hintAgeMs}ms old)`);
 
         let bestEntry: FocusableEntry | null = null;
         let bestDistance = Infinity;
@@ -618,7 +666,8 @@ export function ensureValidFocus(state: SpatialNavState): Element | null {
         }
 
         if (bestEntry?.element && applyFocus(bestEntry.element, state)) {
-            log.debug(
+            debugLog(
+                log,
                 `position-based recovery: ${describeElement(bestEntry.element)} at ${bestDistance.toFixed(0)}px`
             );
             state.currentIndex = state.focusableElements.indexOf(bestEntry.element);
@@ -636,7 +685,7 @@ export function ensureValidFocus(state: SpatialNavState): Element | null {
               state.focusables[0];
 
     if (fallbackEntry?.element && applyFocus(fallbackEntry.element, state)) {
-        log.debug(`fallback recovery: ${describeElement(fallbackEntry.element)}`);
+        debugLog(log, `fallback recovery: ${describeElement(fallbackEntry.element)}`);
         state.currentIndex = state.focusableElements.indexOf(fallbackEntry.element);
         return fallbackEntry.element;
     }
@@ -688,7 +737,10 @@ function applyFocus(element: Element, state: SpatialNavState): Element | null {
         if (document.activeElement !== htmlEl) {
             // Attempt to make it focusable if it's not
             if (!htmlEl.hasAttribute('tabindex')) {
-                log.debug(`element not accepting focus, setting tabindex="-1": ${describeElement(htmlEl)}`);
+                debugLog(
+                    log,
+                    `element not accepting focus, setting tabindex="-1": ${describeElement(htmlEl)}`
+                );
                 htmlEl.setAttribute('tabindex', '-1');
                 focusWithFallback();
             }
@@ -698,11 +750,12 @@ function applyFocus(element: Element, state: SpatialNavState): Element | null {
             state.lastFocusedElement = htmlEl;
             return element;
         }
-        log.debug(
+        debugLog(
+            log,
             `focus call failed to change activeElement for ${describeElement(htmlEl)}; current=${describeElement(document.activeElement)}`
         );
     } catch (e) {
-        log.warn('error during applyFocus', e);
+        warnThrottled(log, 'apply-focus-error', 10_000, 'error during applyFocus', e);
     }
 
     // Fallback: update state anyway if we're sure this is what we want?

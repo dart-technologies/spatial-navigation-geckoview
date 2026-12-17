@@ -169,18 +169,24 @@ describe('modality_watcher.ts — title-write catch branches', () => {
         }, window.document);
 
         // Track number of setter invocations — first one (set new title) succeeds,
-        // second one (restore prev) throws. Use a closure counter.
+        // second one (restore prev) throws. Use a closure counter. The mock must
+        // actually STORE the value like a real title property: the restore logic
+        // reads the title back and only writes when it still matches the control
+        // pulse, so a getter that always returns '' would (correctly) skip the
+        // restore entirely.
         let setterCalls = 0;
+        let stored = '';
         Object.defineProperty(window.document, 'title', {
             configurable: true,
             get() {
-                return '';
+                return stored;
             },
-            set() {
+            set(value) {
                 setterCalls++;
                 if (setterCalls >= 2) {
                     throw new Error('title-restore-blocked');
                 }
+                stored = value;
             },
         });
         postback('touch');

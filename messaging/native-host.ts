@@ -17,6 +17,13 @@ import { NATIVE_APP_IDS } from './native-app-ids';
 /** Shape of the WebExtension `runtime.sendNativeMessage` primitive. */
 export type SendNative = (appId: string, message: unknown) => Promise<unknown>;
 
+/** Stateful probe-and-lock native sender. */
+export interface NativeSender {
+    (sendNative: SendNative, message: unknown): Promise<unknown>;
+    /** The allowlisted host selected by a successful probe, or null before lock-in. */
+    getLockedAppId(): string | null;
+}
+
 /**
  * Create a stateful native sender. The returned function probes the allowlist
  * in order on first use and locks onto the first host whose promise resolves;
@@ -31,9 +38,7 @@ export type SendNative = (appId: string, message: unknown) => Promise<unknown>;
  * @param appIds - candidate ids in probe order (defaults to the full allowlist;
  *                 overridable only for tests).
  */
-export function createNativeSender(
-    appIds: readonly string[] = NATIVE_APP_IDS
-): (sendNative: SendNative, message: unknown) => Promise<unknown> {
+export function createNativeSender(appIds: readonly string[] = NATIVE_APP_IDS): NativeSender {
     let resolvedAppId: string | null = null;
     // Outcome of the first probe, shared so a BURST of cold-start sends locks
     // once instead of each re-probing the whole allowlist (and re-hitting the
@@ -44,7 +49,7 @@ export function createNativeSender(
     type ProbeResult = { ok: true; appId: string } | { ok: false; error: unknown };
     let probe: Promise<ProbeResult> | null = null;
 
-    return function sendToNative(sendNative: SendNative, message: unknown): Promise<unknown> {
+    const sendToNative = function (sendNative: SendNative, message: unknown): Promise<unknown> {
         // Host already locked — reuse it directly.
         if (resolvedAppId !== null) {
             return sendNative(resolvedAppId, message);
@@ -58,20 +63,20 @@ export function createNativeSender(
             );
         }
 
-        if (appIds.length === 0) {
+        const [firstAppId, ...remainingAppIds] = appIds;
+        if (!firstAppId) {
             return Promise.reject(new Error('createNativeSender: empty native app id allowlist'));
         }
 
         // We are the first caller: probe the allowlist with our message. The
         // first attempt runs synchronously so a synchronous throw propagates.
-        let chain = sendNative(appIds[0], message).then((response) => {
-            resolvedAppId = appIds[0];
+        let chain = sendNative(firstAppId, message).then((response) => {
+            resolvedAppId = firstAppId;
             return response;
         });
 
         // Remaining candidates are tried only on async rejection.
-        for (let i = 1; i < appIds.length; i++) {
-            const appId = appIds[i];
+        for (const appId of remainingAppIds) {
             chain = chain.catch(() =>
                 sendNative(appId, message).then((response) => {
                     resolvedAppId = appId;
@@ -98,4 +103,7 @@ export function createNativeSender(
         // throw above already propagated before `probe` was assigned).
         return chain;
     };
+
+    sendToNative.getLockedAppId = () => resolvedAppId;
+    return sendToNative;
 }

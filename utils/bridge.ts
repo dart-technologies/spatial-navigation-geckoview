@@ -5,7 +5,7 @@
  * Promise/callback handling and error formatting.
  */
 
-import { createLogger } from './logger';
+import { createLogger, debugLog } from './logger';
 import type { SimulateClickMessage } from '../messaging/types';
 
 const log = createLogger('Bridge');
@@ -78,7 +78,7 @@ export async function sendBridgeMessage<T = unknown>(
     const runtime = getRuntimeApi();
     if (!runtime) {
         if (options.debug) {
-            log.debug('No extension bridge available');
+            debugLog(log, 'No extension bridge available');
         }
         return { success: false, error: 'No extension bridge available' };
     }
@@ -86,7 +86,7 @@ export async function sendBridgeMessage<T = unknown>(
     try {
         if (options.debug) {
             // Log the message TYPE only — never the body (may carry URLs/coords).
-            log.debug(`Sending message type: ${String((message as { type?: unknown } | null)?.type)}`);
+            debugLog(log, `Sending message type: ${String((message as { type?: unknown } | null)?.type)}`);
         }
 
         if (isFirefoxStyle()) {
@@ -96,7 +96,7 @@ export async function sendBridgeMessage<T = unknown>(
                 try {
                     const response = await result;
                     if (options.debug) {
-                        log.debug('Response received (promise)');
+                        debugLog(log, 'Response received (promise)');
                     }
                     return { success: true, response };
                 } catch (error) {
@@ -119,7 +119,7 @@ export async function sendBridgeMessage<T = unknown>(
                         resolve({ success: false, error: errorMessage });
                     } else {
                         if (options.debug) {
-                            log.debug('Response received (callback)');
+                            debugLog(log, 'Response received (callback)');
                         }
                         resolve({ success: true, response: typedResponse });
                     }
@@ -171,7 +171,11 @@ export async function sendSimulateClick(
 
 /**
  * Send a focus exit message to the native layer.
- * Falls back to alert() when no extension bridge is available (injected scripts).
+ *
+ * The legacy alert('__FOCUS_EXIT__:*') fallback is intentionally gone: a page
+ * that can repeatedly steer focus to a boundary was able to use it as a modal
+ * dialog denial of service. Injected hosts should listen for the bubbling
+ * `spatialNavigationExit` CustomEvent instead.
  *
  * @param direction - Exit direction (up, down, left, right)
  * @param inTrap - Whether focus is in a trap (dialog, modal)
@@ -182,17 +186,10 @@ export async function sendFocusExit(
     inTrap: boolean,
     options: { useFallback?: boolean } = { useFallback: true }
 ): Promise<BridgeResult> {
-    // Check if bridge is available
+    // Check if bridge is available. `useFallback` remains in the signature for
+    // source compatibility, but no longer triggers a modal alert.
     if (!canSendMessage()) {
-        // Fallback for injected scripts (no extension context)
-        if (options.useFallback) {
-            try {
-                // Use globalThis.alert to ensure we use the mocked version in tests
-                (globalThis as { alert?: (msg: string) => void }).alert?.(`__FOCUS_EXIT__:${direction}`);
-            } catch {
-                // Ignore if alert is not available
-            }
-        }
+        void options;
         return { success: false, error: 'No extension bridge available' };
     }
 

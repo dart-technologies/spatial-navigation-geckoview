@@ -326,7 +326,7 @@ export function getState(config: SpatialNavConfig): SpatialNavState {
     state.currentTrap = state.currentTrap || null;
 
     // Framework detection cache
-    state.detectedFramework = state.detectedFramework || null;
+    state.detectedFramework = state.detectedFramework !== undefined ? state.detectedFramework : null;
 
     // Handler ID for stale handler detection (0 means not yet assigned)
     state.handlerId = state.handlerId || 0;

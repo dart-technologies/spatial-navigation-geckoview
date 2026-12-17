@@ -6,10 +6,16 @@
  */
 
 import { updateEntryGeometry } from '../core/geometry';
-import { FocusGroup, parseFocusGroupAttribute, findFocusGroupContainer } from '../core/focus_group';
+import {
+    FocusGroup,
+    parseFocusGroupAttribute,
+    findFocusGroupContainer,
+    buildGroupHierarchy,
+} from '../core/focus_group';
 import { syncIntersectionObserver, observeNewElement, unobserveElement } from './intersection';
-import { createLogger } from './logger';
-import { walkElementsBounded, MAX_SCAN_NODES } from './dom-walk';
+import { createLogger, debugLog, warnThrottled } from './logger';
+import { isCurrentInstall } from './installation';
+import { walkElementsBounded, MAX_SCAN_NODES, getShadowAwareParent, getBoundedTextContent } from './dom-walk';
 import type { SpatialNavConfig } from '../core/config';
 import type { SpatialNavState, FocusableEntry } from '../core/state';
 
@@ -22,6 +28,15 @@ const focusableSelector =
     'a[href], a[aria-haspopup], [role="link"], button:not([disabled]), [role="button"], [aria-haspopup="true"], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"]), [contenteditable="true"]';
 
 // ===== Shadow DOM Traversal =====
+
+/** Maximum nested shadow-root depth. Prevents stack overflow before the node budget applies. */
+export const MAX_SHADOW_DEPTH = 16;
+
+/** Maximum virtualized containers instrumented per scan. Each container costs up to three sentinel observations. */
+export const MAX_VIRTUAL_CONTAINERS = 64;
+
+/** Maximum focus-group containers instantiated per refresh. Bounds FocusGroup allocation and hierarchy sorting on hostile pages. */
+export const MAX_FOCUS_GROUP_CONTAINERS = 512;
 
 // `walkElementsBounded` and `MAX_SCAN_NODES` were extracted to ./dom-walk so
 // low-level modules (e.g. core/geometry) can reuse the bounded walk without an
@@ -49,9 +64,11 @@ export { walkElementsBounded, MAX_SCAN_NODES };
 function findFocusablesDeep(
     root: Node,
     config: Partial<SpatialNavConfig>,
+    groupContainers: HTMLElement[] = [],
     visited = new Set<Node>(),
     seen = new Set<Element>(),
-    budget: { nodes: number } = { nodes: MAX_SCAN_NODES }
+    budget: { nodes: number } = { nodes: MAX_SCAN_NODES },
+    shadowDepth = 0
 ): HTMLElement[] {
     const results: HTMLElement[] = [];
 
@@ -60,7 +77,17 @@ function findFocusablesDeep(
         return results;
     }
     if (root.nodeType === 11) {
-        // ShadowRoot
+        // ShadowRoot. Depth is separate from the scan-node budget: deeply nested
+        // shadow roots recurse before enough hosts are visited to exhaust it.
+        if (shadowDepth > MAX_SHADOW_DEPTH) {
+            warnThrottled(
+                log,
+                'shadow-depth-cap',
+                10_000,
+                `shadow DOM depth cap ${MAX_SHADOW_DEPTH} exceeded; truncating traversal`
+            );
+            return results;
+        }
         visited.add(root);
     }
 
@@ -75,6 +102,13 @@ function findFocusablesDeep(
     // the same budget.
     try {
         walkElementsBounded(root as Element | Document, budget, (element) => {
+            if (
+                config.focusGroups?.enabled !== false &&
+                element.hasAttribute('data-focus-group') &&
+                groupContainers.length < MAX_FOCUS_GROUP_CONTAINERS
+            ) {
+                groupContainers.push(element as HTMLElement);
+            }
             if (!seen.has(element) && element.matches(focusableSelector)) {
                 seen.add(element);
                 results.push(element as HTMLElement);
@@ -92,7 +126,22 @@ function findFocusablesDeep(
             // up front — exactly what this bounded walk exists to avoid.
             const host = element as HTMLElement;
             if (host.shadowRoot && !visited.has(host.shadowRoot)) {
-                results.push(...findFocusablesDeep(host.shadowRoot, config, visited, seen, budget));
+                const shadowResults = findFocusablesDeep(
+                    host.shadowRoot,
+                    config,
+                    groupContainers,
+                    visited,
+                    seen,
+                    budget,
+                    shadowDepth + 1
+                );
+                // Do not use `results.push(...shadowResults)`: the scan budget
+                // permits enough matches for spread arguments to hit engine
+                // argument-count limits on hostile pages. A plain loop keeps
+                // deep shadow traversal within the same bounded-memory model.
+                for (const shadowResult of shadowResults) {
+                    results.push(shadowResult);
+                }
             }
         });
     } catch (e) {
@@ -145,6 +194,7 @@ export function detectVirtualContainers(config: Partial<SpatialNavConfig>): HTML
     const seen = new Set<HTMLElement>();
     try {
         walkElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el) => {
+            if (containers.length >= MAX_VIRTUAL_CONTAINERS) return false;
             if (el.matches(combined)) {
                 const host = el as HTMLElement;
                 if (!seen.has(host)) {
@@ -152,6 +202,7 @@ export function detectVirtualContainers(config: Partial<SpatialNavConfig>): HTML
                     containers.push(host);
                 }
             }
+            return undefined;
         });
     } catch (e) {
         log.warn('virtual container scan failed', e);
@@ -185,13 +236,23 @@ export function attachVirtualScrollSentinels(state: SpatialNavState): void {
         return;
     }
 
-    log.debug(`detected ${containers.length} virtual scroll containers`);
+    debugLog(log, `detected ${containers.length} virtual scroll containers`);
 
-    const debounceMs = config.virtualScrollDebounce || 150;
+    const debounceMs = config.virtualScrollDebounce ?? 150;
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+    if (typeof IntersectionObserver !== 'function') {
+        debugLog(log, 'virtual scroll sentinels unavailable: IntersectionObserver missing');
+        return;
+    }
 
     const observer = new IntersectionObserver(
         (entries) => {
+            if (!isCurrentInstall(state.handlerId)) {
+                observer.disconnect();
+                if (state.virtualSentinelObserver === observer) state.virtualSentinelObserver = null;
+                return;
+            }
             const shouldRefresh = entries.some((entry) => entry.isIntersecting);
 
             if (shouldRefresh && !state.virtualScrollPending) {
@@ -202,10 +263,21 @@ export function attachVirtualScrollSentinels(state: SpatialNavState): void {
                 }
 
                 debounceTimer = setTimeout(() => {
-                    log.debug('virtual scroll sentinel triggered refresh');
+                    // A runtime config update, re-scan, or newer content-script
+                    // installation can detach this observer before its trailing
+                    // debounce fires. Do not let a stale timer resurrect scanning
+                    // work that the active config/installation disabled.
+                    if (state.virtualSentinelObserver !== observer) return;
+                    if (!isCurrentInstall(state.handlerId)) {
+                        observer.disconnect();
+                        if (state.virtualSentinelObserver === observer) state.virtualSentinelObserver = null;
+                        return;
+                    }
+                    debugLog(log, 'virtual scroll sentinel triggered refresh');
+                    state.dirty = true; // Invalidate precomputed cache before the scan
                     refreshFocusables(state);
+                    state.dirty = false; // The scan just consumed the mutation state
                     state.virtualScrollPending = false;
-                    state.dirty = true; // Invalidate precomputed cache
                 }, debounceMs);
             }
         },
@@ -220,18 +292,35 @@ export function attachVirtualScrollSentinels(state: SpatialNavState): void {
         const children = container.children;
         if (children.length > 2) {
             // Observe elements near the boundaries
-            observer.observe(children[1]);
-            observer.observe(children[Math.floor(children.length / 2)]);
-            observer.observe(children[children.length - 2]);
+            const sentinelIndexes = [1, Math.floor(children.length / 2), children.length - 2];
+            for (const index of sentinelIndexes) {
+                const child = children[index];
+                if (child) observer.observe(child);
+            }
         } else if (children.length > 0) {
-            observer.observe(children[0]);
+            const first = children[0];
+            if (first) observer.observe(first);
             if (children.length > 1) {
-                observer.observe(children[children.length - 1]);
+                const last = children[children.length - 1];
+                if (last) observer.observe(last);
             }
         }
     }
 
     state.virtualSentinelObserver = observer;
+}
+
+/**
+ * Detach virtual-scroll sentinel tracking, including any stale-container state.
+ * Used by runtime config updates that disable `observeVirtualContainers`.
+ */
+export function detachVirtualScrollSentinels(state: SpatialNavState): void {
+    if (state.virtualSentinelObserver) {
+        state.virtualSentinelObserver.disconnect();
+        state.virtualSentinelObserver = null;
+    }
+    state.virtualContainers = [];
+    state.virtualScrollPending = false;
 }
 
 // ===== Accessibility Announcer =====
@@ -248,25 +337,32 @@ export function setupAccessibilityAnnouncer(state: SpatialNavState): void {
     }
 
     let announcer = document.getElementById('spatnav-announcer');
+    const created = !announcer;
     if (!announcer) {
         announcer = document.createElement('div');
         announcer.id = 'spatnav-announcer';
-        announcer.setAttribute('aria-live', 'polite');
-        announcer.setAttribute('aria-atomic', 'true');
-        announcer.setAttribute('role', 'status');
-        announcer.className = 'sr-only';
-        announcer.style.cssText =
-            'position: absolute !important;' +
-            'width: 1px !important;' +
-            'height: 1px !important;' +
-            'padding: 0 !important;' +
-            'margin: -1px !important;' +
-            'overflow: hidden !important;' +
-            'clip: rect(0, 0, 0, 0) !important;' +
-            'white-space: nowrap !important;' +
-            'border: 0 !important;';
         document.body.appendChild(announcer);
-        log.debug('accessibility announcer created');
+    }
+
+    // Normalize even when reusing an existing node. The id is reserved extension
+    // chrome; a page-precreated node must not be able to remove the live-region
+    // semantics or visually expose announcement text/focusables.
+    announcer.setAttribute('aria-live', 'polite');
+    announcer.setAttribute('aria-atomic', 'true');
+    announcer.setAttribute('role', 'status');
+    announcer.className = 'sr-only';
+    announcer.style.cssText =
+        'position: absolute !important;' +
+        'width: 1px !important;' +
+        'height: 1px !important;' +
+        'padding: 0 !important;' +
+        'margin: -1px !important;' +
+        'overflow: hidden !important;' +
+        'clip: rect(0, 0, 0, 0) !important;' +
+        'white-space: nowrap !important;' +
+        'border: 0 !important;';
+    if (created) {
+        debugLog(log, 'accessibility announcer created');
     }
 
     state.announcer = announcer;
@@ -295,6 +391,7 @@ export function announce(
     // Clear then set to trigger announcement (required for repeated messages)
     state.announcer.textContent = '';
     requestAnimationFrame(() => {
+        if (!isCurrentInstall(state.handlerId)) return;
         if (state.announcer) {
             state.announcer.textContent = message;
         }
@@ -320,27 +417,41 @@ export function getAccessibleDescription(el: HTMLElement, config: Partial<Spatia
     const ariaLabelledBy = el.getAttribute('aria-labelledby');
     const title = el.getAttribute('title');
 
+    // Accessibility text is attacker-controlled and is copied into a live
+    // region on every navigation. Cap each source so a huge label/title cannot
+    // amplify a keypress into a large DOM write.
+    const ACCESSIBLE_TEXT_MAX = 256;
     if (ariaLabel) {
-        parts.push(ariaLabel);
+        parts.push(ariaLabel.trim().substring(0, ACCESSIBLE_TEXT_MAX));
     } else if (ariaLabelledBy) {
-        const labelEl = document.getElementById(ariaLabelledBy);
-        if (labelEl) {
-            parts.push(labelEl.textContent?.trim() || '');
+        const labelledText = ariaLabelledBy
+            .slice(0, 512)
+            .split(/\s+/)
+            .slice(0, 8)
+            .map(
+                (id) =>
+                    document.getElementById(id)?.textContent?.trim().substring(0, ACCESSIBLE_TEXT_MAX) || ''
+            )
+            .filter(Boolean)
+            .join(' ')
+            .substring(0, ACCESSIBLE_TEXT_MAX);
+        if (labelledText) {
+            parts.push(labelledText);
         }
     } else {
-        const text = el.textContent?.trim().substring(0, 50);
+        const text = getBoundedTextContent(el, 256, 256).trim().substring(0, 50);
         if (text) {
             parts.push(text);
         }
     }
 
     if (title && !parts.includes(title)) {
-        parts.push(title);
+        parts.push(title.trim().substring(0, ACCESSIBLE_TEXT_MAX));
     }
 
     // Add role information
-    const role = el.getAttribute('role') || el.tagName.toLowerCase();
-    const roleNames: Record<string, string> = {
+    const role = (el.getAttribute('role') || el.tagName.toLowerCase()).substring(0, 32);
+    const roleNames = Object.assign(Object.create(null) as Record<string, string>, {
         a: 'link',
         button: 'button',
         input: (el as HTMLInputElement).type || 'text field',
@@ -348,7 +459,7 @@ export function getAccessibleDescription(el: HTMLElement, config: Partial<Spatia
         textarea: 'text area',
         checkbox: 'checkbox',
         radio: 'radio button',
-    };
+    });
     const roleName = roleNames[role] || role;
 
     if (config && config.verboseDescriptions) {
@@ -365,7 +476,18 @@ export function getAccessibleDescription(el: HTMLElement, config: Partial<Spatia
  * @returns Active element or null
  */
 export function getActiveElement(): Element | null {
-    const active = document.activeElement;
+    let active: Element | null = document.activeElement;
+
+    // `document.activeElement` stops at an open shadow host. Spatial navigation
+    // tracks focusables inside open shadow roots, so descend to the deepest
+    // active element with the same depth cap used for shadow traversal. Closed
+    // roots intentionally remain opaque at their host.
+    for (let depth = 0; active && depth < MAX_SHADOW_DEPTH; depth++) {
+        const shadowActive = (active as HTMLElement).shadowRoot?.activeElement ?? null;
+        if (!shadowActive || shadowActive === active) break;
+        active = shadowActive;
+    }
+
     if (!active || active === document.body || active === document.documentElement) {
         return null;
     }
@@ -383,12 +505,24 @@ export function describeElement(el: Element | null): string {
     if (!el || !el.tagName) {
         return '';
     }
-    const id = el.id ? '#' + el.id : '';
+    // ids/classes are attacker-controlled and this descriptor is copied into
+    // logs, position hints, and test instrumentation. Bound them so a huge
+    // attribute cannot amplify routine navigation into large string copies.
+    const id = el.id ? '#' + el.id.substring(0, 64) : '';
     let classes = '';
     if (typeof el.className === 'string' && el.className.trim().length > 0) {
-        classes = '.' + el.className.trim().split(/\s+/).slice(0, 2).join('.');
+        classes =
+            '.' +
+            el.className
+                .trim()
+                .slice(0, 128)
+                .split(/\s+/)
+                .slice(0, 2)
+                .map((cls) => cls.substring(0, 32))
+                .join('.');
     }
-    const text = el.textContent ? ` ("${el.textContent.trim().substring(0, 20)}")` : '';
+    const boundedText = getBoundedTextContent(el, 256, 256).trim();
+    const text = boundedText ? ` ("${boundedText.substring(0, 20)}")` : '';
     return el.tagName.toLowerCase() + id + classes + text;
 }
 
@@ -396,11 +530,12 @@ export function describeElement(el: Element | null): string {
  * Upper bound on focusable candidates processed per refresh. Each candidate
  * incurs a `getComputedStyle` plus geometry/group work in the loop below, so an
  * uncapped list would let a hostile page that renders millions of focusable
- * elements turn every focus refresh into a denial of service. Set far above any
- * realistic page (you cannot meaningfully D-pad through tens of thousands of
- * targets anyway), so legitimate content is never truncated.
+ * elements turn every focus refresh into a denial of service. 5,000 is already
+ * far beyond a usable D-pad navigation set and several times the benchmarked
+ * large-page target (1,000 nodes); legitimate virtualized UIs keep their DOM
+ * far below this bound.
  */
-export const MAX_FOCUSABLE_NODES = 50_000;
+export const MAX_FOCUSABLE_NODES = 5_000;
 
 /**
  * Truncate the focusable-candidate list to `max`, warning once on overflow.
@@ -412,8 +547,89 @@ export function capFocusableNodes<T>(nodes: T[], max: number = MAX_FOCUSABLE_NOD
     if (nodes.length <= max) {
         return nodes;
     }
-    log.warn(`focusable candidates (${nodes.length}) exceed cap ${max}; truncating`);
+    warnThrottled(
+        log,
+        'focusable-candidate-cap',
+        10_000,
+        `focusable candidates (${nodes.length}) exceed cap ${max}; truncating`
+    );
     return nodes.slice(0, max);
+}
+
+function invalidatePrecomputedTargets(state: SpatialNavState): void {
+    state.precomputedTargets = null;
+    state.precomputedForIndex = -1;
+    state.precomputedTimestamp = 0;
+}
+
+/**
+ * Bounded `aria-hidden` ancestor check. Native `closest()` is linear in
+ * attacker-controlled DOM depth and runs once per focusable candidate; a very
+ * deeply nested page could otherwise multiply the scan cap by hundreds of
+ * thousands of ancestor steps. Beyond the bound we fail CLOSED: treating an
+ * unverifiable deep subtree as hidden is safer than letting a hostile page
+ * bypass `aria-hidden` merely by adding nesting.
+ */
+function hasAriaHiddenAncestor(el: Element): boolean {
+    const MAX_ARIA_HIDDEN_ANCESTORS = 128;
+    let current: Element | null = el;
+    for (let depth = 0; current && depth < MAX_ARIA_HIDDEN_ANCESTORS; depth++) {
+        if (current.getAttribute('aria-hidden') === 'true') return true;
+        current = getShadowAwareParent(current);
+    }
+    return current !== null;
+}
+
+/**
+ * Build a focusable entry only when the element satisfies the shared
+ * visibility/enabled/geometry criteria. Used by full scans and incremental
+ * updates so the two paths cannot drift apart.
+ */
+function isWithinExtensionChrome(el: Element, state: SpatialNavState): boolean {
+    let current: Element | null = el;
+    for (let depth = 0; current && depth < 16; depth++) {
+        if (current === state.overlayHost || current === state.announcer) return true;
+        current = getShadowAwareParent(current);
+    }
+    return false;
+}
+
+function buildEligibleFocusableEntry(el: Element, state: SpatialNavState): FocusableEntry | null {
+    if (!el || typeof (el as HTMLElement).getBoundingClientRect !== 'function') {
+        return null;
+    }
+    // Overlay/live-region internals are extension chrome, not page navigation
+    // content. This also prevents a hostile page that injects focusables into
+    // those fixed containers from consuming the bounded page-scan budget.
+    if (isWithinExtensionChrome(el, state)) {
+        return null;
+    }
+
+    const style = window.getComputedStyle(el);
+    if (
+        !style ||
+        style.visibility === 'hidden' ||
+        style.display === 'none' ||
+        (el as HTMLButtonElement).disabled ||
+        hasAriaHiddenAncestor(el)
+    ) {
+        return null;
+    }
+
+    const entry: FocusableEntry = { element: el, groupId: null } as FocusableEntry;
+    updateEntryGeometry(entry, state);
+    const minSize = state.config.minElementSize ?? 1;
+    if (
+        !entry.rect ||
+        entry.width <= 1 ||
+        entry.height <= 1 ||
+        entry.width < minSize ||
+        entry.height < minSize
+    ) {
+        return null;
+    }
+
+    return entry;
 }
 
 /**
@@ -426,18 +642,34 @@ export function capFocusableNodes<T>(nodes: T[], max: number = MAX_FOCUSABLE_NOD
 export function refreshFocusables(state: SpatialNavState): void {
     const startTime = performance.now();
     const config = state.config;
+    const focusGroupsEnabled = config.focusGroups?.enabled !== false;
+
+    // Style/class mutations can change which ancestor is scrollable. WeakMap
+    // entries cannot be selectively invalidated, so a dirty refresh starts a
+    // fresh scroll-key cache rather than reusing stale overflow groupings.
+    if (state.dirty) {
+        state.scrollCache = new WeakMap();
+    }
 
     // Use Shadow DOM traversal if enabled, otherwise a lazy bounded light-DOM scan.
     let nodes: HTMLElement[];
+    const groupContainers: HTMLElement[] = [];
     if (config.traverseShadowDom) {
-        nodes = findFocusablesDeep(document, config);
-        log.debug(`shadow DOM traversal found ${nodes.length} focusables`);
+        nodes = findFocusablesDeep(document, config, groupContainers);
+        debugLog(log, `shadow DOM traversal found ${nodes.length} focusables`);
     } else {
         // Lazy, budget-bounded scan (rather than querySelectorAll, which
         // materializes the full match list) so a hostile page cannot force a
         // complete DOM enumeration before the cap below.
         const collected: HTMLElement[] = [];
         walkElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el) => {
+            if (
+                focusGroupsEnabled &&
+                el.hasAttribute('data-focus-group') &&
+                groupContainers.length < MAX_FOCUS_GROUP_CONTAINERS
+            ) {
+                groupContainers.push(el as HTMLElement);
+            }
             if (el.matches(focusableSelector)) {
                 collected.push(el as HTMLElement);
             }
@@ -445,7 +677,7 @@ export function refreshFocusables(state: SpatialNavState): void {
         nodes = collected;
     }
 
-    log.debug(`candidate nodes found: ${nodes.length}`);
+    debugLog(log, `candidate nodes found: ${nodes.length}`);
 
     // Add iframes if iframe support is enabled. Lazy bounded scan (rather than
     // querySelectorAll, which materializes the full match list) so a hostile page
@@ -481,67 +713,86 @@ export function refreshFocusables(state: SpatialNavState): void {
     // inherited members and throw on `group.addMember`. See core/state.ts.
     state.focusGroups = Object.create(null);
 
+    const discoverFocusGroup = (groupContainer: HTMLElement): FocusGroup | null => {
+        const attr = groupContainer.getAttribute('data-focus-group');
+        const parsed = parseFocusGroupAttribute(attr);
+        if (!parsed || !parsed.id) {
+            return null;
+        }
+        let group = state.focusGroups[parsed.id];
+        if (!group) {
+            // Restore old group state if available to keep lastFocused
+            const oldGroup = oldGroups[parsed.id];
+            group = new FocusGroup(parsed.id, groupContainer, parsed.options);
+            if (oldGroup) {
+                group.lastFocused = oldGroup.lastFocused;
+            }
+            state.focusGroups[parsed.id] = group;
+            return group;
+        }
+        if (group.element !== groupContainer) {
+            // Duplicate ids must not merge physically separate containers into
+            // the first group's containment boundary. Fail closed: the first
+            // container owns the id for this scan and later duplicates are
+            // treated as ordinary ungrouped content.
+            warnThrottled(
+                log,
+                'duplicate-focus-group-id',
+                10_000,
+                `duplicate data-focus-group id "${parsed.id}" ignored`
+            );
+            return null;
+        }
+        return group;
+    };
+
+    // Register group containers independently of whether they are themselves
+    // focusable. Nested groups otherwise only come into existence when a
+    // descendant happens to be focusable, leaving ancestors absent from the
+    // hierarchy and breaking boundary/enter inheritance.
+    if (focusGroupsEnabled) {
+        for (const el of new Set(groupContainers)) {
+            discoverFocusGroup(el);
+        }
+    }
+
     for (let i = 0; i < nodes.length; i++) {
         const el = nodes[i];
-        if (!el || typeof (el as HTMLElement).getBoundingClientRect !== 'function') {
+        if (!el) continue;
+        const entry = buildEligibleFocusableEntry(el, state);
+        if (!entry) {
             continue;
         }
-        const style = window.getComputedStyle(el);
-        if (
-            !style ||
-            style.visibility === 'hidden' ||
-            style.display === 'none' ||
-            (el as HTMLButtonElement).disabled
-        ) {
-            continue;
-        }
-        const entry: FocusableEntry = {
-            element: el,
-            index: i,
-        } as FocusableEntry;
-
-        updateEntryGeometry(entry, state);
-        const minSize = state.config.minElementSize || 1;
-        if (
-            !entry.rect ||
-            entry.width <= 1 ||
-            entry.height <= 1 ||
-            entry.width < minSize ||
-            entry.height < minSize
-        ) {
-            continue;
-        }
-
-        const ariaHidden = el.closest('[aria-hidden="true"]');
-        if (ariaHidden) {
-            continue;
-        }
+        entry.index = i;
 
         // Off-screen elements remain in the candidate list — many apps host
         // legitimate off-screen content (carousels, virtual lists). The
         // scorer applies an OFFSCREEN_PENALTY rather than excluding them.
 
         // Focus Group Logic
-        const groupContainer = findFocusGroupContainer(el);
+        const groupContainer = focusGroupsEnabled ? findFocusGroupContainer(el) : null;
         if (groupContainer) {
-            const attr = groupContainer.getAttribute('data-focus-group');
-            const parsed = parseFocusGroupAttribute(attr);
-            if (parsed && parsed.id) {
-                let group = state.focusGroups[parsed.id];
-                if (!group) {
-                    // Restore old group state if available to keep lastFocused
-                    const oldGroup = oldGroups[parsed.id];
-                    group = new FocusGroup(parsed.id, groupContainer, parsed.options);
-                    if (oldGroup) {
-                        group.lastFocused = oldGroup.lastFocused;
-                    }
-                    state.focusGroups[parsed.id] = group;
-                }
-                group.addMember(entry);
-            }
+            discoverFocusGroup(groupContainer)?.addMember(entry);
         }
 
         results.push(entry);
+    }
+
+    // Build parent/child relationships after all groups are discovered. Without
+    // this, entries carry groupPath metadata but FocusGroup.parent/children stay
+    // empty and boundary/enter semantics cannot walk the hierarchy.
+    buildGroupHierarchy(state.focusGroups);
+
+    // Rebind preserved enterMode=last memory to the fresh entry objects.
+    // Entries are rebuilt on every scan, so object identity from the previous
+    // scan is stale even when the same element survived. Memory for elements
+    // that are no longer eligible members (hidden, disabled, removed, or now
+    // outside the group) must be dropped rather than pointing navigation at
+    // an ineligible target.
+    for (const group of Object.values(state.focusGroups)) {
+        const remembered = group.lastFocused;
+        if (!remembered) continue;
+        group.lastFocused = group.members.find((member) => member.element === remembered.element) ?? null;
     }
 
     // Update indices in final array
@@ -552,7 +803,11 @@ export function refreshFocusables(state: SpatialNavState): void {
     state.focusables = results;
     state.focusableElements = results.map((item) => item.element as HTMLElement);
     state.focusableCount = results.length;
-    state.currentIndex = state.focusableElements.indexOf(document.activeElement as HTMLElement);
+    // Timestamp every completed scan, not only caller-triggered recovery scans.
+    // Keydown/focus throttling otherwise cannot see mutation-driven refreshes
+    // and may immediately duplicate the same expensive DOM walk.
+    state.lastRefreshTime = Date.now();
+    state.currentIndex = state.focusableElements.indexOf(getActiveElement() as HTMLElement);
 
     syncIntersectionObserver(state);
 
@@ -577,9 +832,21 @@ export function refreshFocusables(state: SpatialNavState): void {
 
         if (duration > SLOW_REFRESH_THRESHOLD_MS) {
             state.perf.slowRefreshCount++;
-            log.warn(`slow refresh: ${duration.toFixed(2)}ms (${results.length} elements)`);
+            warnThrottled(
+                log,
+                'slow-focusable-refresh',
+                10_000,
+                `slow refresh: ${duration.toFixed(2)}ms (${results.length} elements)`
+            );
         }
     }
+
+    // A completed full scan consumes every pending DOM-dirty signal and rebuilds
+    // every entry object. Cached directional candidates would otherwise keep
+    // references to the previous scan's entries, making the forced retry in the
+    // key handler reuse exactly the stale result it was meant to escape.
+    invalidatePrecomputedTargets(state);
+    state.dirty = false;
 }
 
 /**
@@ -663,46 +930,64 @@ export function insertEntry(el: Element, state: SpatialNavState): void {
     if (!el || typeof (el as HTMLElement).getBoundingClientRect !== 'function') {
         return;
     }
-
-    const style = window.getComputedStyle(el);
-    if (
-        !style ||
-        style.visibility === 'hidden' ||
-        style.display === 'none' ||
-        (el as HTMLButtonElement).disabled
-    ) {
+    if (state.focusables.length >= MAX_FOCUSABLE_NODES) {
+        warnThrottled(
+            log,
+            'incremental-focusable-cap',
+            10_000,
+            `focusable cap ${MAX_FOCUSABLE_NODES} reached; incremental insert skipped`
+        );
         return;
     }
 
-    const entry: FocusableEntry = { element: el } as FocusableEntry;
-    updateEntryGeometry(entry, state);
-
-    if (!entry.rect || entry.width <= 1 || entry.height <= 1) {
+    const entry = buildEligibleFocusableEntry(el, state);
+    if (!entry) {
         return;
     }
 
     // Handle focus groups
-    const groupContainer = findFocusGroupContainer(el as HTMLElement);
+    const groupContainer =
+        state.config.focusGroups?.enabled !== false ? findFocusGroupContainer(el as HTMLElement) : null;
     if (groupContainer) {
         const attr = groupContainer.getAttribute('data-focus-group');
         const parsed = parseFocusGroupAttribute(attr);
         if (parsed && parsed.id) {
             const group = state.focusGroups[parsed.id];
-            if (group) {
+            // Duplicate data-focus-group ids are fail-closed during full scans:
+            // the first container owns the id. Incremental insertion must not
+            // bypass that by merging members from a later duplicate container.
+            if (group && group.element === groupContainer) {
                 group.addMember(entry);
             }
         }
     }
 
-    state.focusables.push(entry);
-    state.focusableElements.push(el as HTMLElement);
+    // Keep incremental insertion in document order. Appending a newly focusable
+    // earlier sibling corrupts wrap ordering and enterMode=first semantics until
+    // the next full scan.
+    let insertAt = state.focusables.length;
+    for (let i = 0; i < state.focusables.length; i++) {
+        const existing = state.focusables[i]?.element;
+        if (!existing) continue;
+        try {
+            if ((el.compareDocumentPosition(existing) & 4) !== 0) {
+                insertAt = i;
+                break;
+            }
+        } catch {
+            // Detached/cross-document nodes fall back to append order.
+        }
+    }
+    invalidatePrecomputedTargets(state);
+    state.focusables.splice(insertAt, 0, entry);
+    state.focusableElements.splice(insertAt, 0, el as HTMLElement);
 
     // Re-index all entries
     state.focusables.forEach((e, i) => (e.index = i));
     state.focusableCount = state.focusables.length;
 
     observeNewElement(state, el);
-    log.debug('inserted entry', describeElement(el));
+    debugLog(log, 'inserted entry', describeElement(el));
 }
 
 /**
@@ -718,7 +1003,8 @@ export function removeEntry(idx: number, state: SpatialNavState): void {
     }
 
     const entry = state.focusables[idx];
-    log.debug('removing entry', describeElement(entry.element));
+    if (!entry) return;
+    debugLog(log, 'removing entry', describeElement(entry.element));
 
     // Remove from focus group
     if (entry.groupId) {
@@ -728,6 +1014,7 @@ export function removeEntry(idx: number, state: SpatialNavState): void {
         }
     }
 
+    invalidatePrecomputedTargets(state);
     state.focusables.splice(idx, 1);
     state.focusableElements.splice(idx, 1);
     unobserveElement(state, entry.element);
@@ -756,6 +1043,12 @@ export function removeEntry(idx: number, state: SpatialNavState): void {
  * @param mutationList - List of mutations from MutationObserver
  */
 export function refreshAttributes(state: SpatialNavState, mutationList: MutationRecord[]): void {
+    if (mutationList.length > 0) {
+        // Attribute mutations can alter membership or attribute-selector-based
+        // layout. Even when the incremental path is sufficient for scan
+        // membership, directional caches keyed to the prior entries are not.
+        invalidatePrecomputedTargets(state);
+    }
     for (const mutation of mutationList) {
         if (mutation.type === 'attributes') {
             const el = mutation.target as Element;
@@ -766,13 +1059,9 @@ export function refreshAttributes(state: SpatialNavState, mutationList: Mutation
             let isFocusableNow = false;
 
             if (matchesSelector) {
-                // Reuse same visibility/disabled logic from full scan
-                const style = window.getComputedStyle(el);
-                const isVisible = style && style.visibility !== 'hidden' && style.display !== 'none';
-                const isEnabled = !(el as HTMLButtonElement).disabled;
-                const notAriaHidden = el.getAttribute('aria-hidden') !== 'true';
-
-                isFocusableNow = isVisible && isEnabled && notAriaHidden;
+                // Reuse the exact full-scan visibility/disabled/geometry logic,
+                // including inherited aria-hidden and minElementSize.
+                isFocusableNow = buildEligibleFocusableEntry(el, state) !== null;
             }
 
             if (idx === -1 && isFocusableNow) {
@@ -784,10 +1073,10 @@ export function refreshAttributes(state: SpatialNavState, mutationList: Mutation
             } else if (idx !== -1) {
                 // Element still focusable, update geometry
                 const entry = state.focusables[idx];
-                updateEntryGeometry(entry, state);
+                if (entry) updateEntryGeometry(entry, state);
             }
         }
     }
 
-    log.debug(`incremental refresh complete: ${state.focusables.length} focusables`);
+    debugLog(log, `incremental refresh complete: ${state.focusables.length} focusables`);
 }

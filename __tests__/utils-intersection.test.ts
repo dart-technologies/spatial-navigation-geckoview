@@ -76,6 +76,66 @@ describe('syncIntersectionObserver', () => {
         assert.equal(state.intersectionObserver, first as unknown as IntersectionObserver);
     });
 
+    test('recreates observer when rootMargin or threshold config changes', () => {
+        const el = attachElement(createElement({ tagName: 'button', tabindex: '0' }));
+        const state = createTestState(
+            [el],
+            {},
+            { observeIntersection: true, intersectionRootMargin: '200px' }
+        );
+        syncIntersectionObserver(state);
+        const first = recorder.lastObserver;
+        assert.equal(recorder.instances.length, 1);
+
+        state.config = { ...state.config, intersectionRootMargin: '300px' };
+        syncIntersectionObserver(state);
+
+        assert.equal(recorder.instances.length, 2, 'immutable observer options require a new instance');
+        assert.equal(first?.disconnected, true);
+        assert.notEqual(state.intersectionObserver, first as unknown as IntersectionObserver);
+        assert.equal(recorder.instances[1]!.options?.rootMargin, '300px');
+
+        const second = recorder.lastObserver;
+        state.config = { ...state.config, intersectionThreshold: 0.5 };
+        syncIntersectionObserver(state);
+        assert.equal(recorder.instances.length, 3, 'threshold changes also recreate the observer');
+        assert.equal(second?.disconnected, true);
+        assert.equal(recorder.instances[2]!.options?.threshold, 0.5);
+    });
+
+    test('invalid configured rootMargin falls back instead of disabling intersection tracking', () => {
+        const el = attachElement(createElement({ tagName: 'button', tabindex: '0' }));
+        const fake = (globalThis as { IntersectionObserver: typeof IntersectionObserver })
+            .IntersectionObserver;
+        function ValidatingIO(
+            this: unknown,
+            cb: IntersectionObserverCallback,
+            options?: IntersectionObserverInit
+        ) {
+            if (options?.rootMargin === 'definitely-invalid') {
+                throw new SyntaxError('Invalid rootMargin');
+            }
+            return Reflect.construct(fake, [cb, options], ValidatingIO);
+        }
+        ValidatingIO.prototype = fake.prototype;
+        (globalThis as { IntersectionObserver: typeof IntersectionObserver }).IntersectionObserver =
+            ValidatingIO as unknown as typeof IntersectionObserver;
+
+        const state = createTestState(
+            [el],
+            {},
+            {
+                observeIntersection: true,
+                intersectionRootMargin: 'definitely-invalid',
+            }
+        );
+        syncIntersectionObserver(state);
+
+        assert.notEqual(state.intersectionObserver, null, 'fallback observer was constructed');
+        assert.equal(recorder.instances.length, 1, 'fallback observer was recorded');
+        assert.equal(recorder.instances[0]!.options?.rootMargin, '200px');
+    });
+
     test('swallows observe() throw silently', () => {
         const el = attachElement(createElement({ tagName: 'button', tabindex: '0' }));
         const state = createTestState([el], {}, { observeIntersection: true });
@@ -236,7 +296,7 @@ describe('orphaned-element branch in IO callback', () => {
         };
         tracked.getBoundingClientRect = () => newRect;
         recorder.trigger([{ target: tracked, isIntersecting: true }]);
-        assert.equal(state.focusables[0].left, 100);
-        assert.equal(state.focusables[0].top, 200);
+        assert.equal(state.focusables[0]!.left, 100);
+        assert.equal(state.focusables[0]!.top, 200);
     });
 });
