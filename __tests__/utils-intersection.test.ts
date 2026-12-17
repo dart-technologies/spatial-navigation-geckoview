@@ -147,6 +147,23 @@ describe('syncIntersectionObserver', () => {
         assert.equal(recorder.instances[2]!.options?.threshold, 0.5);
     });
 
+    test('staleness disconnect clears the tracked observation set', () => {
+        const el = attachElement(createElement({ tagName: 'button', tabindex: '0' }));
+        document.documentElement.setAttribute('data-spatnav-handler-id', '1');
+        const state = createTestState([el], { handlerId: 1 }, { observeIntersection: true });
+        syncIntersectionObserver(state);
+        assert.equal(state.intersectionObserved.size, 1);
+
+        // Supersede the installation, then deliver an entry: the callback must
+        // disconnect AND drop the tracked set. Otherwise a post-repair re-sync
+        // would skip re-observing every unchanged element — silently dead
+        // geometry tracking.
+        document.documentElement.setAttribute('data-spatnav-handler-id', '999');
+        recorder.trigger([{ target: el, isIntersecting: true }]);
+        assert.equal(state.intersectionObserver, null);
+        assert.equal(state.intersectionObserved.size, 0, 'tracked set must be dropped with the disconnect');
+    });
+
     test('invalid configured rootMargin falls back instead of disabling intersection tracking', () => {
         const el = attachElement(createElement({ tagName: 'button', tabindex: '0' }));
         const fake = (globalThis as { IntersectionObserver: typeof IntersectionObserver })

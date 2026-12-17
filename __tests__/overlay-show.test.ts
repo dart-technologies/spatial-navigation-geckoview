@@ -457,6 +457,53 @@ describe('debug overlay affordances', () => {
         assert.equal(hud.style.display, 'block');
         assert.equal(overlay.getAttribute('data-spatnav-runtime') !== null, true);
     });
+
+    test('debug label extraction never materializes full textContent (round 7)', () => {
+        const { state } = setupOverlayState();
+        (window as { SPATIAL_NAV_DEBUG?: boolean }).SPATIAL_NAV_DEBUG = true;
+
+        // Huge label container referenced via aria-labelledby — the pre-fix
+        // path read labelEl.textContent in full before truncating to 48 chars.
+        const bigLabel = attachElement(document.createElement('div'));
+        bigLabel.id = 'huge-label';
+        bigLabel.appendChild(document.createTextNode('y'.repeat(1024 * 1024)));
+        const el = attachElement(
+            createElement({
+                tagName: 'button',
+                attrs: { 'aria-labelledby': 'huge-label' },
+                rect: { x: 100, y: 100, width: 80, height: 40 },
+            })
+        );
+
+        let textContentReads = 0;
+        for (const target of [bigLabel, el]) {
+            Object.defineProperty(target, 'textContent', {
+                configurable: true,
+                get() {
+                    textContentReads++;
+                    return 'y'.repeat(1024 * 1024);
+                },
+            });
+        }
+
+        showOverlay(el, state);
+        assert.equal(textContentReads, 0, 'label/element textContent must never be materialized');
+
+        // Element without aria-labelledby: the fallback also used raw textContent.
+        const plain = attachElement(
+            createElement({ tagName: 'button', rect: { x: 100, y: 200, width: 80, height: 40 } })
+        );
+        plain.appendChild(document.createTextNode('z'.repeat(500)));
+        Object.defineProperty(plain, 'textContent', {
+            configurable: true,
+            get() {
+                textContentReads++;
+                return 'z'.repeat(500);
+            },
+        });
+        showOverlay(plain, state);
+        assert.equal(textContentReads, 0, 'element fallback textContent must never be materialized');
+    });
 });
 
 describe('parseColor — exercised through generateShadowCSS', () => {

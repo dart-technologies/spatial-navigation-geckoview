@@ -104,6 +104,7 @@ describe('attachMutationObserver', () => {
             'disabled',
             'hidden',
             'aria-hidden',
+            'inert',
             'tabindex',
             'contenteditable',
             'href',
@@ -488,6 +489,52 @@ describe('framework detection (frameworkAwareRefresh enabled)', () => {
         const adapter = state.detectedFramework as { name?: string } | false;
         assert.notEqual(adapter, false);
         assert.equal((adapter as { name: string }).name, 'React');
+    });
+});
+
+describe('inert attribute observation (round 7)', () => {
+    let mo: ReturnType<typeof installRecordingMutationObserver>;
+
+    beforeEach(() => {
+        setupDomEnv();
+        mo = installRecordingMutationObserver();
+    });
+    afterEach(() => {
+        mo.restore();
+        teardownDomEnv();
+    });
+
+    test('inert is in the mutation observer attributeFilter', () => {
+        const state = createTestState([], {}, { observeMutations: true });
+        attachMutationObserver(state);
+        const filter = mo.instances[0]?.observed[0]?.options?.attributeFilter as string[] | undefined;
+        assert.ok(Array.isArray(filter), 'observer attached with an attribute filter');
+        assert.ok(
+            filter!.includes('inert'),
+            'inert must be observed — toggles change descendant eligibility'
+        );
+    });
+
+    test('inert attribute mutation forces a FULL refresh like aria-hidden', async () => {
+        const wrapper = attachElement(createElement({ tagName: 'div', rect: { width: 400, height: 200 } }));
+        const inner = createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } });
+        wrapper.appendChild(inner);
+        const state = createTestState([inner], {}, { observeMutations: true, mutationDebounce: 5 });
+        attachMutationObserver(state);
+        assert.ok(state.focusableElements.includes(inner), 'sanity: initially focusable');
+
+        // Toggle inert on the wrapper, then pump the mutation.
+        wrapper.setAttribute('inert', '');
+        const obs = lastRecorder!;
+        obs.callback(
+            [{ type: 'attributes', target: wrapper, attributeName: 'inert' }] as unknown as MutationRecord[],
+            obs as unknown as MutationObserver
+        );
+        await new Promise((r) => setTimeout(r, 30));
+        assert.ok(
+            !state.focusableElements.includes(inner),
+            'inert wrapper must drop descendants from the focusable list without any unrelated mutation'
+        );
     });
 });
 

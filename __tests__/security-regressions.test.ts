@@ -1199,3 +1199,120 @@ describe('accessible-description-unbounded-labelled-text (round 6)', () => {
         assert.ok(description.length < 600, `output must stay bounded; got ${description.length}`);
     });
 });
+
+describe('modal-dialog-implicit-inert (round 7)', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => teardownDomEnv());
+
+    test('candidates outside an open modal dialog are excluded; inside are kept', () => {
+        // happy-dom parses :modal but does not implement modal semantics —
+        // stub the document-level lookup the eligibility code memozies per scan.
+        const dialog = attachElement(
+            createElement({ tagName: 'dialog', rect: { x: 0, y: 0, width: 300, height: 200 } })
+        );
+        const insideBtn = createElement({
+            tagName: 'button',
+            tabindex: '0',
+            rect: { x: 10, y: 10, width: 80, height: 30 },
+        });
+        dialog.appendChild(insideBtn);
+        const outsideBtn = attachElement(
+            createElement({
+                tagName: 'button',
+                tabindex: '0',
+                rect: { x: 10, y: 300, width: 80, height: 30 },
+            })
+        );
+
+        const origQuerySelector = document.querySelector.bind(document);
+        document.querySelector = ((selector: string) => {
+            if (selector === 'dialog:modal') return dialog;
+            return origQuerySelector(selector);
+        }) as typeof document.querySelector;
+
+        try {
+            const state = createTestState([], {}, {});
+            refreshFocusables(state);
+            assert.ok(
+                !state.focusableElements.includes(outsideBtn),
+                'background behind modal is implicitly inert'
+            );
+            assert.ok(state.focusableElements.includes(insideBtn), 'dialog content remains focusable');
+        } finally {
+            document.querySelector = origQuerySelector;
+        }
+    });
+
+    test('no modal open — everything eligible (control)', () => {
+        const btn = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { x: 10, y: 10, width: 80, height: 30 } })
+        );
+        const state = createTestState([], {}, {});
+        refreshFocusables(state);
+        assert.ok(state.focusableElements.includes(btn));
+    });
+
+    test('engines without :modal support degrade to no filtering', () => {
+        const btn = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { x: 10, y: 10, width: 80, height: 30 } })
+        );
+        const origQuerySelector = document.querySelector.bind(document);
+        document.querySelector = ((selector: string) => {
+            if (selector === 'dialog:modal') throw new Error('unsupported pseudo-class');
+            return origQuerySelector(selector);
+        }) as typeof document.querySelector;
+        try {
+            const state = createTestState([], {}, {});
+            refreshFocusables(state);
+            assert.ok(state.focusableElements.includes(btn), 'unsupported engines must not break scans');
+        } finally {
+            document.querySelector = origQuerySelector;
+        }
+    });
+});
+
+describe('focus-group-addmember-quadratic (round 7)', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => teardownDomEnv());
+
+    test('membership dedupe is by element, not entry identity', async () => {
+        const { FocusGroup } = await import('../core/focus_group');
+        const el = attachElement(createElement({ tagName: 'button', tabindex: '0' }));
+        const container = attachElement(createElement({ tagName: 'div' }));
+        container.setAttribute('data-focus-group', 'g1');
+        const group = new FocusGroup('g1', container);
+
+        const entryA = { element: el, groupId: null } as never;
+        const entryB = { element: el, groupId: null } as never; // fresh object, same element
+        group.addMember(entryA);
+        group.addMember(entryB);
+        assert.equal(group.members.length, 1, 'same element must never be duplicated across entry objects');
+    });
+
+    test('scan-scale group insertion is not quadratic in identity scans', async () => {
+        const { FocusGroup } = await import('../core/focus_group');
+        const container = attachElement(createElement({ tagName: 'div' }));
+        container.setAttribute('data-focus-group', 'g1');
+        const group = new FocusGroup('g1', container);
+
+        // Instrument the array inclusion scan the old guard depended on. The
+        // Set-based guard must never consult it — zero includes() calls no
+        // matter how many members are added.
+        let includesCalls = 0;
+        const origIncludes = Array.prototype.includes;
+        Array.prototype.includes = function (this: unknown[], ...args: unknown[]) {
+            includesCalls++;
+            return origIncludes.apply(this, args as never);
+        } as never;
+        try {
+            for (let i = 0; i < 500; i++) {
+                const el = attachElement(createElement({ tagName: 'button', tabindex: '0' }));
+                group.addMember({ element: el, groupId: null } as never);
+            }
+        } finally {
+            Array.prototype.includes = origIncludes;
+        }
+        assert.equal(group.members.length, 500);
+        assert.equal(includesCalls, 0, 'membership guard must not scan the members array');
+    });
+});

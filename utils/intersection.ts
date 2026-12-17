@@ -34,6 +34,10 @@ function createObserver(state: SpatialNavState): IntersectionObserver | null {
         if (!isCurrentInstall(state.handlerId)) {
             observer.disconnect();
             if (state.intersectionObserver === observer) state.intersectionObserver = null;
+            // disconnect() drops every native observation — the tracked set must
+            // be dropped with it, or a later re-sync would treat never-re-observed
+            // elements as already observed and silently kill geometry tracking.
+            state.intersectionObserved?.clear();
             return;
         }
         entries.forEach((entry) => {

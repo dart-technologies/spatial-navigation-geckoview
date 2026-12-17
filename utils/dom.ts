@@ -662,10 +662,9 @@ function hasAriaHiddenAncestor(el: Element): boolean {
  * and the keypress is consumed without progress. Attribute-based: the `inert`
  * IDL property reflects the attribute, so one check covers both assignment
  * paths. An unterminated chain (beyond the depth cap) is treated as inert —
- * deep nesting must not bypass the exclusion. The implicit inertness a modal
- * <dialog> creates for background content is not derivable from the ancestor
- * chain; hosts relying on modal flows should enable focus-trap detection,
- * which steers navigation into the dialog independently.
+ * deep nesting must not bypass the exclusion. The implicit inertness an open
+ * modal <dialog> creates for background content is handled separately in
+ * buildEligibleFocusableEntry through the batch-memoized `:modal` lookup.
  */
 function hasInertAncestor(el: Element): boolean {
     const MAX_INERT_ANCESTORS = 128;
@@ -678,9 +677,51 @@ function hasInertAncestor(el: Element): boolean {
 }
 
 /**
+ * The currently-open modal <dialog>, or null. `:modal` is the only reliable
+ * signal for showModal()-created implicit inertness; unsupported engines or
+ * invalid-selector failures degrade to null (no modal filtering) rather than
+ * throwing out of every scan.
+ */
+function findOpenModalDialog(doc: Document): Element | null {
+    try {
+        return doc.querySelector('dialog:modal');
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Bounded composed containment: is `el` within `root`'s composed subtree?
+ * Light-DOM contains() covers the common case; the shadow-aware walk handles
+ * content composed across shadow boundaries (e.g. focusables inside a modal
+ * dialog's shadow tree or slotted content).
+ */
+function isComposedlyWithin(el: Element, root: Element): boolean {
+    if (root === el) return true;
+    try {
+        if (root.contains(el)) return true;
+    } catch {
+        // fall through to the composed walk
+    }
+    let current: Element | null = el;
+    for (let depth = 0; current && depth < 128; depth++) {
+        if (current === root) return true;
+        current = getShadowAwareParent(current);
+    }
+    return false;
+}
+
+/**
  * Build a focusable entry only when the element satisfies the shared
  * visibility/enabled/geometry criteria. Used by full scans and incremental
  * updates so the two paths cannot drift apart.
+ *
+ * `modalDialog` is the batch-memoized result of findOpenModalDialog — callers
+ * compute it once per scan/flush rather than per element. While a modal
+ * dialog is open the browser makes everything outside it implicitly inert;
+ * candidates outside can never receive focus, so they are excluded exactly
+ * like explicitly-inert content (otherwise scoring keeps selecting geometric
+ * decoys behind the dialog and navigation stalls on failed focus attempts).
  */
 function isWithinExtensionChrome(el: Element, state: SpatialNavState): boolean {
     let current: Element | null = el;
@@ -691,8 +732,15 @@ function isWithinExtensionChrome(el: Element, state: SpatialNavState): boolean {
     return false;
 }
 
-function buildEligibleFocusableEntry(el: Element, state: SpatialNavState): FocusableEntry | null {
+function buildEligibleFocusableEntry(
+    el: Element,
+    state: SpatialNavState,
+    modalDialog: Element | null = null
+): FocusableEntry | null {
     if (!el || typeof (el as HTMLElement).getBoundingClientRect !== 'function') {
+        return null;
+    }
+    if (modalDialog && !isComposedlyWithin(el, modalDialog)) {
         return null;
     }
     // Overlay/live-region internals are extension chrome, not page navigation
@@ -899,10 +947,11 @@ export function refreshFocusables(state: SpatialNavState): void {
         }
     }
 
+    const scanModalDialog = findOpenModalDialog(document);
     for (let i = 0; i < nodes.length; i++) {
         const el = nodes[i];
         if (!el) continue;
-        const entry = buildEligibleFocusableEntry(el, state);
+        const entry = buildEligibleFocusableEntry(el, state, scanModalDialog);
         if (!entry) {
             continue;
         }
@@ -1090,7 +1139,7 @@ export function insertEntry(el: Element, state: SpatialNavState): void {
         return;
     }
 
-    const entry = buildEligibleFocusableEntry(el, state);
+    const entry = buildEligibleFocusableEntry(el, state, findOpenModalDialog(document));
     if (!entry) {
         return;
     }
@@ -1213,7 +1262,8 @@ export function refreshAttributes(state: SpatialNavState, mutationList: Mutation
             if (matchesSelector) {
                 // Reuse the exact full-scan visibility/disabled/geometry logic,
                 // including inherited aria-hidden and minElementSize.
-                isFocusableNow = buildEligibleFocusableEntry(el, state) !== null;
+                isFocusableNow =
+                    buildEligibleFocusableEntry(el, state, findOpenModalDialog(document)) !== null;
             }
 
             if (idx === -1 && isFocusableNow) {

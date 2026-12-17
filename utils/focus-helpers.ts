@@ -49,6 +49,26 @@ function isNavigationDrivenFocus(target: HTMLElement, state: SpatialNavState, no
 }
 
 /**
+ * Run the expensive 4-direction preview computation under the shared throttle:
+ * fresh precomputed cache, navigation-driven focus, or the minimum interval.
+ * Page-initiated focus cycling is already routed through here — and the
+ * page-dispatchable host bridge handlers must be as well, since alternating
+ * `spatnav-clear-suppress`/`spatnav-engage-overlay` events would otherwise
+ * sustain near-continuous directional scoring with no user input.
+ */
+export function updatePreviewVisualsThrottled(target: HTMLElement, state: SpatialNavState): void {
+    const now = Date.now();
+    const cacheFresh = hasFreshPreviewCache(target, state, now);
+    const navigationDriven = isNavigationDrivenFocus(target, state, now);
+    const lastExpensivePreview = expensivePreviewAt.get(state) || 0;
+    if (cacheFresh || navigationDriven || now - lastExpensivePreview >= EXPENSIVE_PREVIEW_MIN_INTERVAL_MS) {
+        const dirMap = directionByName as DirectionMap;
+        updatePreviewVisuals(target, null, findDirectionalCandidate, dirMap, describeElement, state);
+        if (!cacheFresh) expensivePreviewAt.set(state, now);
+    }
+}
+
+/**
  * Schedule an overlay update with requestAnimationFrame.
  * Respects overlay suppression state for focus-exit scenarios.
  *
@@ -97,19 +117,7 @@ export function scheduleOverlayUpdate(target: HTMLElement, state: SpatialNavStat
             return;
         }
         showOverlay(target, state, true);
-        const now = Date.now();
-        const cacheFresh = hasFreshPreviewCache(target, state, now);
-        const navigationDriven = isNavigationDrivenFocus(target, state, now);
-        const lastExpensivePreview = expensivePreviewAt.get(state) || 0;
-        if (
-            cacheFresh ||
-            navigationDriven ||
-            now - lastExpensivePreview >= EXPENSIVE_PREVIEW_MIN_INTERVAL_MS
-        ) {
-            const dirMap = directionByName as DirectionMap;
-            updatePreviewVisuals(target, null, findDirectionalCandidate, dirMap, describeElement, state);
-            if (!cacheFresh) expensivePreviewAt.set(state, now);
-        }
+        updatePreviewVisualsThrottled(target, state);
 
         // Update instrumentation for tests
         if (state.instrumentation) {

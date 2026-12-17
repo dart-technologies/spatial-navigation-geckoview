@@ -11,6 +11,7 @@ import { calculateVisualRect } from './geometry';
 import { formatRuntimeLabel } from '../utils/runtime';
 import { createLogger, DEBUG, debugLog } from '../utils/logger';
 import { isCurrentInstall } from '../utils/installation';
+import { getBoundedTextContent } from '../utils/dom-walk';
 
 const log = createLogger('Overlay');
 
@@ -275,7 +276,12 @@ function getElementLabelText(element: HTMLElement): string {
         const ids = ariaLabelledBy.slice(0, 512).split(/\s+/).filter(Boolean);
         for (const id of ids) {
             const labelEl = document.getElementById(id);
-            const text = labelEl?.textContent?.trim();
+            // Bounded extraction even though this path is debug-gated: debug
+            // builds run on the same low-power hardware, and full textContent
+            // materialization turned every focus move into a multi-megabyte
+            // copy when labels pointed at a huge container.
+            if (!labelEl) continue;
+            const text = getBoundedTextContent(labelEl, 256, 64).trim();
             if (text) return text;
         }
     }
@@ -286,7 +292,7 @@ function getElementLabelText(element: HTMLElement): string {
     const alt = element.getAttribute('alt')?.trim();
     if (alt) return alt;
 
-    const text = element.textContent?.replace(/\s+/g, ' ').trim();
+    const text = getBoundedTextContent(element, 256, 64).replace(/\s+/g, ' ').trim();
     if (text) return text;
 
     const role = element.getAttribute('role')?.trim();

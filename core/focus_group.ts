@@ -142,6 +142,16 @@ export class FocusGroup {
     /** Cached depth for performance */
     private _depth: number;
 
+    /**
+     * Element-keyed membership index mirroring `members`. The array keeps
+     * document order for enterMode/tie-break semantics; this set makes the
+     * duplicate guard O(1). Without it the includes() scan was O(members) per
+     * add — quadratic per scan for one large group (the same class as the
+     * round-5 IntersectionObserver fix), and it could never even fire for
+     * scan-built groups because entries are fresh objects every scan.
+     */
+    private readonly memberElements: Set<Element> = new Set();
+
     constructor(id: string, element: HTMLElement, options: Partial<FocusGroupOptions> = {}) {
         this.id = id;
         this.element = element;
@@ -305,7 +315,7 @@ export class FocusGroup {
     }
 
     addMember(entry: FocusableEntry): void {
-        if (!this.members.includes(entry)) {
+        if (!this.memberElements.has(entry.element)) {
             // Members represent document/composed-tree order because enterMode=first
             // and deterministic tie-breaks depend on scan order. Incremental
             // insertion used to append late-arriving elements even when they were
@@ -341,6 +351,7 @@ export class FocusGroup {
                 }
             }
             this.members.splice(insertAt, 0, entry);
+            this.memberElements.add(entry.element);
             entry.groupId = this.id;
         }
     }
@@ -350,6 +361,7 @@ export class FocusGroup {
         if (index > -1) {
             this.members.splice(index, 1);
         }
+        this.memberElements.delete(entry.element);
         if (this.lastFocused === entry) {
             // A member removed because it became hidden/ineligible must not
             // remain the enterMode=last target merely because it is still

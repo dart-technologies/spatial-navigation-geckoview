@@ -16,6 +16,7 @@ import {
     storePositionHint,
     clearPendingOverlayUpdate,
     clearOverlaySuppression,
+    updatePreviewVisualsThrottled,
 } from '../utils/focus-helpers';
 import {
     setupDomEnv,
@@ -209,5 +210,75 @@ describe('clearOverlaySuppression / clearPendingOverlayUpdate', () => {
         state.updateTimer = null;
         clearPendingOverlayUpdate(state);
         assert.equal(state.updateTimer, null);
+    });
+});
+
+describe('updatePreviewVisualsThrottled (round 7)', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => teardownDomEnv());
+
+    test('repeated calls inside the interval skip expensive re-scoring', () => {
+        const target = attachElement(
+            createElement({
+                tagName: 'button',
+                tabindex: '0',
+                rect: { x: 100, y: 100, width: 80, height: 30 },
+            })
+        );
+        const neighbors = [
+            createElement({
+                tagName: 'button',
+                tabindex: '0',
+                rect: { x: 100, y: 10, width: 80, height: 30 },
+            }),
+            createElement({
+                tagName: 'button',
+                tabindex: '0',
+                rect: { x: 100, y: 200, width: 80, height: 30 },
+            }),
+            createElement({
+                tagName: 'button',
+                tabindex: '0',
+                rect: { x: 10, y: 100, width: 80, height: 30 },
+            }),
+            createElement({
+                tagName: 'button',
+                tabindex: '0',
+                rect: { x: 300, y: 100, width: 80, height: 30 },
+            }),
+        ].map(attachElement);
+
+        // Every preview render assigns a fresh nextTargets object; a throttled
+        // render never runs at all. Object identity is the deterministic
+        // black-box signal for whether the expensive pass executed.
+        const state = createTestState([target, ...neighbors]);
+        state.previewEnabled = true;
+        state.previewLayer = attachElement(createElement({ tagName: 'div' }));
+        state.currentIndex = 0;
+        setActiveElement(target);
+
+        const realNow = Date.now;
+        let fakeNow = 5_000_000;
+        Date.now = () => fakeNow;
+        try {
+            updatePreviewVisualsThrottled(target, state);
+            const firstTargets = state.nextTargets;
+            assert.ok(firstTargets, 'sanity: first call renders previews');
+
+            fakeNow += 100;
+            updatePreviewVisualsThrottled(target, state);
+            updatePreviewVisualsThrottled(target, state);
+            assert.equal(
+                state.nextTargets,
+                firstTargets,
+                'immediate repeats must be throttled — the bridge amplification hole'
+            );
+
+            fakeNow += 200; // 300ms after the first expensive pass
+            updatePreviewVisualsThrottled(target, state);
+            assert.notEqual(state.nextTargets, firstTargets, 'scoring resumes once the interval elapses');
+        } finally {
+            Date.now = realNow;
+        }
     });
 });

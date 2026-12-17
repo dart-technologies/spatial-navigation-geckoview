@@ -21,6 +21,10 @@ const RELEVANT_ATTRIBUTES = [
     'disabled',
     'hidden',
     'aria-hidden',
+    // inert is ancestor-inherited focus exclusion (round 5): toggling it on a
+    // wrapper changes the eligibility of every focusable inside, exactly like
+    // aria-hidden — it must both be observed and force a full refresh.
+    'inert',
     'tabindex',
     'contenteditable',
     'href',
@@ -270,6 +274,7 @@ function flushMutations(state: SpatialNavState): void {
                 if (m.type === 'attributes') {
                     return (
                         m.attributeName === 'aria-hidden' ||
+                        m.attributeName === 'inert' ||
                         m.attributeName === 'hidden' ||
                         m.attributeName === 'style' ||
                         m.attributeName === 'class' ||

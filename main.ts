@@ -27,7 +27,7 @@ import {
 } from './core/config';
 import { getState, type SpatialNavState } from './core/state';
 import { ensureStyles, ensureOverlay, refreshOverlayConfig, showOverlay } from './core/overlay';
-import { updatePreviewVisuals } from './core/preview';
+import { updatePreviewVisualsThrottled } from './utils/focus-helpers';
 import {
     refreshFocusables,
     getActiveElement,
@@ -630,14 +630,11 @@ export function initSpatialNavigation(): void {
                 const list = state.focusableElements;
                 if (Array.isArray(list) && list.indexOf(active) !== -1) {
                     showOverlay(active, state);
-                    updatePreviewVisuals(
-                        active,
-                        null,
-                        findDirectionalCandidate,
-                        directionByName,
-                        describeElement,
-                        state
-                    );
+                    // Routed through the shared expensive-preview throttle: the
+                    // first post-clear render always passes (no prior preview
+                    // timestamp), while a page alternating the two bridge events
+                    // can no longer sustain unthrottled 4-direction scoring.
+                    updatePreviewVisualsThrottled(active, state);
                 }
             }
         } catch (e) {
@@ -692,14 +689,7 @@ export function initSpatialNavigation(): void {
                 // `showOverlay(active)` path above (activeIsFocusable)
                 // does NOT, so the chevrons would be missing for
                 // exactly the same reason as the clear-suppress race.
-                updatePreviewVisuals(
-                    active,
-                    null,
-                    findDirectionalCandidate,
-                    directionByName,
-                    describeElement,
-                    state
-                );
+                updatePreviewVisualsThrottled(active, state);
             } else {
                 infoLog(log, 'engage-overlay: focus first focusable');
                 focusInitialElement(true, state);
