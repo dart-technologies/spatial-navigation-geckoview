@@ -20,6 +20,7 @@ import { sendFocusExit } from '../utils/bridge';
 import { clearOverlaySuppression, suppressOverlay } from '../utils/focus-helpers';
 import { createLogger, DEBUG, debugLog, infoLog, warnThrottled } from '../utils/logger';
 import { isCurrentInstall } from '../utils/installation';
+import { containsShadowAware, walkElementsBounded } from '../utils/dom-walk';
 import { markInternalAttributeMutation } from '../utils/observer';
 import type {
     SpatialNavState,
@@ -64,15 +65,32 @@ function detectFocusTrap(element: Element, config: Partial<SpatialNavConfig>): F
         '.chakra-modal__content', // Chakra UI
     ];
 
+    // Close-button search budget. Trap containers are commonly dialog roots
+    // wrapping very large application subtrees, and detection runs on every
+    // boundary keypress — an unbounded querySelector over a hostile subtree
+    // turns ordinary arrow input into sustained main-thread stalls. The
+    // bounded lazy walk preserves first-in-document-order match semantics
+    // and simply finds no close button past the cap.
+    const CLOSE_BUTTON_SEARCH_BUDGET = 2000;
+    const CLOSE_BUTTON_SELECTOR =
+        '[data-dismiss], [aria-label*="close" i], [aria-label*="Close" i], ' +
+        'button[class*="close" i], .close-button, [data-testid*="close" i]';
+
     for (const selector of trapSelectors) {
         try {
             const trap = element.closest(selector);
             if (trap) {
-                // Find escape mechanism
-                const closeButton = trap.querySelector(
-                    '[data-dismiss], [aria-label*="close" i], [aria-label*="Close" i], ' +
-                        'button[class*="close" i], .close-button, [data-testid*="close" i]'
-                );
+                // Find escape mechanism — budget-bounded rather than raw
+                // querySelector over the trap's whole subtree.
+                let closeButton: Element | null = null;
+                const budget = { nodes: CLOSE_BUTTON_SEARCH_BUDGET };
+                walkElementsBounded(trap, budget, (node) => {
+                    if (node.matches?.(CLOSE_BUTTON_SELECTOR)) {
+                        closeButton = node;
+                        return false;
+                    }
+                    return undefined;
+                });
 
                 const escapeKey = (trap as HTMLElement).dataset.escapeKey || 'Escape';
 
@@ -693,6 +711,23 @@ export function ensureValidFocus(state: SpatialNavState): Element | null {
     return null;
 }
 
+/**
+ * Focus-verification success check. `getActiveElement` resolves through open
+ * shadow roots, so a plain equality check would misreport two legitimate
+ * outcomes: focus landing on the target itself, and focus delegated INTO the
+ * target's own shadow tree (delegatesFocus hosts) — both mean the target
+ * received focus in composed terms.
+ */
+function isFocusWithin(active: Element | null, element: Element): boolean {
+    if (!active) return false;
+    if (active === element) return true;
+    try {
+        return containsShadowAware(element, active);
+    } catch {
+        return false;
+    }
+}
+
 function applyFocus(element: Element, state: SpatialNavState): Element | null {
     if (!element) {
         return null;
@@ -733,8 +768,12 @@ function applyFocus(element: Element, state: SpatialNavState): Element | null {
         // Standard focus call
         focusWithFallback();
 
-        // Verify focus was accepted
-        if (document.activeElement !== htmlEl) {
+        // Verify focus was accepted. Verification must use the shadow-aware
+        // active-element resolution: for a candidate inside an open shadow
+        // root, document.activeElement is the HOST, never the target — raw
+        // comparison would report every successful shadow focus as failure
+        // (and needlessly mutate native shadow buttons with tabindex="-1").
+        if (!isFocusWithin(getActiveElement(), htmlEl)) {
             // Attempt to make it focusable if it's not
             if (!htmlEl.hasAttribute('tabindex')) {
                 debugLog(
@@ -746,7 +785,7 @@ function applyFocus(element: Element, state: SpatialNavState): Element | null {
             }
         }
 
-        if (document.activeElement === htmlEl) {
+        if (isFocusWithin(getActiveElement(), htmlEl)) {
             state.lastFocusedElement = htmlEl;
             return element;
         }
@@ -762,7 +801,7 @@ function applyFocus(element: Element, state: SpatialNavState): Element | null {
     // Usually it's better to NOT update state if focus didn't move,
     // but some apps manage focus manually on click/keydown.
     // For now, only update if it's actually active.
-    if (document.activeElement === htmlEl) {
+    if (isFocusWithin(getActiveElement(), htmlEl)) {
         state.lastFocusedElement = htmlEl;
         return element;
     }

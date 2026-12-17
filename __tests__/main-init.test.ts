@@ -158,6 +158,47 @@ describe('pageshow re-init debounce', () => {
 
         assert.equal(document.documentElement.getAttribute('data-spatnav-handler-id'), secondId);
     });
+    test('foreign stamp observed on pageshow permanently latches off repair rights', async () => {
+        // page-tamperable-installation-identity round-5 regression: the pageshow
+        // handler's foreign-stamp branch must route through the latch-aware
+        // guard — otherwise a world could observe the current installation's
+        // stamp there without ever latching, leaving mayRepairInstallation open
+        // to a later replay of its own recorded id.
+        initSpatialNavigation();
+        initSpatialNavigation();
+        const newestId = document.documentElement.getAttribute('data-spatnav-handler-id');
+        assert.ok(newestId);
+
+        const installation = await import('../utils/installation');
+        assert.equal(
+            installation.mayRepairInstallation(Number(newestId)),
+            true,
+            'sanity: newest install is repair-eligible before tampering'
+        );
+
+        // Page rewrites the stamp to a foreign id, then a genuine pageshow
+        // fires. The listener observes the foreign stamp — exactly once is
+        // enough to latch permanently.
+        document.documentElement.setAttribute('data-spatnav-handler-id', '99999999');
+        window.dispatchEvent(new window.Event('pageshow', { bubbles: false, cancelable: false }));
+
+        assert.equal(
+            installation.mayRepairInstallation(Number(newestId)),
+            false,
+            'one foreign-stamp observation on the pageshow path ends repair rights'
+        );
+
+        // Even restoring the world's own stamp must not restore them.
+        document.documentElement.setAttribute('data-spatnav-handler-id', String(newestId));
+        document.getElementById('spatnav-focus-host')?.remove();
+        window.dispatchEvent(new window.Event('pageshow', { bubbles: false, cancelable: false }));
+        assert.equal(
+            installation.mayRepairInstallation(Number(newestId)),
+            false,
+            'restoring the stamp never re-enables repair'
+        );
+    });
+
     test('missing handler stamp after a document swap is repaired by the newest same-world install', () => {
         initSpatialNavigation();
         initSpatialNavigation();

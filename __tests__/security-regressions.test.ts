@@ -874,3 +874,233 @@ describe('menu-submenu-detection-aggregate-walk-dos (round 4)', () => {
         );
     });
 });
+
+describe('trusted-click-cross-origin-frame-redirection-bypass (round 5)', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => {
+        removeBrowserBridge();
+        teardownDomEnv();
+    });
+
+    test('open shadow root containing an iframe suppresses the trusted click', () => {
+        // document.elementFromPoint retargets shadow content to the host —
+        // without composed resolution the host passes every frame check while
+        // the physical MotionEvent pierces into the shadow iframe.
+        const host = attachElement(
+            createElement({ tagName: 'div', rect: { x: 0, y: 0, width: 200, height: 100 } })
+        );
+        host.setAttribute('tabindex', '0');
+        host.setAttribute('role', 'button');
+        const shadow = host.attachShadow({ mode: 'open' });
+        const frame = document.createElement('iframe');
+        shadow.appendChild(frame);
+
+        // happy-dom has no layout or shadow hit-testing: the document-level
+        // hit is always the host (retargeting), and the shadow-level hit is
+        // the frame — exactly what real engines produce for this layout.
+        document.elementFromPoint = () => host;
+        (shadow as unknown as { elementFromPoint: (x: number, y: number) => Element }).elementFromPoint =
+            () => frame;
+
+        let hostClicks = 0;
+        host.click = () => hostClicks++;
+
+        setActiveElement(host);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const capture = installBrowserBridge();
+
+        handleKeyDown(
+            createKeyboardEvent({ key: 'Enter', timeStamp: 920 }),
+            createTestState([host], { handlerId: 1 })
+        );
+
+        assert.equal(capture.count, 0, 'shadow-contained frame must suppress the trusted click');
+        assert.equal(hostClicks, 1, 'untrusted fallback still activates the focused host');
+    });
+
+    test('open shadow root with only inert content keeps the trusted path', () => {
+        const host = attachElement(
+            createElement({ tagName: 'div', rect: { x: 0, y: 0, width: 200, height: 100 } })
+        );
+        host.setAttribute('tabindex', '0');
+        host.setAttribute('role', 'button');
+        const shadow = host.attachShadow({ mode: 'open' });
+        const inner = document.createElement('span');
+        shadow.appendChild(inner);
+
+        document.elementFromPoint = () => host;
+        (shadow as unknown as { elementFromPoint: (x: number, y: number) => Element }).elementFromPoint =
+            () => inner;
+
+        setActiveElement(host);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const capture = installBrowserBridge();
+
+        handleKeyDown(
+            createKeyboardEvent({ key: 'Enter', timeStamp: 921 }),
+            createTestState([host], { handlerId: 1 })
+        );
+
+        assert.equal(capture.count, 1, 'verifiably inert shadow content still earns the trusted click');
+    });
+
+    test('unverifiable shadow chain (missing hit-test API) fails closed', () => {
+        const host = attachElement(
+            createElement({ tagName: 'div', rect: { x: 0, y: 0, width: 200, height: 100 } })
+        );
+        host.setAttribute('tabindex', '0');
+        host.setAttribute('role', 'button');
+        // Open shadow root with NO elementFromPoint shim — the chain cannot be
+        // resolved, so the recipient is unproven.
+        host.attachShadow({ mode: 'open' });
+
+        document.elementFromPoint = () => host;
+
+        let hostClicks = 0;
+        host.click = () => hostClicks++;
+
+        setActiveElement(host);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const capture = installBrowserBridge();
+
+        handleKeyDown(
+            createKeyboardEvent({ key: 'Enter', timeStamp: 922 }),
+            createTestState([host], { handlerId: 1 })
+        );
+
+        assert.equal(capture.count, 0, 'unresolvable composed chains never receive trusted clicks');
+        assert.equal(hostClicks, 1, 'untrusted fallback preserved');
+    });
+
+    test('shadow-child swap during the prime is caught by composed revalidation', () => {
+        const host = attachElement(
+            createElement({ tagName: 'div', rect: { x: 0, y: 0, width: 200, height: 100 } })
+        );
+        host.setAttribute('tabindex', '0');
+        host.setAttribute('role', 'button');
+        const shadow = host.attachShadow({ mode: 'open' });
+        const innocent = document.createElement('span');
+        shadow.appendChild(innocent);
+
+        // The outer hit stays the host throughout — only strict COMPOSED
+        // identity catches the shadow-child substitution.
+        document.elementFromPoint = () => host;
+        let swapped = false;
+        (shadow as unknown as { elementFromPoint: (x: number, y: number) => Element }).elementFromPoint =
+            () => (swapped ? document.createElement('iframe') : innocent);
+        host.addEventListener('pointerover', () => {
+            swapped = true;
+        });
+
+        let hostClicks = 0;
+        host.click = () => hostClicks++;
+
+        setActiveElement(host);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const capture = installBrowserBridge();
+
+        handleKeyDown(
+            createKeyboardEvent({ key: 'Enter', timeStamp: 923 }),
+            createTestState([host], { handlerId: 1 })
+        );
+
+        assert.equal(swapped, true, 'sanity: prime fired');
+        assert.equal(capture.count, 0, 'composed substitution during prime suppresses the trusted click');
+    });
+});
+
+describe('menu-toggle root shadow escalation (round 5)', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => {
+        removeBrowserBridge();
+        teardownDomEnv();
+    });
+
+    function geometricHitTest(
+        elements: Array<{ el: HTMLElement; x: number; y: number; w: number; h: number }>
+    ) {
+        document.elementFromPoint = (px: number, py: number) => {
+            for (let i = elements.length - 1; i >= 0; i--) {
+                const r = elements[i]!;
+                if (px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h) return r.el;
+            }
+            return null;
+        };
+    }
+
+    test("interactive content in the toggle root's own shadow blocks escalation", () => {
+        const toggle = attachElement(
+            createElement({ tagName: 'div', rect: { x: 100, y: 100, width: 200, height: 60 } })
+        );
+        toggle.setAttribute('role', 'button');
+        toggle.setAttribute('aria-haspopup', 'true');
+        toggle.setAttribute('tabindex', '0');
+        const shadow = toggle.attachShadow({ mode: 'open' });
+        shadow.appendChild(document.createElement('button'));
+        const label = createElement({ tagName: 'span', rect: { x: 110, y: 110, width: 80, height: 20 } });
+        toggle.appendChild(label);
+
+        geometricHitTest([
+            { el: toggle, x: 100, y: 100, w: 200, h: 60 },
+            { el: label, x: 110, y: 110, w: 80, h: 20 },
+        ]);
+
+        setActiveElement(label);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const capture = installBrowserBridge();
+
+        handleKeyDown(
+            createKeyboardEvent({ key: 'Enter', timeStamp: 924 }),
+            createTestState([label], { handlerId: 1 })
+        );
+
+        assert.equal(capture.count, 1);
+        const msg = capture.messages[0] as { x: number; y: number };
+        // label center (150,120) scaled — NOT the toggle center (200,130).
+        assert.equal(msg.x, 300, 'toggle root shadow content must block escalation');
+        assert.equal(msg.y, 240);
+    });
+});
+
+describe('focus-trap-close-search-unbounded-walk (round 5)', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => teardownDomEnv());
+
+    test('close-button search inside a huge trap subtree is budget-bounded', async () => {
+        const trap = attachElement(
+            createElement({ tagName: 'div', rect: { x: 0, y: 0, width: 800, height: 600 } })
+        );
+        trap.setAttribute('role', 'dialog');
+        const inner = createElement({ tagName: 'button', rect: { x: 10, y: 10, width: 80, height: 30 } });
+        inner.setAttribute('tabindex', '0');
+        trap.appendChild(inner);
+        // Huge non-matching subtree — the old querySelector scanned all of it.
+        for (let i = 0; i < 20000; i++) {
+            trap.appendChild(document.createElement('div'));
+        }
+
+        const origMatches = Element.prototype.matches;
+        let inspections = 0;
+        Element.prototype.matches = function (this: Element, selector: string) {
+            inspections++;
+            return origMatches.call(this, selector);
+        } as typeof Element.prototype.matches;
+
+        try {
+            const { moveInDirection } = await import('../navigation/movement');
+            const state = createTestState([inner], {}, { focusTrapDetection: true });
+            state.currentIndex = 0;
+            setActiveElement(inner);
+            document.elementFromPoint = () => document.body;
+            moveInDirection({ axis: 'y', sign: 1, name: 'down' }, null, state);
+            assert.notEqual(state.currentTrap, null, 'sanity: trap detection actually ran');
+        } finally {
+            Element.prototype.matches = origMatches;
+        }
+
+        assert.ok(
+            inspections < 6000,
+            `trap close search must be budget-bounded; got ${inspections} inspections`
+        );
+    });
+});

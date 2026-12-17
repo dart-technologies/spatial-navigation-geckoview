@@ -30,7 +30,13 @@ import { HANDLER_ID_ATTR, isCurrentInstall } from '../utils/installation';
 import { markInternalAttributeMutation } from '../utils/observer';
 import { createLogger, debugLog } from '../utils/logger';
 import type { SpatialNavState } from '../core/state';
-import { clampToViewport, isFrameLikeElement, isHitWithinTarget, pickClickPoint } from './click_utils';
+import {
+    clampToViewport,
+    isFrameLikeElement,
+    isHitWithinTarget,
+    pickClickPoint,
+    resolveComposedHit,
+} from './click_utils';
 import { walkComposedElementsBounded } from '../utils/dom-walk';
 import { isMenuToggleElement, tryCloseOpenMenuToggle } from './menu_toggle';
 import type { BrowserRuntime } from '../globals';
@@ -516,8 +522,19 @@ function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handl
         // the target — that race is inherent to coordinate-based injection
         // across a process boundary and is documented in SECURITY.md. This
         // revalidation closes the entire SYNCHRONOUS window.
-        const reverifiedHit = document.elementFromPoint(x, y);
-        primeRevalidated = reverifiedHit !== null && reverifiedHit === picked.hit;
+        // Identity is compared at BOTH levels of the hit resolution: the
+        // document-tree hit (retargeted) and the deepest composed hit. Either
+        // level can be swapped independently by a prime handler — swapping
+        // shadow children keeps the outer host identical, and swapping light
+        // content keeps nothing meaningful — so both must be stable, and the
+        // composed chain must still be verifiably frame-free.
+        const reverified = resolveComposedHit(x, y);
+        primeRevalidated =
+            reverified.deepest !== null &&
+            reverified.deepest === picked.hit &&
+            reverified.outer === picked.outerHit &&
+            reverified.fullyResolved &&
+            !reverified.frameLikeInChain;
         if (!primeRevalidated) {
             log.warn(
                 'native click suppressed: target moved during hover/focus prime; using untrusted JS click'

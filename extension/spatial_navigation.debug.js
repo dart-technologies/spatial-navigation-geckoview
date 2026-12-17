@@ -1067,6 +1067,19 @@ var SpatialNavigation = (function (exports) {
      */
     function walkComposedElementsBounded(root, budget, visit) {
         const frames = [{ nextChild: root.firstElementChild }];
+        // The root's own shadow tree is part of what a click on it can hit —
+        // seed it alongside the light children. (For descendant-only proofs the
+        // root element itself is never visited, so without this its shadow
+        // content would be invisible to the walk.)
+        try {
+            const rootShadow = root.shadowRoot;
+            if (rootShadow && rootShadow.firstElementChild) {
+                frames.push({ nextChild: rootShadow.firstElementChild });
+            }
+        }
+        catch {
+            // Non-element roots (document fragments etc.) have no shadowRoot.
+        }
         while (frames.length > 0) {
             if (budget.nodes <= 0) {
                 warnThrottled(log$g, 'dom-scan-node-budget', 10000, 'DOM scan hit node budget; truncating');
@@ -5916,13 +5929,30 @@ body *:focus, body *:focus-visible {
             '.ReactModal__Content', // react-modal
             '.chakra-modal__content', // Chakra UI
         ];
+        // Close-button search budget. Trap containers are commonly dialog roots
+        // wrapping very large application subtrees, and detection runs on every
+        // boundary keypress — an unbounded querySelector over a hostile subtree
+        // turns ordinary arrow input into sustained main-thread stalls. The
+        // bounded lazy walk preserves first-in-document-order match semantics
+        // and simply finds no close button past the cap.
+        const CLOSE_BUTTON_SEARCH_BUDGET = 2000;
+        const CLOSE_BUTTON_SELECTOR = '[data-dismiss], [aria-label*="close" i], [aria-label*="Close" i], ' +
+            'button[class*="close" i], .close-button, [data-testid*="close" i]';
         for (const selector of trapSelectors) {
             try {
                 const trap = element.closest(selector);
                 if (trap) {
-                    // Find escape mechanism
-                    const closeButton = trap.querySelector('[data-dismiss], [aria-label*="close" i], [aria-label*="Close" i], ' +
-                        'button[class*="close" i], .close-button, [data-testid*="close" i]');
+                    // Find escape mechanism — budget-bounded rather than raw
+                    // querySelector over the trap's whole subtree.
+                    let closeButton = null;
+                    const budget = { nodes: CLOSE_BUTTON_SEARCH_BUDGET };
+                    walkElementsBounded(trap, budget, (node) => {
+                        if (node.matches?.(CLOSE_BUTTON_SELECTOR)) {
+                            closeButton = node;
+                            return false;
+                        }
+                        return undefined;
+                    });
                     const escapeKey = trap.dataset.escapeKey || 'Escape';
                     return {
                         trap,
@@ -6422,6 +6452,25 @@ body *:focus, body *:focus-visible {
         }
         return null;
     }
+    /**
+     * Focus-verification success check. `getActiveElement` resolves through open
+     * shadow roots, so a plain equality check would misreport two legitimate
+     * outcomes: focus landing on the target itself, and focus delegated INTO the
+     * target's own shadow tree (delegatesFocus hosts) — both mean the target
+     * received focus in composed terms.
+     */
+    function isFocusWithin(active, element) {
+        if (!active)
+            return false;
+        if (active === element)
+            return true;
+        try {
+            return containsShadowAware(element, active);
+        }
+        catch {
+            return false;
+        }
+    }
     function applyFocus(element, state) {
         if (!element) {
             return null;
@@ -6458,8 +6507,12 @@ body *:focus, body *:focus-visible {
             };
             // Standard focus call
             focusWithFallback();
-            // Verify focus was accepted
-            if (document.activeElement !== htmlEl) {
+            // Verify focus was accepted. Verification must use the shadow-aware
+            // active-element resolution: for a candidate inside an open shadow
+            // root, document.activeElement is the HOST, never the target — raw
+            // comparison would report every successful shadow focus as failure
+            // (and needlessly mutate native shadow buttons with tabindex="-1").
+            if (!isFocusWithin(getActiveElement(), htmlEl)) {
                 // Attempt to make it focusable if it's not
                 if (!htmlEl.hasAttribute('tabindex')) {
                     debugLog(log$8, `element not accepting focus, setting tabindex="-1": ${describeElement(htmlEl)}`);
@@ -6467,7 +6520,7 @@ body *:focus, body *:focus-visible {
                     focusWithFallback();
                 }
             }
-            if (document.activeElement === htmlEl) {
+            if (isFocusWithin(getActiveElement(), htmlEl)) {
                 state.lastFocusedElement = htmlEl;
                 return element;
             }
@@ -6480,7 +6533,7 @@ body *:focus, body *:focus-visible {
         // Usually it's better to NOT update state if focus didn't move,
         // but some apps manage focus manually on click/keydown.
         // For now, only update if it's actually active.
-        if (document.activeElement === htmlEl) {
+        if (isFocusWithin(getActiveElement(), htmlEl)) {
             state.lastFocusedElement = htmlEl;
             return element;
         }
@@ -6549,6 +6602,65 @@ body *:focus, body *:focus-visible {
         const tagName = el.tagName;
         return typeof tagName === 'string' && FRAME_LIKE_TAGS.has(tagName.toLowerCase());
     }
+    /** Cap on shadow-boundary crossings when resolving the composed recipient of a point. */
+    const MAX_COMPOSED_HIT_DEPTH = 16;
+    /**
+     * Resolve the composed recipient of a viewport point. `document.elementFromPoint`
+     * retargets shadow-included content to the host, but a native MotionEvent is
+     * physically delivered into the shadow tree — a host hit says nothing about
+     * what is really at the point, including cross-origin frames. Descend through
+     * open shadow roots with `ShadowRoot.elementFromPoint` (part of the
+     * DocumentOrShadowRoot mixin in real engines) until the deepest recipient is
+     * found, recording whether any level embeds a browsing context. Shadow roots
+     * whose hit-testing API is unavailable make the chain unverifiable.
+     */
+    function resolveComposedHit(x, y) {
+        let outer;
+        try {
+            outer = document.elementFromPoint(x, y);
+        }
+        catch {
+            outer = null;
+        }
+        if (!outer) {
+            return { outer: null, deepest: null, frameLikeInChain: false, fullyResolved: true };
+        }
+        let deepest = outer;
+        let frameLikeInChain = isFrameLikeElement(outer);
+        let fullyResolved = true;
+        let depth = 0;
+        for (; depth < MAX_COMPOSED_HIT_DEPTH; depth++) {
+            let shadow;
+            try {
+                shadow = deepest.shadowRoot ?? null;
+            }
+            catch {
+                shadow = null;
+            }
+            if (!shadow)
+                break;
+            const shadowHitTest = shadow.elementFromPoint;
+            if (typeof shadowHitTest !== 'function') {
+                fullyResolved = false;
+                break;
+            }
+            let inner;
+            try {
+                inner = shadowHitTest.call(shadow, x, y);
+            }
+            catch {
+                inner = null;
+            }
+            if (!inner || inner === deepest)
+                break;
+            deepest = inner;
+            if (isFrameLikeElement(inner))
+                frameLikeInChain = true;
+        }
+        if (depth >= MAX_COMPOSED_HIT_DEPTH)
+            fullyResolved = false;
+        return { outer, deepest, frameLikeInChain, fullyResolved };
+    }
     function isHitWithinTarget(hit, target) {
         if (!hit)
             return false;
@@ -6580,22 +6692,36 @@ body *:focus, body *:focus-visible {
             const clamped = clampToViewport(point.x, point.y);
             if (!Number.isFinite(clamped.x) || !Number.isFinite(clamped.y))
                 continue;
-            const hit = document.elementFromPoint(clamped.x, clamped.y);
-            // A frame-like hit is within-target by containment yet delivers the
-            // native event to a different principal — treat it as occluded and
-            // keep scanning for a point that provably hits same-document content.
-            if (isHitWithinTarget(hit, target) && !isFrameLikeElement(hit)) {
-                return { x: clamped.x, y: clamped.y, label: point.label, hit, withinTarget: true };
+            const composed = resolveComposedHit(clamped.x, clamped.y);
+            // A frame-like hit anywhere in the composed chain — light DOM or any
+            // open shadow level — delivers the native event to a different
+            // principal; unverifiable chains (missing hit-test API, pathological
+            // nesting) cannot be proven same-document either. Both are treated as
+            // occluded — keep scanning for a provably same-document point.
+            if (isHitWithinTarget(composed.outer, target) &&
+                composed.deepest !== null &&
+                composed.fullyResolved &&
+                !composed.frameLikeInChain) {
+                return {
+                    x: clamped.x,
+                    y: clamped.y,
+                    label: point.label,
+                    hit: composed.deepest,
+                    outerHit: composed.outer,
+                    withinTarget: true,
+                };
             }
         }
         const fallback = clampToViewport(centerPoint.x, centerPoint.y);
+        const fallbackHit = Number.isFinite(fallback.x) && Number.isFinite(fallback.y)
+            ? document.elementFromPoint(fallback.x, fallback.y)
+            : null;
         return {
             x: fallback.x,
             y: fallback.y,
             label: 'center',
-            hit: Number.isFinite(fallback.x) && Number.isFinite(fallback.y)
-                ? document.elementFromPoint(fallback.x, fallback.y)
-                : null,
+            hit: fallbackHit,
+            outerHit: fallbackHit,
             // Center fallback means every verified target point was occluded or
             // untestable. Callers must not spend a trusted native click there.
             withinTarget: false,
@@ -7458,8 +7584,19 @@ body *:focus, body *:focus-visible {
             // the target — that race is inherent to coordinate-based injection
             // across a process boundary and is documented in SECURITY.md. This
             // revalidation closes the entire SYNCHRONOUS window.
-            const reverifiedHit = document.elementFromPoint(x, y);
-            primeRevalidated = reverifiedHit !== null && reverifiedHit === picked.hit;
+            // Identity is compared at BOTH levels of the hit resolution: the
+            // document-tree hit (retargeted) and the deepest composed hit. Either
+            // level can be swapped independently by a prime handler — swapping
+            // shadow children keeps the outer host identical, and swapping light
+            // content keeps nothing meaningful — so both must be stable, and the
+            // composed chain must still be verifiably frame-free.
+            const reverified = resolveComposedHit(x, y);
+            primeRevalidated =
+                reverified.deepest !== null &&
+                    reverified.deepest === picked.hit &&
+                    reverified.outer === picked.outerHit &&
+                    reverified.fullyResolved &&
+                    !reverified.frameLikeInChain;
             if (!primeRevalidated) {
                 log$6.warn('native click suppressed: target moved during hover/focus prime; using untrusted JS click');
             }
@@ -9560,8 +9697,15 @@ body *:focus, body *:focus-visible {
             if (!mayRepairInstallation(installedHandlerId))
                 return;
             const stampedHandlerId = document.documentElement.getAttribute(HANDLER_ID_ATTR);
-            if (stampedHandlerId !== null && stampedHandlerId !== String(installedHandlerId))
+            if (stampedHandlerId !== null && stampedHandlerId !== String(installedHandlerId)) {
+                // A foreign stamp observation must pass through the latch-aware
+                // guard even on the repair path — otherwise a stale world can
+                // observe the current installation's stamp here without ever
+                // latching, and a later replay of its own recorded id would pass
+                // mayRepairInstallation on the next genuine pageshow.
+                isCurrentInstall(installedHandlerId);
                 return;
+            }
             const now = Date.now();
             if (now - lastPageshowTime < PAGESHOW_DEBOUNCE_MS) {
                 debugLog(log, 'pageshow debounced');

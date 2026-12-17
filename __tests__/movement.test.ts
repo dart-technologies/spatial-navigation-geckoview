@@ -1123,3 +1123,50 @@ describe('moveInDirection: precomputed directional cache', () => {
         assert.equal(document.activeElement, second);
     });
 });
+
+// ---------------------------------------------------------------------------
+// shadow-focus-apply-verification-mismatch (muse round 4 regression)
+// ---------------------------------------------------------------------------
+
+describe('shadow focus verification', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => teardownDomEnv());
+
+    test('successful shadow-DOM focus is not misreported as failure', () => {
+        // A candidate inside an open shadow root: document.activeElement is the
+        // HOST, never the target. Verification through the raw document property
+        // reported every successful shadow focus as failure — spurious retries,
+        // skipped targets, and boundary focusExit mis-fires.
+        const host = attachElement(
+            createElement({ tagName: 'div', rect: { x: 0, y: 0, width: 100, height: 30 } })
+        );
+        const shadow = host.attachShadow({ mode: 'open' });
+        const inner = document.createElement('button');
+        inner.setAttribute('tabindex', '0');
+        shadow.appendChild(inner);
+
+        setActiveElement(null);
+        const state = createTestState([inner], { lastFocusedElement: inner });
+
+        const recovered = ensureValidFocus(state);
+        assert.equal(recovered, inner, 'shadow focus recovery must succeed');
+        assert.equal(shadow.activeElement, inner, 'sanity: focus physically moved');
+    });
+
+    test('shadow focus does not get mutated with tabindex=-1 when already focusable', () => {
+        const host = attachElement(
+            createElement({ tagName: 'div', rect: { x: 0, y: 0, width: 100, height: 30 } })
+        );
+        const shadow = host.attachShadow({ mode: 'open' });
+        const inner = document.createElement('button');
+        shadow.appendChild(inner);
+        // Native shadow button: no tabindex attribute at all. The failed
+        // verification used to add tabindex="-1" during the futile retry.
+        setActiveElement(null);
+        const state = createTestState([inner], { lastFocusedElement: inner });
+
+        const recovered = ensureValidFocus(state);
+        assert.equal(recovered, inner);
+        assert.equal(inner.hasAttribute('tabindex'), false, 'no needless tabindex mutation on success');
+    });
+});

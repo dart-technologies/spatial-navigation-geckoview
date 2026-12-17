@@ -86,6 +86,18 @@ export function walkComposedElementsBounded(
         nextChild: Element | null;
     }
     const frames: Frame[] = [{ nextChild: root.firstElementChild }];
+    // The root's own shadow tree is part of what a click on it can hit —
+    // seed it alongside the light children. (For descendant-only proofs the
+    // root element itself is never visited, so without this its shadow
+    // content would be invisible to the walk.)
+    try {
+        const rootShadow = (root as HTMLElement).shadowRoot;
+        if (rootShadow && rootShadow.firstElementChild) {
+            frames.push({ nextChild: rootShadow.firstElementChild });
+        }
+    } catch {
+        // Non-element roots (document fragments etc.) have no shadowRoot.
+    }
     while (frames.length > 0) {
         if (budget.nodes <= 0) {
             warnThrottled(log, 'dom-scan-node-budget', 10_000, 'DOM scan hit node budget; truncating');

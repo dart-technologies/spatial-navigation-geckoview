@@ -718,7 +718,15 @@ export function initSpatialNavigation(): void {
         // in SECURITY.md).
         if (!mayRepairInstallation(installedHandlerId)) return;
         const stampedHandlerId = document.documentElement.getAttribute(HANDLER_ID_ATTR);
-        if (stampedHandlerId !== null && stampedHandlerId !== String(installedHandlerId)) return;
+        if (stampedHandlerId !== null && stampedHandlerId !== String(installedHandlerId)) {
+            // A foreign stamp observation must pass through the latch-aware
+            // guard even on the repair path — otherwise a stale world can
+            // observe the current installation's stamp here without ever
+            // latching, and a later replay of its own recorded id would pass
+            // mayRepairInstallation on the next genuine pageshow.
+            isCurrentInstall(installedHandlerId);
+            return;
+        }
         const now = Date.now();
         if (now - lastPageshowTime < PAGESHOW_DEBOUNCE_MS) {
             debugLog(log, 'pageshow debounced');

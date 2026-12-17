@@ -36,6 +36,76 @@ export function isFrameLikeElement(el: Element | null | undefined): boolean {
     return typeof tagName === 'string' && FRAME_LIKE_TAGS.has(tagName.toLowerCase());
 }
 
+/** Cap on shadow-boundary crossings when resolving the composed recipient of a point. */
+const MAX_COMPOSED_HIT_DEPTH = 16;
+
+export interface ComposedHitResolution {
+    /** Hit in the document tree — retargeted to the outermost shadow host. */
+    outer: Element | null;
+    /** Deepest hit resolved by descending OPEN shadow roots — the physical recipient. */
+    deepest: Element | null;
+    /** True when any element along the composed chain embeds a browsing context. */
+    frameLikeInChain: boolean;
+    /**
+     * False when the chain could not be fully resolved (shadow hit-testing API
+     * missing, or pathologically deep nesting). Unresolved chains are
+     * unverifiable and must not receive trusted clicks. CLOSED shadow roots
+     * are undetectable platform-wide — see SECURITY.md for that residual.
+     */
+    fullyResolved: boolean;
+}
+
+/**
+ * Resolve the composed recipient of a viewport point. `document.elementFromPoint`
+ * retargets shadow-included content to the host, but a native MotionEvent is
+ * physically delivered into the shadow tree — a host hit says nothing about
+ * what is really at the point, including cross-origin frames. Descend through
+ * open shadow roots with `ShadowRoot.elementFromPoint` (part of the
+ * DocumentOrShadowRoot mixin in real engines) until the deepest recipient is
+ * found, recording whether any level embeds a browsing context. Shadow roots
+ * whose hit-testing API is unavailable make the chain unverifiable.
+ */
+export function resolveComposedHit(x: number, y: number): ComposedHitResolution {
+    let outer: Element | null;
+    try {
+        outer = document.elementFromPoint(x, y);
+    } catch {
+        outer = null;
+    }
+    if (!outer) {
+        return { outer: null, deepest: null, frameLikeInChain: false, fullyResolved: true };
+    }
+    let deepest: Element = outer;
+    let frameLikeInChain = isFrameLikeElement(outer);
+    let fullyResolved = true;
+    let depth = 0;
+    for (; depth < MAX_COMPOSED_HIT_DEPTH; depth++) {
+        let shadow: ShadowRoot | null;
+        try {
+            shadow = (deepest as HTMLElement).shadowRoot ?? null;
+        } catch {
+            shadow = null;
+        }
+        if (!shadow) break;
+        const shadowHitTest = (shadow as ShadowRoot & { elementFromPoint?: unknown }).elementFromPoint;
+        if (typeof shadowHitTest !== 'function') {
+            fullyResolved = false;
+            break;
+        }
+        let inner: Element | null;
+        try {
+            inner = (shadowHitTest as (x: number, y: number) => Element | null).call(shadow, x, y);
+        } catch {
+            inner = null;
+        }
+        if (!inner || inner === deepest) break;
+        deepest = inner;
+        if (isFrameLikeElement(inner)) frameLikeInChain = true;
+    }
+    if (depth >= MAX_COMPOSED_HIT_DEPTH) fullyResolved = false;
+    return { outer, deepest, frameLikeInChain, fullyResolved };
+}
+
 export function isHitWithinTarget(hit: Element | null, target: Element): boolean {
     if (!hit) return false;
     if (hit === target) return true;
@@ -50,7 +120,10 @@ export function pickClickPoint(target: Element): {
     x: number;
     y: number;
     label: string;
+    /** Deepest composed hit at the chosen point — the physical recipient. */
     hit: Element | null;
+    /** Document-tree hit at the chosen point (retargeted); identity-compared at revalidation. */
+    outerHit: Element | null;
     /** True only when the chosen viewport point hit the target or its descendant. */
     withinTarget: boolean;
 } {
@@ -73,24 +146,40 @@ export function pickClickPoint(target: Element): {
     for (const point of points) {
         const clamped = clampToViewport(point.x, point.y);
         if (!Number.isFinite(clamped.x) || !Number.isFinite(clamped.y)) continue;
-        const hit = document.elementFromPoint(clamped.x, clamped.y);
-        // A frame-like hit is within-target by containment yet delivers the
-        // native event to a different principal — treat it as occluded and
-        // keep scanning for a point that provably hits same-document content.
-        if (isHitWithinTarget(hit, target) && !isFrameLikeElement(hit)) {
-            return { x: clamped.x, y: clamped.y, label: point.label, hit, withinTarget: true };
+        const composed = resolveComposedHit(clamped.x, clamped.y);
+        // A frame-like hit anywhere in the composed chain — light DOM or any
+        // open shadow level — delivers the native event to a different
+        // principal; unverifiable chains (missing hit-test API, pathological
+        // nesting) cannot be proven same-document either. Both are treated as
+        // occluded — keep scanning for a provably same-document point.
+        if (
+            isHitWithinTarget(composed.outer, target) &&
+            composed.deepest !== null &&
+            composed.fullyResolved &&
+            !composed.frameLikeInChain
+        ) {
+            return {
+                x: clamped.x,
+                y: clamped.y,
+                label: point.label,
+                hit: composed.deepest,
+                outerHit: composed.outer,
+                withinTarget: true,
+            };
         }
     }
 
     const fallback = clampToViewport(centerPoint.x, centerPoint.y);
+    const fallbackHit =
+        Number.isFinite(fallback.x) && Number.isFinite(fallback.y)
+            ? document.elementFromPoint(fallback.x, fallback.y)
+            : null;
     return {
         x: fallback.x,
         y: fallback.y,
         label: 'center',
-        hit:
-            Number.isFinite(fallback.x) && Number.isFinite(fallback.y)
-                ? document.elementFromPoint(fallback.x, fallback.y)
-                : null,
+        hit: fallbackHit,
+        outerHit: fallbackHit,
         // Center fallback means every verified target point was occluded or
         // untestable. Callers must not spend a trusted native click there.
         withinTarget: false,
