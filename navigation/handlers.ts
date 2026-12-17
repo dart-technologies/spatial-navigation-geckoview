@@ -31,6 +31,7 @@ import { markInternalAttributeMutation } from '../utils/observer';
 import { createLogger, debugLog } from '../utils/logger';
 import type { SpatialNavState } from '../core/state';
 import { clampToViewport, isHitWithinTarget, pickClickPoint } from './click_utils';
+import { walkElementsBounded } from '../utils/dom-walk';
 import { isMenuToggleElement, tryCloseOpenMenuToggle } from './menu_toggle';
 import type { BrowserRuntime } from '../globals';
 import type { SimulateClickMessage } from '../messaging/types';
@@ -286,6 +287,44 @@ function isEditableElement(element: Element): boolean {
     );
 }
 
+/**
+ * Independently-interactive elements that must not exist inside a menu toggle
+ * for activation escalation to be safe. Approximates the focusable/interactive
+ * set conservatively — when in doubt, escalation is refused and the click
+ * simply bubbles to the toggle's own handlers from the focused element.
+ */
+const INTERACTIVE_DESCENDANT_SELECTOR =
+    'a[href], button, input, select, textarea, summary, [contenteditable], [tabindex], [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="option"], [role="switch"], [role="checkbox"], [role="radio"]';
+
+/**
+ * Decide whether activation may escalate from the focused element to an
+ * ancestor menu toggle. HTML/ARIA nesting validity cannot be relied on for a
+ * hostile/script-built DOM: createElement/appendChild bypasses parser rules,
+ * and role=button containers validly nest arbitrary content. If any
+ * independently interactive element exists inside the toggle other than the
+ * focused element itself — whether a sibling control or an interactive
+ * wrapper between the focused element and the toggle — a click point derived
+ * from the toggle's rect could resolve onto that element instead of the
+ * control the user focused. The walk is budget-bounded; hitting the budget
+ * fails closed (no escalation), which is always safe because activation of
+ * the focused element still bubbles through the toggle's handlers.
+ */
+function isSafeToggleEscalation(toggle: Element, focused: Element): boolean {
+    let safe = true;
+    const budget = { nodes: 1000 };
+    walkElementsBounded(toggle, budget, (el) => {
+        if (el !== focused && el.matches?.(INTERACTIVE_DESCENDANT_SELECTOR)) {
+            safe = false;
+            return false;
+        }
+        return undefined;
+    });
+    // An incomplete scan cannot prove the subtree is free of independent
+    // controls, so budget exhaustion fails closed like a positive match.
+    if (budget.nodes <= 0) return false;
+    return safe;
+}
+
 function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handlerId: number): void {
     const activeElement = getActiveElement();
     if (!activeElement) return;
@@ -310,23 +349,27 @@ function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handl
     });
 
     // Prefer the nearest menu-toggle element; many nav menus attach handlers
-    // to the toggle. Escalation is restricted to ancestors that are themselves
-    // SEMANTIC interactive toggles: per HTML/ARIA, interactive content cannot
-    // validly nest inside links/buttons/interactive roles, so their subtree
-    // cannot contain an independent sibling control that a center-derived
-    // click point could redirect onto. A plain wrapper carrying
-    // aria-haspopup/aria-expanded on a large container CAN validly contain
-    // many interactive descendants — escalating to it derived click
-    // coordinates from the wrapper's rect, so a user pressing Enter on one
-    // link could activate a different sibling control instead. Those cases
-    // activate the actually-focused element; click events still bubble to
-    // the wrapper's own handlers.
+    // to the toggle. Escalation is restricted two ways because the DOM is
+    // hostile: the ancestor must itself be a semantic interactive toggle AND
+    // its subtree must be free of independent interactive descendants.
+    // HTML/ARIA nesting validity cannot be relied on — script-built DOM
+    // bypasses parser rules, and role=button containers validly nest
+    // anything — so isSafeToggleEscalation verifies empirically that no
+    // sibling control exists for a center-derived click point to redirect
+    // onto. A plain wrapper carrying aria-haspopup/aria-expanded on a large
+    // container likewise fails escalation. Those cases activate the
+    // actually-focused element; click events still bubble to the toggle's
+    // own handlers, preserving menu behavior.
     const INTERACTIVE_TOGGLE_SELECTOR =
         'a, button, summary, input, select, [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="option"], [role="switch"], [role="checkbox"], [role="radio"]';
     let actionElement: Element = activeElement;
     try {
         const menuToggle = (activeElement as HTMLElement).closest?.('[aria-haspopup], [aria-expanded]');
-        if (menuToggle && menuToggle.matches?.(INTERACTIVE_TOGGLE_SELECTOR)) {
+        if (
+            menuToggle &&
+            menuToggle.matches?.(INTERACTIVE_TOGGLE_SELECTOR) &&
+            (menuToggle === activeElement || isSafeToggleEscalation(menuToggle, activeElement))
+        ) {
             actionElement = menuToggle;
         }
     } catch {
@@ -425,11 +468,20 @@ function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handl
         // those coordinates now hit an attacker-chosen element — a
         // deterministic target substitution, not merely an IPC-in-flight
         // race. Re-hit-test the SAME point after the last page-visible
-        // side effect and refuse to spend the trusted click if the hit no
-        // longer belongs to the target. Nothing after this check may touch
-        // page-visible DOM state before sendMessage.
+        // side effect and refuse to spend the trusted click unless the hit
+        // is EXACTLY the pre-prime hit element. Strict identity — not
+        // within-target containment — because a prime handler could insert
+        // or move an interactive child of clickTarget over the point, and
+        // containment would accept the planted substitute. Nothing after
+        // this check may touch page-visible DOM state before sendMessage.
+        //
+        // Residual: the MotionEvent is injected asynchronously after IPC,
+        // so microtask/timer-deferred rearrangement can still substitute
+        // the target — that race is inherent to coordinate-based injection
+        // across a process boundary and is documented in SECURITY.md. This
+        // revalidation closes the entire SYNCHRONOUS window.
         const reverifiedHit = document.elementFromPoint(x, y);
-        primeRevalidated = isHitWithinTarget(reverifiedHit, clickTarget);
+        primeRevalidated = reverifiedHit !== null && reverifiedHit === picked.hit;
         if (!primeRevalidated) {
             log.warn(
                 'native click suppressed: target moved during hover/focus prime; using untrusted JS click'
@@ -798,8 +850,14 @@ export function attachScrollListener(state: SpatialNavState): void {
  */
 export function attachHandlers(state: SpatialNavState): void {
     // Bump the handler counter on the DOM (shared across isolated worlds).
+    // The attribute is page-writable, so the parse must be validated: garbage
+    // text makes parseInt return NaN, and a NaN handler id is falsy — which
+    // would neuter the stale-world guard in isCurrentInstall for every world
+    // injected after the tampering. Out-of-range values are treated as zero.
     const counterAttr = document.documentElement.getAttribute(HANDLER_COUNTER_ATTR);
-    const existingCounter = parseInt(counterAttr || '0', 10);
+    const parsedCounter = parseInt(counterAttr || '0', 10);
+    const existingCounter =
+        Number.isFinite(parsedCounter) && parsedCounter >= 0 && parsedCounter < 1_000_000 ? parsedCounter : 0;
     const newCounter = existingCounter + 1;
     document.documentElement.setAttribute(HANDLER_COUNTER_ATTR, String(newCounter));
 

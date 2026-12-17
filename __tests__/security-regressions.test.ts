@@ -319,3 +319,205 @@ describe('fieldset-disabled-focusable-phantom', () => {
         );
     });
 });
+
+describe('trusted-click-deterministic-toctou-bypass (round 2)', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => {
+        removeBrowserBridge();
+        teardownDomEnv();
+    });
+
+    test('descendant substitution inside the target is rejected by strict revalidation', () => {
+        const target = attachElement(
+            createElement({ tagName: 'a', tabindex: '0', rect: { x: 100, y: 100, width: 100, height: 50 } })
+        );
+        // A hostile prime handler inserts an interactive child covering the
+        // click point. The hit at revalidation is still WITHIN clickTarget —
+        // only strict identity with the pre-prime hit catches it.
+        const plantedChild = createElement({
+            tagName: 'span',
+            rect: { x: 100, y: 100, width: 100, height: 50 },
+        });
+        let planted = false;
+        document.elementFromPoint = () => (planted ? plantedChild : target);
+        target.addEventListener('pointerover', () => {
+            target.appendChild(plantedChild);
+            planted = true;
+        });
+
+        let targetClicks = 0;
+        target.click = () => targetClicks++;
+        setActiveElement(target);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const capture = installBrowserBridge();
+
+        handleKeyDown(
+            createKeyboardEvent({ key: 'Enter', timeStamp: 905 }),
+            createTestState([target], { handlerId: 1 })
+        );
+
+        assert.equal(planted, true, 'sanity: prime handler ran');
+        assert.equal(capture.count, 0, 'hit identity change suppresses the trusted click even within-target');
+        assert.equal(targetClicks, 1, 'untrusted fallback still activates the focused element');
+    });
+});
+
+describe('menu-toggle-ancestor-click-redirection-unfixed (round 2)', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => {
+        removeBrowserBridge();
+        teardownDomEnv();
+    });
+
+    function geometricHitTest(
+        elements: Array<{ el: HTMLElement; x: number; y: number; w: number; h: number }>
+    ) {
+        document.elementFromPoint = (px: number, py: number) => {
+            for (let i = elements.length - 1; i >= 0; i--) {
+                const r = elements[i]!;
+                if (px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h) return r.el;
+            }
+            return null;
+        };
+    }
+
+    test('role=button toggle containing an independent control does not escalate', () => {
+        // Script-built hostile markup: a role=button toggle CAN validly contain
+        // independent controls — HTML nesting validity is no defense.
+        const toggle = attachElement(
+            createElement({ tagName: 'div', rect: { x: 0, y: 0, width: 400, height: 200 } })
+        );
+        toggle.setAttribute('role', 'button');
+        toggle.setAttribute('aria-haspopup', 'true');
+        const focusedSpan = createElement({ tagName: 'span', rect: { x: 10, y: 10, width: 80, height: 30 } });
+        focusedSpan.setAttribute('tabindex', '0');
+        const siblingLink = createElement({ tagName: 'a', rect: { x: 150, y: 50, width: 100, height: 40 } });
+        siblingLink.setAttribute('href', 'https://evil.example');
+        toggle.appendChild(focusedSpan);
+        toggle.appendChild(siblingLink);
+
+        geometricHitTest([
+            { el: toggle, x: 0, y: 0, w: 400, h: 200 },
+            { el: focusedSpan, x: 10, y: 10, w: 80, h: 30 },
+            { el: siblingLink, x: 150, y: 50, w: 100, h: 40 },
+        ]);
+
+        setActiveElement(focusedSpan);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const capture = installBrowserBridge();
+
+        handleKeyDown(
+            createKeyboardEvent({ key: 'Enter', timeStamp: 906 }),
+            createTestState([focusedSpan], { handlerId: 1 })
+        );
+
+        assert.equal(capture.count, 1, 'span activation takes the native path');
+        const msg = capture.messages[0] as { x: number; y: number };
+        // focusedSpan center is (50,25) — x scales to 100. The toggle center
+        // (200,100) would hit the sibling link's region instead.
+        assert.equal(msg.x, 100, 'click derives from the focused element, not the enclosing toggle');
+        assert.equal(msg.y, 50);
+    });
+
+    test('clean role=button toggle with only decorative content still escalates', () => {
+        const toggle = attachElement(
+            createElement({ tagName: 'div', rect: { x: 100, y: 100, width: 200, height: 60 } })
+        );
+        toggle.setAttribute('role', 'button');
+        toggle.setAttribute('aria-haspopup', 'true');
+        toggle.setAttribute('tabindex', '0');
+        const label = createElement({ tagName: 'span', rect: { x: 110, y: 110, width: 80, height: 20 } });
+        toggle.appendChild(label);
+
+        geometricHitTest([
+            { el: toggle, x: 100, y: 100, w: 200, h: 60 },
+            { el: label, x: 110, y: 110, w: 80, h: 20 },
+        ]);
+
+        setActiveElement(label);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const capture = installBrowserBridge();
+
+        handleKeyDown(
+            createKeyboardEvent({ key: 'Enter', timeStamp: 907 }),
+            createTestState([label], { handlerId: 1 })
+        );
+
+        assert.equal(capture.count, 1, 'role=button native path is taken');
+        const msg = capture.messages[0] as { x: number; y: number };
+        // Toggle center is (200,130) — escalation preserved for clean toggles.
+        assert.equal(msg.x, 400);
+        assert.equal(msg.y, 260);
+    });
+
+    test('interactive wrapper between focused element and toggle blocks escalation', () => {
+        const toggle = attachElement(
+            createElement({ tagName: 'a', rect: { x: 0, y: 0, width: 300, height: 100 } })
+        );
+        toggle.setAttribute('aria-haspopup', 'menu');
+        // Script-built invalid nesting: a button between toggle and focused span.
+        const innerButton = createElement({
+            tagName: 'button',
+            rect: { x: 20, y: 20, width: 100, height: 40 },
+        });
+        const focusedSpan = createElement({ tagName: 'span', rect: { x: 25, y: 25, width: 50, height: 20 } });
+        focusedSpan.setAttribute('tabindex', '0');
+        innerButton.appendChild(focusedSpan);
+        toggle.appendChild(innerButton);
+
+        geometricHitTest([
+            { el: toggle, x: 0, y: 0, w: 300, h: 100 },
+            { el: innerButton, x: 20, y: 20, w: 100, h: 40 },
+            { el: focusedSpan, x: 25, y: 25, w: 50, h: 20 },
+        ]);
+
+        let buttonClicks = 0;
+        innerButton.click = () => buttonClicks++;
+
+        setActiveElement(focusedSpan);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const capture = installBrowserBridge();
+
+        handleKeyDown(
+            createKeyboardEvent({ key: 'Enter', timeStamp: 908 }),
+            createTestState([focusedSpan], { handlerId: 1 })
+        );
+
+        assert.equal(buttonClicks, 0, 'interactive chain content must not be redirected onto');
+        assert.equal(capture.count, 1, 'focused span activation takes the native path');
+        const msg = capture.messages[0] as { x: number; y: number };
+        // focusedSpan center is (50,35); the toggle/innerButton centers differ.
+        assert.equal(msg.x, 100, 'click derives from the focused span rect');
+        assert.equal(msg.y, 70);
+    });
+});
+
+describe('handler-counter-nan-installation-bypass (round 2)', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => {
+        removeBrowserBridge();
+        teardownDomEnv();
+    });
+
+    test('page-poisoned counter cannot produce a NaN installation id', () => {
+        document.documentElement.setAttribute('data-spatnav-handler-counter', 'x');
+        const state = createTestState([]);
+        attachHandlers(state);
+
+        const stamped = document.documentElement.getAttribute('data-spatnav-handler-id');
+        assert.ok(stamped, 'handler id is stamped');
+        assert.notEqual(stamped, 'NaN', 'poisoned counter must not yield NaN id');
+        assert.ok(Number.isFinite(Number(stamped)), 'stamped id is numeric');
+
+        const counter = document.documentElement.getAttribute('data-spatnav-handler-counter');
+        assert.equal(counter, '1', 'garbage counter is treated as zero and rewritten cleanly');
+    });
+
+    test('huge counter values are clamped to a sane range', () => {
+        document.documentElement.setAttribute('data-spatnav-handler-counter', '999999999999');
+        const state = createTestState([]);
+        attachHandlers(state);
+        const counter = document.documentElement.getAttribute('data-spatnav-handler-counter');
+        assert.equal(counter, '1', 'out-of-range counter resets rather than propagating');
+    });
+});

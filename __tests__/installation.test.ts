@@ -67,3 +67,41 @@ describe('isCurrentInstall', () => {
         assert.equal(isCurrentInstall(3), true, 'no observed history after reset');
     });
 });
+
+describe('isCurrentInstall supersession latch', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => teardownDomEnv());
+
+    test('observing a foreign stamp permanently supersedes the world', () => {
+        document.documentElement.setAttribute(HANDLER_ID_ATTR, '5');
+        assert.equal(isCurrentInstall(5), true, 'sanity: active world');
+        assert.equal(isCurrentInstall(7), false, 'foreign world is inert');
+        // Replay attack: page rewrites the stamp back to the superseded id.
+        document.documentElement.setAttribute(HANDLER_ID_ATTR, '7');
+        assert.equal(isCurrentInstall(7), false, 'superseded world never revives via stamp replay');
+    });
+
+    test('active world re-matching its own stamp never latches', () => {
+        document.documentElement.setAttribute(HANDLER_ID_ATTR, '5');
+        assert.equal(isCurrentInstall(5), true);
+        assert.equal(isCurrentInstall(5), true, 'repeated reads do not supersede the active world');
+    });
+});
+
+describe('isCurrentInstall malformed-id handling', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => teardownDomEnv());
+
+    test('NaN handler id fails closed rather than always-current', () => {
+        document.documentElement.setAttribute(HANDLER_ID_ATTR, 'NaN');
+        assert.equal(isCurrentInstall(NaN), false, 'NaN must not match even a NaN stamp');
+        document.documentElement.removeAttribute(HANDLER_ID_ATTR);
+        // Never-observed + absent stamp: NaN still fails closed (no library-mode bypass).
+        assert.equal(isCurrentInstall(NaN), false);
+    });
+
+    test('Infinity handler id fails closed', () => {
+        document.documentElement.setAttribute(HANDLER_ID_ATTR, 'Infinity');
+        assert.equal(isCurrentInstall(Infinity), false);
+    });
+});

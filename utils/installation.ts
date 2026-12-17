@@ -24,23 +24,55 @@ export const HANDLER_ID_ATTR = 'data-spatnav-handler-id';
  */
 let stampEverObserved = false;
 
+/**
+ * Permanent supersession latch, keyed per installation id. The stamp is
+ * page-readable, so a hostile page can record an active id and REWRITE it
+ * later — selectively reviving the stale world it belongs to (exact match
+ * passes) while the current world goes inert. Once an id has been observed
+ * as superseded — a stamp belonging to a DIFFERENT installation was present
+ * — that id must never become current again no matter what the page writes
+ * into the DOM afterwards. Legitimate re-stamping always uses the world's
+ * OWN id (see the pageshow repair path in main.ts), so the latch never
+ * engages for the active installation. The latch is keyed rather than
+ * module-global because same-world re-injection shares this module between
+ * the stale and current installations: the stale one's supersession must
+ * not brick the current one.
+ */
+const supersededIds = new Set<number>();
+
 /** Reset installation memory. Test-only: production worlds never re-stamp history. */
 export function resetInstallationMemoryForTests(): void {
     stampEverObserved = false;
+    supersededIds.clear();
 }
 
 /** Returns true when `handlerId` is still the active DOM-stamped installation. */
 export function isCurrentInstall(handlerId: number): boolean {
-    // Zero means the state never participated in stamped content-script
+    // Exactly-zero means the state never participated in stamped content-script
     // installation (unit tests and non-extension library consumers). Such users
     // have no stale isolated-world duplicate to guard against, so observers stay
-    // active rather than self-disconnecting before `attachHandlers()` runs.
-    if (!handlerId) return true;
+    // active rather than self-disconnecting before `attachHandlers()` runs. The
+    // comparison is deliberately not a falsy check: a malformed id (NaN) must
+    // fail closed through the stamp comparison below, never bypass it.
+    if (handlerId === 0) return true;
+    // Non-finite ids are never legitimately generated (the counter parse is
+    // validated in attachHandlers), so one can only arrive through corruption.
+    // Fail closed unconditionally: a NaN id must never match even a "NaN"
+    // stamp, or the falsy-bypass class of bug returns through the back door.
+    if (!Number.isFinite(handlerId)) return false;
+    if (supersededIds.has(handlerId)) return false;
     try {
         const stamped = document.documentElement.getAttribute(HANDLER_ID_ATTR);
         if (stamped !== null) {
             stampEverObserved = true;
-            return String(handlerId) === stamped;
+            if (stamped !== String(handlerId)) {
+                // Another installation owns the document. Latch it: the page
+                // can rewrite the stamp at will, so a transient mismatch must
+                // never be reversible by stamp replay.
+                supersededIds.add(handlerId);
+                return false;
+            }
+            return true;
         }
         // Absent stamp. Library consumers and most unit fixtures never stamp
         // an installation, so an absent stamp with no observed history means
