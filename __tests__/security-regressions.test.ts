@@ -1699,3 +1699,112 @@ describe('round-13 remediations', () => {
         }
     });
 });
+
+describe('round-14 remediations', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => teardownDomEnv());
+
+    test('R13-01: quoted-paren combinator smuggling rejected end-to-end', async () => {
+        const { validateUserConfig } = await import('../core/config');
+        const evasions = [
+            ':is(div[title=")"] span)', // muse-verified live in Chromium
+            ':not([data-x=")"] div)',
+            ':where([a=")"] > span)',
+            ':is([a=")"] div>div>div>span)', // exact exploit vector
+        ];
+        for (const sel of evasions) {
+            const dirty = validateUserConfig({ iframeSupport: { enabled: true, selector: sel } });
+            assert.equal(dirty.iframeSupport?.selector, undefined, `must reject: ${sel}`);
+        }
+    });
+
+    test('R13-01 controls: quoted whitespace/parens remain legitimate', async () => {
+        const { validateUserConfig } = await import('../core/config');
+        const legitimate = [
+            '[data-x="a b"]', // whitespace inside quotes is not a combinator
+            'div:is([data-x="a b"])', // quoted whitespace inside a simple :is argument
+            'iframe[title="chat (main)"]',
+        ];
+        for (const sel of legitimate) {
+            const clean = validateUserConfig({ iframeSupport: { enabled: true, selector: sel } });
+            assert.equal(clean.iframeSupport?.selector, sel, `must survive: ${sel}`);
+        }
+    });
+
+    test('R13-02: nth of-form selector arguments rejected end-to-end', async () => {
+        const { validateUserConfig } = await import('../core/config');
+        const evasions = [
+            ':nth-child(2 of div span)',
+            ':nth-child(2 of div > span)',
+            ':nth-last-of-type(1 of div ~ span)',
+            ':nth-child(1 of .item)', // even simple of-forms — nothing legitimate needs them
+        ];
+        for (const sel of evasions) {
+            const dirty = validateUserConfig({ virtualContainerSelectors: [sel] });
+            const vcs = (dirty.virtualContainerSelectors as string[]) || [];
+            assert.ok(!vcs.includes(sel), `must reject: ${sel}`);
+        }
+    });
+
+    test('R13-02 controls: plain nth-forms survive', async () => {
+        const { validateUserConfig } = await import('../core/config');
+        for (const sel of [':nth-child(2n+1)', ':nth-child(odd)']) {
+            const clean = validateUserConfig({ iframeSupport: { enabled: true, selector: 'iframe' + sel } });
+            assert.ok(clean.iframeSupport?.selector?.includes(sel), `must survive: ${sel}`);
+        }
+    });
+
+    test('R13-04: invalid iframe selector probe-gated and warn throttled', async () => {
+        const state = createTestState(
+            [],
+            {},
+            {
+                iframeSupport: { enabled: true, selector: ':::', focusMethod: 'element' },
+            }
+        );
+        attachElement(createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } }));
+        // Discriminator: pre-fix each refresh threw inside the walk and the
+        // catch emitted an UNTHROTTLED warn (2 refreshes = 2 warns); post-fix
+        // the probe gate emits through warnThrottled (2 refreshes in the same
+        // window = 1 warn) and the scan completes.
+        const { setLogLevel } = await import('../utils/logger');
+        const realWarn = console.warn;
+        const iframeWarns: string[] = [];
+        console.warn = (...args: unknown[]) => {
+            const msg = String(args[0] ?? '');
+            if (/iframe/i.test(msg)) iframeWarns.push(msg);
+        };
+        // The harness suppresses all logging globally — re-enable warn for
+        // this measurement window only.
+        setLogLevel('warn');
+        try {
+            refreshFocusables(state);
+            refreshFocusables(state);
+        } finally {
+            console.warn = realWarn;
+            setLogLevel('silent');
+        }
+        assert.ok(iframeWarns.length > 0, 'positive control: the invalid selector path actually executes');
+        assert.ok(
+            iframeWarns.length <= 1,
+            `warns must be throttled across refreshes — saw ${iframeWarns.length} (pre-fix: 2)`
+        );
+    });
+
+    test('R13-03: element id interpolation bounded at both debug call sites', async () => {
+        // Cost-only fix — behavioral equality cannot discriminate. Assert the
+        // bounding expression exists at source level at both sites; regression
+        // (removing the slice) fails this test.
+        const { readFileSync } = await import('node:fs');
+        const overlaySrc = readFileSync(new URL('../core/overlay.ts', import.meta.url), 'utf8');
+        const handlersSrc = readFileSync(new URL('../navigation/handlers.ts', import.meta.url), 'utf8');
+        assert.ok(
+            /element\.id\.slice\(0,\s*64\)/.test(overlaySrc),
+            'overlay id interpolation must be sliced'
+        );
+        assert.ok(
+            /active\.id\.slice\(0,\s*64\)/.test(handlersSrc),
+            'scroll-listener id interpolation must be sliced'
+        );
+    });
+});

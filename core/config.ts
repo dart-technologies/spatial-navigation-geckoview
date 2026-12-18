@@ -663,32 +663,47 @@ function boundedConfigValue(value: unknown, depth: number, seen: Set<unknown>): 
  * effectively superlinear at every refresh (R11-04). Length caps alone do
  * not price this — reject the complexity outright.
  *
- * R12-01 hardening — the naive literal spelling check was bypassable two
- * ways, both verified end-to-end against a real engine:
- * 1. CSS identifier escapes: `:h\61s(>*)` IS `:has(>*)` to the engine.
- *    No legitimate iframe/virtual-container selector needs escapes, so any
- *    backslash is rejected outright rather than attempting normalization.
- * 2. Nested functional parens: `:is(:not(div) span)` — the `[^)]*` regex
- *    classes terminate at the inner close paren and miss the combinator.
- *    Solved structurally: quote-aware paren-depth scan caps nesting at 1.
- * Comments (`/*` — CSS treats them as whitespace inside selectors) are
- * rejected for the same reason: nothing legitimate needs them.
+ * Hardening history:
+ * - R12-01: CSS identifier escapes (`:h\61s(>*)` IS `:has(>*)` to the
+ *   engine) and nested functional parens evaded literal spelling checks.
+ *   Backslashes and comments are rejected outright — nothing legitimate
+ *   needs either in these configs.
+ * - R13-01: `[^)]*` regex classes terminate at the first `)` even inside a
+ *   quoted attribute string (`:is(div[title=")"] span)`), and whitespace
+ *   inside quoted strings is not a combinator. Solved by masking every
+ *   quoted character to an inert alphanumeric BEFORE any scan — after
+ *   masking, paren depth, pseudo names, and combinators are exactly the
+ *   structural ones. Backslashes are already rejected, so escapes cannot
+ *   smuggle quote boundaries.
+ * - R13-02: `:nth-child(2 of div span)` — the Selectors-4 `of` clause
+ *   re-evaluates a selector list across the sibling set per matches() call,
+ *   quadratic on flat sibling lists. No legitimate iframe/virtual-container
+ *   selector needs the of-form: rejected outright.
  */
-function hasHighComplexitySelector(selector: string): boolean {
-    if (selector.includes('\\')) return true;
-    if (selector.includes('/*')) return true;
-    if (/:has\s*\(/i.test(selector)) return true;
-    let depth = 0;
+function maskQuotedSegments(selector: string): string {
+    let out = '';
     let quote: string | null = null;
     for (const ch of selector) {
         if (quote) {
             if (ch === quote) quote = null;
-            continue;
-        }
-        if (ch === '"' || ch === "'") {
+            out += '0';
+        } else if (ch === '"' || ch === "'") {
             quote = ch;
-            continue;
+            out += '0';
+        } else {
+            out += ch;
         }
+    }
+    return out;
+}
+
+function hasHighComplexitySelector(selector: string): boolean {
+    if (selector.includes('\\')) return true;
+    if (selector.includes('/*')) return true;
+    const masked = maskQuotedSegments(selector);
+    if (/:has\s*\(/i.test(masked)) return true;
+    let depth = 0;
+    for (const ch of masked) {
         if (ch === '(') {
             depth++;
             if (depth > 1) return true;
@@ -696,11 +711,12 @@ function hasHighComplexitySelector(selector: string): boolean {
             depth = Math.max(0, depth - 1);
         }
     }
-    // Depth is now provably <= 1, so `[^)]*` spans exactly one full argument
-    // list — these checks are exact rather than approximate.
-    if (/:is\s*\([^)]*[\s>+~][^)]*\)/i.test(selector)) return true;
-    if (/:not\s*\([^)]*[\s>+~][^)]*\)/i.test(selector)) return true;
-    if (/:where\s*\([^)]*[\s>+~][^)]*\)/i.test(selector)) return true;
+    // On the masked string, `[^)]*` spans exactly one full argument list —
+    // quoted parens/whitespace can neither truncate nor inject combinators.
+    if (/:is\s*\([^)]*[\s>+~][^)]*\)/i.test(masked)) return true;
+    if (/:not\s*\([^)]*[\s>+~][^)]*\)/i.test(masked)) return true;
+    if (/:where\s*\([^)]*[\s>+~][^)]*\)/i.test(masked)) return true;
+    if (/:nth(?:-last)?-(?:child|of-type)\s*\([^)]*\sof\s/i.test(masked)) return true;
     return false;
 }
 

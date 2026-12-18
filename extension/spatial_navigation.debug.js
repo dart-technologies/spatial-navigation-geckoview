@@ -603,36 +603,52 @@ var SpatialNavigation = (function (exports) {
      * effectively superlinear at every refresh (R11-04). Length caps alone do
      * not price this — reject the complexity outright.
      *
-     * R12-01 hardening — the naive literal spelling check was bypassable two
-     * ways, both verified end-to-end against a real engine:
-     * 1. CSS identifier escapes: `:h\61s(>*)` IS `:has(>*)` to the engine.
-     *    No legitimate iframe/virtual-container selector needs escapes, so any
-     *    backslash is rejected outright rather than attempting normalization.
-     * 2. Nested functional parens: `:is(:not(div) span)` — the `[^)]*` regex
-     *    classes terminate at the inner close paren and miss the combinator.
-     *    Solved structurally: quote-aware paren-depth scan caps nesting at 1.
-     * Comments (`/*` — CSS treats them as whitespace inside selectors) are
-     * rejected for the same reason: nothing legitimate needs them.
+     * Hardening history:
+     * - R12-01: CSS identifier escapes (`:h\61s(>*)` IS `:has(>*)` to the
+     *   engine) and nested functional parens evaded literal spelling checks.
+     *   Backslashes and comments are rejected outright — nothing legitimate
+     *   needs either in these configs.
+     * - R13-01: `[^)]*` regex classes terminate at the first `)` even inside a
+     *   quoted attribute string (`:is(div[title=")"] span)`), and whitespace
+     *   inside quoted strings is not a combinator. Solved by masking every
+     *   quoted character to an inert alphanumeric BEFORE any scan — after
+     *   masking, paren depth, pseudo names, and combinators are exactly the
+     *   structural ones. Backslashes are already rejected, so escapes cannot
+     *   smuggle quote boundaries.
+     * - R13-02: `:nth-child(2 of div span)` — the Selectors-4 `of` clause
+     *   re-evaluates a selector list across the sibling set per matches() call,
+     *   quadratic on flat sibling lists. No legitimate iframe/virtual-container
+     *   selector needs the of-form: rejected outright.
      */
-    function hasHighComplexitySelector(selector) {
-        if (selector.includes('\\'))
-            return true;
-        if (selector.includes('/*'))
-            return true;
-        if (/:has\s*\(/i.test(selector))
-            return true;
-        let depth = 0;
+    function maskQuotedSegments(selector) {
+        let out = '';
         let quote = null;
         for (const ch of selector) {
             if (quote) {
                 if (ch === quote)
                     quote = null;
-                continue;
+                out += '0';
             }
-            if (ch === '"' || ch === "'") {
+            else if (ch === '"' || ch === "'") {
                 quote = ch;
-                continue;
+                out += '0';
             }
+            else {
+                out += ch;
+            }
+        }
+        return out;
+    }
+    function hasHighComplexitySelector(selector) {
+        if (selector.includes('\\'))
+            return true;
+        if (selector.includes('/*'))
+            return true;
+        const masked = maskQuotedSegments(selector);
+        if (/:has\s*\(/i.test(masked))
+            return true;
+        let depth = 0;
+        for (const ch of masked) {
             if (ch === '(') {
                 depth++;
                 if (depth > 1)
@@ -642,13 +658,15 @@ var SpatialNavigation = (function (exports) {
                 depth = Math.max(0, depth - 1);
             }
         }
-        // Depth is now provably <= 1, so `[^)]*` spans exactly one full argument
-        // list — these checks are exact rather than approximate.
-        if (/:is\s*\([^)]*[\s>+~][^)]*\)/i.test(selector))
+        // On the masked string, `[^)]*` spans exactly one full argument list —
+        // quoted parens/whitespace can neither truncate nor inject combinators.
+        if (/:is\s*\([^)]*[\s>+~][^)]*\)/i.test(masked))
             return true;
-        if (/:not\s*\([^)]*[\s>+~][^)]*\)/i.test(selector))
+        if (/:not\s*\([^)]*[\s>+~][^)]*\)/i.test(masked))
             return true;
-        if (/:where\s*\([^)]*[\s>+~][^)]*\)/i.test(selector))
+        if (/:where\s*\([^)]*[\s>+~][^)]*\)/i.test(masked))
+            return true;
+        if (/:nth(?:-last)?-(?:child|of-type)\s*\([^)]*\sof\s/i.test(masked))
             return true;
         return false;
     }
@@ -2526,7 +2544,11 @@ body *:focus, body *:focus-visible {
             return;
         }
         const { left: renderLeft, top: renderTop, width: renderWidth, height: renderHeight, fullyOffViewport, } = renderBox;
-        debugLog(log$f, `overlay positioned on ${element.tagName.toLowerCase()}${element.id ? '#' + element.id : ''}`, {
+        debugLog(log$f, 
+        // id sliced before interpolation (R13-03): the template string is
+        // constructed per positioning pass in the shipped debug bundle
+        // before the level check — a multi-megabyte id would copy per call.
+        `overlay positioned on ${element.tagName.toLowerCase()}${element.id ? '#' + element.id.slice(0, 64) : ''}`, {
             L: rect.left.toFixed(1),
             T: rect.top.toFixed(1),
             W: rect.width.toFixed(1),
@@ -4964,23 +4986,39 @@ body *:focus, body *:focus-visible {
         // querySelectorAll, which materializes the full match list) so a hostile page
         // cannot force a complete enumeration on this opt-in path either.
         if (config.iframeSupport && config.iframeSupport.enabled) {
+            // Probe-validate the selector once per refresh on a detached element
+            // (R13-04), mirroring detectVirtualContainers: an invalid-but-
+            // complexity-passing selector otherwise throws on the first element of
+            // EVERY refresh and the catch below emits an unthrottled prod-retained
+            // warn at mutation cadence.
+            const iframeProbe = document.createElement('div');
+            const selector = config.iframeSupport.selector || 'iframe';
+            let selectorValid = false;
             try {
-                const selector = config.iframeSupport.selector || 'iframe';
+                iframeProbe.matches(selector);
+                selectorValid = true;
+            }
+            catch {
+                warnThrottled(log$c, 'iframe-selector-invalid', 10000, 'iframe selector invalid; skipping iframe scan');
+            }
+            try {
                 const existing = new Set(nodes);
                 // Containers were already collected by the primary scan; this walk
                 // only resolves membership for the extra iframe matches it adds.
                 const tracker = membership ? new GroupScanTracker(null, membership, null) : null;
-                walkElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el, depth) => {
-                    const innermost = tracker ? tracker.visit(el, depth) : null;
-                    if (el.matches(selector) && !existing.has(el)) {
-                        existing.add(el);
-                        nodes.push(el);
-                        tracker?.record(el, innermost);
-                    }
-                });
+                if (selectorValid) {
+                    walkElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el, depth) => {
+                        const innermost = tracker ? tracker.visit(el, depth) : null;
+                        if (el.matches(selector) && !existing.has(el)) {
+                            existing.add(el);
+                            nodes.push(el);
+                            tracker?.record(el, innermost);
+                        }
+                    });
+                }
             }
             catch (err) {
-                log$c.warn('iframe selector failed', err);
+                warnThrottled(log$c, 'iframe-selector-scan-failed', 10000, 'iframe selector scan failed', err);
             }
         }
         // Bound the candidate list before the per-node getComputedStyle/geometry
@@ -8335,7 +8373,7 @@ body *:focus, body *:focus-visible {
                             // log.debug: fires on every requestAnimationFrame
                             // scroll batch, so log.info would flood debug
                             // bundles. Production strips this entirely.
-                            debugLog(log$6, `scroll listener: update dY=${deltaY} dX=${deltaX} rectT=${rect.top.toFixed(1)} VPh=${window.innerHeight} suppressed=${state.overlaySuppressed} active=${active.tagName.toLowerCase()}${active.id ? '#' + active.id : ''}`);
+                            debugLog(log$6, `scroll listener: update dY=${deltaY} dX=${deltaX} rectT=${rect.top.toFixed(1)} VPh=${window.innerHeight} suppressed=${state.overlaySuppressed} active=${active.tagName.toLowerCase()}${active.id ? '#' + active.id.slice(0, 64) : ''}`);
                             scheduleOverlayUpdate(active, state);
                         }
                     }

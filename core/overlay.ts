@@ -809,7 +809,10 @@ export function showOverlay(element: HTMLElement | null, state: SpatialNavState,
 
     debugLog(
         log,
-        `overlay positioned on ${element.tagName.toLowerCase()}${element.id ? '#' + element.id : ''}`,
+        // id sliced before interpolation (R13-03): the template string is
+        // constructed per positioning pass in the shipped debug bundle
+        // before the level check — a multi-megabyte id would copy per call.
+        `overlay positioned on ${element.tagName.toLowerCase()}${element.id ? '#' + element.id.slice(0, 64) : ''}`,
         {
             L: rect.left.toFixed(1),
             T: rect.top.toFixed(1),

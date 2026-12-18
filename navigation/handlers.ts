@@ -861,7 +861,7 @@ export function attachScrollListener(state: SpatialNavState): void {
                             // bundles. Production strips this entirely.
                             debugLog(
                                 log,
-                                `scroll listener: update dY=${deltaY} dX=${deltaX} rectT=${rect.top.toFixed(1)} VPh=${window.innerHeight} suppressed=${state.overlaySuppressed} active=${active.tagName.toLowerCase()}${active.id ? '#' + active.id : ''}`
+                                `scroll listener: update dY=${deltaY} dX=${deltaX} rectT=${rect.top.toFixed(1)} VPh=${window.innerHeight} suppressed=${state.overlaySuppressed} active=${active.tagName.toLowerCase()}${active.id ? '#' + active.id.slice(0, 64) : ''}`
                             );
 
                             scheduleOverlayUpdate(active, state);

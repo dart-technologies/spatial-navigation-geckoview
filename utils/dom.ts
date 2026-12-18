@@ -961,22 +961,42 @@ export function refreshFocusables(state: SpatialNavState): void {
     // querySelectorAll, which materializes the full match list) so a hostile page
     // cannot force a complete enumeration on this opt-in path either.
     if (config.iframeSupport && config.iframeSupport.enabled) {
+        // Probe-validate the selector once per refresh on a detached element
+        // (R13-04), mirroring detectVirtualContainers: an invalid-but-
+        // complexity-passing selector otherwise throws on the first element of
+        // EVERY refresh and the catch below emits an unthrottled prod-retained
+        // warn at mutation cadence.
+        const iframeProbe = document.createElement('div');
+        const selector = config.iframeSupport.selector || 'iframe';
+        let selectorValid = false;
         try {
-            const selector = config.iframeSupport.selector || 'iframe';
+            iframeProbe.matches(selector);
+            selectorValid = true;
+        } catch {
+            warnThrottled(
+                log,
+                'iframe-selector-invalid',
+                10_000,
+                'iframe selector invalid; skipping iframe scan'
+            );
+        }
+        try {
             const existing = new Set<HTMLElement>(nodes);
             // Containers were already collected by the primary scan; this walk
             // only resolves membership for the extra iframe matches it adds.
             const tracker = membership ? new GroupScanTracker(null, membership, null) : null;
-            walkElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el, depth) => {
-                const innermost = tracker ? tracker.visit(el as HTMLElement, depth) : null;
-                if (el.matches(selector) && !existing.has(el as HTMLElement)) {
-                    existing.add(el as HTMLElement);
-                    nodes.push(el as HTMLElement);
-                    tracker?.record(el, innermost);
-                }
-            });
+            if (selectorValid) {
+                walkElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el, depth) => {
+                    const innermost = tracker ? tracker.visit(el as HTMLElement, depth) : null;
+                    if (el.matches(selector) && !existing.has(el as HTMLElement)) {
+                        existing.add(el as HTMLElement);
+                        nodes.push(el as HTMLElement);
+                        tracker?.record(el, innermost);
+                    }
+                });
+            }
         } catch (err) {
-            log.warn('iframe selector failed', err);
+            warnThrottled(log, 'iframe-selector-scan-failed', 10_000, 'iframe selector scan failed', err);
         }
     }
 
