@@ -22,6 +22,7 @@
  */
 
 import type { FocusableEntry } from './state';
+import { safeIsConnected } from '../utils/intrinsic';
 import { containsShadowAware, getShadowAwareParent } from '../utils/dom-walk';
 
 export type BoundaryMode = 'exit' | 'contain' | 'wrap' | 'stop';
@@ -386,7 +387,7 @@ export class FocusGroup {
             const seenAncestors = new Set<FocusGroup>();
             while (ancestor && !seenAncestors.has(ancestor)) {
                 seenAncestors.add(ancestor);
-                if (!ancestor.lastFocused || !ancestor.lastFocused.element.isConnected) {
+                if (!ancestor.lastFocused || !safeIsConnected(ancestor.lastFocused.element)) {
                     // Find the member in ancestor that contains this entry
                     const memberInAncestor = ancestor.members.find((m) =>
                         containsShadowAware(m.element, entry.element)
@@ -407,7 +408,7 @@ export class FocusGroup {
             effectiveOptions.enterMode === 'last' &&
             effectiveOptions.rememberLast &&
             this.lastFocused &&
-            this.lastFocused.element.isConnected
+            safeIsConnected(this.lastFocused.element)
         ) {
             return this.lastFocused;
         }

@@ -6,6 +6,7 @@
  */
 
 import { updateEntryGeometry } from '../core/geometry';
+import { intrinsicIsConnected } from './intrinsic';
 import {
     FocusGroup,
     parseFocusGroupAttribute,
@@ -860,31 +861,6 @@ export function findOpenModalDialog(doc: Document): Element | null {
 const modalReevalAt = new WeakMap<object, number>();
 const MODAL_REEVAL_MIN_INTERVAL_MS = 2_000;
 
-/**
- * The intrinsic isConnected getter, captured eagerly at module load (R18-06 —
- * same pattern as the R17-01 tagName capture). A cached modal dialog whose own
- * isConnected getter LIES false (non-throwing) bypassed the throwing-probe
- * throttle and forced a full composed re-evaluation walk on every flush — the
- * same amplification as R16-07 through the non-throwing door. The intrinsic
- * read is immune to own overrides, and genuine detachment is still observed
- * truthfully, so legitimate cache invalidation is unaffected.
- */
-const moduleLoadIsConnectedGet: ((this: Node) => boolean) | undefined =
-    typeof Node !== 'undefined'
-        ? (Object.getOwnPropertyDescriptor(Node.prototype, 'isConnected')?.get as
-              ((this: Node) => boolean) | undefined)
-        : undefined;
-
-function intrinsicIsConnected(el: Element): boolean | null {
-    const get = moduleLoadIsConnectedGet;
-    if (typeof get !== 'function') return null; // unavailable — caller falls back
-    try {
-        return get.call(el);
-    } catch {
-        return null;
-    }
-}
-
 function resolveFlushModalDialog(state: SpatialNavState): Element | null {
     const cached = state.scanModalDialog;
     if (cached === null) {
@@ -914,12 +890,17 @@ function resolveFlushModalDialog(state: SpatialNavState): Element | null {
         }
     }
     if (valid) return cached;
-    if (probeThrew) {
-        // Unverifiable is not vanished (R16-07): a throwing accessor proves
-        // nothing about staleness. Keep the cached entry and rate-limit
-        // re-evaluation instead of paying a full composed walk per flush —
-        // eventual correction within the throttle window, impact confined to
-        // the tampering page either way.
+    // Throttle re-evaluation whenever the entry is verifiably CONNECTED but
+    // the probe nonetheless failed — whether the probe threw (R16-07) or
+    // modal-ness read as false (R19-05). The false-modality case covers lying
+    // or throwing tagName/matches reads inside isModalDialog, which fail-soft
+    // to not-modal indistinguishably from a genuine close. The throttle is
+    // safe for genuine closes: closing toggles the observed 'open' attribute,
+    // which the mutation path already classifies as full-scan — the cache is
+    // authoritatively refreshed there, making per-flush re-evaluation pure
+    // amplification either way.
+    const connectedButInvalid = intrinsic === true || probeThrew;
+    if (connectedButInvalid) {
         const lastReeval = modalReevalAt.get(state) || 0;
         if (Date.now() - lastReeval < MODAL_REEVAL_MIN_INTERVAL_MS) {
             return cached;

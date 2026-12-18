@@ -9,6 +9,7 @@
  */
 
 import { safeGetAttr } from '../utils/json';
+import { safeIsConnected } from '../utils/intrinsic';
 import { safeGetBoundingClientRect } from '../core/geometry';
 import { INTERACTIVE_DESCENDANT_SELECTOR } from './handlers';
 import { describeElement } from '../utils/dom';
@@ -152,7 +153,7 @@ function findAssociatedSubmenu(
     // single activation (initial, post-hover-exit, deferred fallback) — only
     // its visibility/expanded state does. Reusing a still-connected hint
     // avoids repeating the bounded-but-expensive sibling/child search.
-    if (hint && hint.isConnected) return hint;
+    if (hint && safeIsConnected(hint)) return hint;
 
     const nextSibling = (toggle as HTMLElement).nextElementSibling;
     if (nextSibling && nextSibling.nodeType === 1 && looksLikeSubmenu(nextSibling as HTMLElement, budget)) {

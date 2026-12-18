@@ -2314,10 +2314,16 @@ describe('round-17 remediations', () => {
             document.querySelector = realQS;
         }
         assert.equal(threw, false, 'flush resolution must not throw');
-        assert.ok(modalProbes > 0, 'positive control: re-evaluation actually ran at least once');
-        assert.ok(
-            modalProbes <= 1,
-            `re-evaluation must be throttled across flushes — saw ${modalProbes} probes (pre-fix: 2)`
+        // Strengthened semantics (R18-06/R19-05): the shared intrinsic module's
+        // lazy fallback resolves in this harness, so the connection probe reads
+        // intrinsically — the throwing own isConnected is never consulted at
+        // all, and the cache validates without ANY re-evaluation. Zero probes
+        // is the strongest form of the fix; the 2s throttle now covers only
+        // embeddings where the intrinsic getter is genuinely unavailable.
+        assert.equal(
+            modalProbes,
+            0,
+            `intrinsic connection probe must make the throwing override irrelevant — saw ${modalProbes} re-evaluation probes`
         );
         delete (dialog as unknown as Record<string, unknown>).isConnected;
     });
@@ -2526,5 +2532,47 @@ describe('round-17 remediations', () => {
             'negative control: genuine detachment still reads false — legitimate invalidation unaffected'
         );
         delete (el as unknown as Record<string, unknown>).isConnected;
+    });
+
+    test('R19-05: lying modal-ness reads cannot force per-flush re-walks', async () => {
+        const dialog = attachElement(createElement({ tagName: 'dialog', rect: { width: 200, height: 200 } }));
+        // The dialog LIES about modality: matches(':modal') returns false though
+        // the element remains connected. isModalDialog fail-softs that to
+        // not-modal — indistinguishable from a genuine close — which pre-fix
+        // bypassed the probeThrew-only throttle and re-walked every flush.
+        const realMatches = (dialog as unknown as { matches: (s: string) => boolean }).matches?.bind(dialog);
+        let modalReads = 0;
+        (dialog as unknown as { matches: (s: string) => boolean }).matches = (sel: string) => {
+            if (sel === ':modal' || sel === 'dialog:modal') {
+                modalReads++;
+                return false; // the lie
+            }
+            return realMatches ? realMatches(sel) : false;
+        };
+        const state = createTestState([], {}, {});
+        state.scanModalDialog = dialog as unknown as Element;
+        const { refreshAttributes } = await import('../utils/dom');
+        const realQS = document.querySelector.bind(document);
+        let rewalks = 0;
+        document.querySelector = (sel: string) => {
+            if (sel === 'dialog:modal') rewalks++;
+            return realQS(sel);
+        };
+        let threw = false;
+        try {
+            refreshAttributes(state, []);
+            refreshAttributes(state, []);
+            refreshAttributes(state, []);
+        } catch {
+            threw = true;
+        } finally {
+            document.querySelector = realQS;
+        }
+        assert.equal(threw, false, 'flush resolution must not throw');
+        assert.ok(modalReads > 0, 'positive control: the lying modal-ness read was exercised');
+        assert.ok(
+            rewalks <= 1,
+            `re-walks must converge — first flush amortizes once, then the cache settles (saw ${rewalks}; pre-fix: one per flush)`
+        );
     });
 });

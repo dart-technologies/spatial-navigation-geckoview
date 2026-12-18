@@ -64,7 +64,19 @@ export function resolveScrollKey(element: HTMLElement, state: SpatialNavState): 
         node && node !== document.body && node !== document.documentElement && depth < MAX_SCROLL_ANCESTORS;
         depth++
     ) {
-        const style = window.getComputedStyle(node);
+        // Per-ancestor containment (R19-02): every read in this loop —
+        // getComputedStyle, className, id, tagName — is attacker-overridable,
+        // and the current-entry callers do NOT isolate updateEntryGeometry.
+        // A throwing ancestor degrades the key to 'body' (collisions only cost
+        // scroll-group precision, never correctness) rather than escaping
+        // scoring for the whole batch.
+        let style: CSSStyleDeclaration;
+        try {
+            style = window.getComputedStyle(node);
+        } catch {
+            state.scrollCache.set(element, 'body');
+            return 'body';
+        }
         const overflow = (style.overflow + style.overflowX + style.overflowY).toLowerCase();
         if (overflow.includes('auto') || overflow.includes('scroll')) {
             // IDs/classes are page-controlled and may be arbitrarily large.
@@ -78,15 +90,21 @@ export function resolveScrollKey(element: HTMLElement, state: SpatialNavState): 
             // by the candidate count into a multi-second main-thread stall.
             // (Key collisions only degrade scroll-group precision, never
             // correctness — documented above.)
-            const boundedClass = node.className ? node.className.toString().slice(0, 256) : '';
-            const key =
-                node.id && node.id.length
-                    ? '#' + boundedKeyPart(node.id)
-                    : boundedClass.trim().length
-                      ? node.tagName.toLowerCase() +
-                        '.' +
-                        boundedClass.trim().split(/\s+/).slice(0, 2).map(boundedKeyPart).join('.')
-                      : node.tagName.toLowerCase();
+            let key: string;
+            try {
+                const boundedClass = node.className ? node.className.toString().slice(0, 256) : '';
+                key =
+                    node.id && node.id.length
+                        ? '#' + boundedKeyPart(node.id)
+                        : boundedClass.trim().length
+                          ? node.tagName.toLowerCase() +
+                            '.' +
+                            boundedClass.trim().split(/\s+/).slice(0, 2).map(boundedKeyPart).join('.')
+                          : node.tagName.toLowerCase();
+            } catch {
+                state.scrollCache.set(element, 'body');
+                return 'body';
+            }
             state.scrollCache.set(element, key);
             return key;
         }

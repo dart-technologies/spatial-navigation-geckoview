@@ -1372,7 +1372,20 @@ var SpatialNavigation = (function (exports) {
         let node = element;
         const MAX_SCROLL_ANCESTORS = 64;
         for (let depth = 0; node && node !== document.body && node !== document.documentElement && depth < MAX_SCROLL_ANCESTORS; depth++) {
-            const style = window.getComputedStyle(node);
+            // Per-ancestor containment (R19-02): every read in this loop —
+            // getComputedStyle, className, id, tagName — is attacker-overridable,
+            // and the current-entry callers do NOT isolate updateEntryGeometry.
+            // A throwing ancestor degrades the key to 'body' (collisions only cost
+            // scroll-group precision, never correctness) rather than escaping
+            // scoring for the whole batch.
+            let style;
+            try {
+                style = window.getComputedStyle(node);
+            }
+            catch {
+                state.scrollCache.set(element, 'body');
+                return 'body';
+            }
             const overflow = (style.overflow + style.overflowX + style.overflowY).toLowerCase();
             if (overflow.includes('auto') || overflow.includes('scroll')) {
                 // IDs/classes are page-controlled and may be arbitrarily large.
@@ -1386,14 +1399,22 @@ var SpatialNavigation = (function (exports) {
                 // by the candidate count into a multi-second main-thread stall.
                 // (Key collisions only degrade scroll-group precision, never
                 // correctness — documented above.)
-                const boundedClass = node.className ? node.className.toString().slice(0, 256) : '';
-                const key = node.id && node.id.length
-                    ? '#' + boundedKeyPart(node.id)
-                    : boundedClass.trim().length
-                        ? node.tagName.toLowerCase() +
-                            '.' +
-                            boundedClass.trim().split(/\s+/).slice(0, 2).map(boundedKeyPart).join('.')
-                        : node.tagName.toLowerCase();
+                let key;
+                try {
+                    const boundedClass = node.className ? node.className.toString().slice(0, 256) : '';
+                    key =
+                        node.id && node.id.length
+                            ? '#' + boundedKeyPart(node.id)
+                            : boundedClass.trim().length
+                                ? node.tagName.toLowerCase() +
+                                    '.' +
+                                    boundedClass.trim().split(/\s+/).slice(0, 2).map(boundedKeyPart).join('.')
+                                : node.tagName.toLowerCase();
+                }
+                catch {
+                    state.scrollCache.set(element, 'body');
+                    return 'body';
+                }
                 state.scrollCache.set(element, key);
                 return key;
             }
@@ -3002,6 +3023,92 @@ body *:focus, body *:focus-visible {
     }
 
     /**
+     * Intrinsic platform accessor captures (R17-01/R18-01/R18-06/R19-*).
+     *
+     * In the shared-realm threat model the page can override own properties and
+     * even prototype descriptors AFTER the bundle evaluates — but it cannot reach
+     * references captured before its tampering began. Capturing eagerly at module
+     * load is therefore the strongest available position: production evaluation
+     * always has the DOM constructors defined, so the captures below are the
+     * genuine platform getters in every real deployment. The lazy fallback in
+     * each resolver exists only for non-DOM-at-load embeddings (test harnesses
+     * that import modules before installing DOM globals).
+     *
+     * Use intrinsic reads where a security gate or cost-defense invariant depends
+     * on ground truth — elsewhere fail-soft type checks are sufficient and
+     * simpler.
+     */
+    const captureAtLoad = (ctor, proto_key) => {
+        if (typeof ctor !== 'function')
+            return undefined;
+        try {
+            return Object.getOwnPropertyDescriptor(ctor.prototype, proto_key)?.get;
+        }
+        catch {
+            return undefined;
+        }
+    };
+    const moduleLoadTagNameGet = typeof Element !== 'undefined' ? captureAtLoad(Element, 'tagName') : undefined;
+    const moduleLoadIsConnectedGet = typeof Node !== 'undefined' ? captureAtLoad(Node, 'isConnected') : undefined;
+    let lazyTagNameGet = null;
+    let lazyIsConnectedGet = null;
+    /** Intrinsic tagName getter — see module comment for the capture ordering. */
+    function intrinsicTagNameGet() {
+        if (moduleLoadTagNameGet)
+            return moduleLoadTagNameGet;
+        if (lazyTagNameGet == null) {
+            lazyTagNameGet =
+                typeof Element !== 'undefined' ? (captureAtLoad(Element, 'tagName') ?? null) : null;
+        }
+        return lazyTagNameGet ?? undefined;
+    }
+    /** Intrinsic isConnected getter — see module comment for the capture ordering. */
+    function intrinsicIsConnectedGet() {
+        if (moduleLoadIsConnectedGet)
+            return moduleLoadIsConnectedGet;
+        if (lazyIsConnectedGet == null) {
+            lazyIsConnectedGet =
+                typeof Node !== 'undefined' ? (captureAtLoad(Node, 'isConnected') ?? null) : null;
+        }
+        return lazyIsConnectedGet ?? undefined;
+    }
+    /**
+     * Intrinsic connection read with availability signaling: true/false ground
+     * truth, or null when the intrinsic getter is unavailable or itself throws.
+     * Own overrides — throwing or lying — never participate.
+     */
+    function intrinsicIsConnected(el) {
+        const get = intrinsicIsConnectedGet();
+        if (typeof get !== 'function')
+            return null;
+        try {
+            return get.call(el);
+        }
+        catch {
+            return null;
+        }
+    }
+    /**
+     * Best-effort connection check for AVAILABILITY paths (as opposed to the
+     * security/cost-invariant callers that need the raw intrinsic signal).
+     * Intrinsic truth when available; guarded own-read fallback otherwise;
+     * false when nothing can be verified — the conservative answer for
+     * remembered-element validity, since callers fall back to freshly scanned
+     * members.
+     */
+    function safeIsConnected(el) {
+        const intrinsic = intrinsicIsConnected(el);
+        if (intrinsic !== null)
+            return intrinsic;
+        try {
+            return el.isConnected === true;
+        }
+        catch {
+            return false;
+        }
+    }
+
+    /**
      * Focus Group logic for GeckoView Spatial Navigation System
      *
      * Manages navigation regions (Focus Groups) defined by data-focus-group attributes.
@@ -3331,7 +3438,7 @@ body *:focus, body *:focus-visible {
                 const seenAncestors = new Set();
                 while (ancestor && !seenAncestors.has(ancestor)) {
                     seenAncestors.add(ancestor);
-                    if (!ancestor.lastFocused || !ancestor.lastFocused.element.isConnected) {
+                    if (!ancestor.lastFocused || !safeIsConnected(ancestor.lastFocused.element)) {
                         // Find the member in ancestor that contains this entry
                         const memberInAncestor = ancestor.members.find((m) => containsShadowAware(m.element, entry.element));
                         if (memberInAncestor) {
@@ -3347,7 +3454,7 @@ body *:focus, body *:focus-visible {
             if (effectiveOptions.enterMode === 'last' &&
                 effectiveOptions.rememberLast &&
                 this.lastFocused &&
-                this.lastFocused.element.isConnected) {
+                safeIsConnected(this.lastFocused.element)) {
                 return this.lastFocused;
             }
             if (effectiveOptions.enterMode === 'first' || effectiveOptions.enterMode === 'default') {
@@ -5010,29 +5117,6 @@ body *:focus, body *:focus-visible {
      */
     const modalReevalAt = new WeakMap();
     const MODAL_REEVAL_MIN_INTERVAL_MS = 2000;
-    /**
-     * The intrinsic isConnected getter, captured eagerly at module load (R18-06 —
-     * same pattern as the R17-01 tagName capture). A cached modal dialog whose own
-     * isConnected getter LIES false (non-throwing) bypassed the throwing-probe
-     * throttle and forced a full composed re-evaluation walk on every flush — the
-     * same amplification as R16-07 through the non-throwing door. The intrinsic
-     * read is immune to own overrides, and genuine detachment is still observed
-     * truthfully, so legitimate cache invalidation is unaffected.
-     */
-    const moduleLoadIsConnectedGet = typeof Node !== 'undefined'
-        ? Object.getOwnPropertyDescriptor(Node.prototype, 'isConnected')?.get
-        : undefined;
-    function intrinsicIsConnected(el) {
-        const get = moduleLoadIsConnectedGet;
-        if (typeof get !== 'function')
-            return null; // unavailable — caller falls back
-        try {
-            return get.call(el);
-        }
-        catch {
-            return null;
-        }
-    }
     function resolveFlushModalDialog(state) {
         const cached = state.scanModalDialog;
         if (cached === null) {
@@ -5066,12 +5150,17 @@ body *:focus, body *:focus-visible {
         }
         if (valid)
             return cached;
-        if (probeThrew) {
-            // Unverifiable is not vanished (R16-07): a throwing accessor proves
-            // nothing about staleness. Keep the cached entry and rate-limit
-            // re-evaluation instead of paying a full composed walk per flush —
-            // eventual correction within the throttle window, impact confined to
-            // the tampering page either way.
+        // Throttle re-evaluation whenever the entry is verifiably CONNECTED but
+        // the probe nonetheless failed — whether the probe threw (R16-07) or
+        // modal-ness read as false (R19-05). The false-modality case covers lying
+        // or throwing tagName/matches reads inside isModalDialog, which fail-soft
+        // to not-modal indistinguishably from a genuine close. The throttle is
+        // safe for genuine closes: closing toggles the observed 'open' attribute,
+        // which the mutation path already classifies as full-scan — the cache is
+        // authoritatively refreshed there, making per-flush re-evaluation pure
+        // amplification either way.
+        const connectedButInvalid = intrinsic === true || probeThrew;
+        if (connectedButInvalid) {
             const lastReeval = modalReevalAt.get(state) || 0;
             if (Date.now() - lastReeval < MODAL_REEVAL_MIN_INTERVAL_MS) {
                 return cached;
@@ -7432,36 +7521,6 @@ body *:focus, body *:focus-visible {
      * that feeds a cross-principal security gate, so it is the one place identity
      * must be intrinsic rather than merely throw-guarded.
      */
-    /**
-     * The intrinsic tagName getter (R17-01/R18-01). Capture is EAGER at module
-     * load — the earliest moment available — because in shared-realm deployments
-     * a page script running after bundle load but before first use could
-     * otherwise poison Element.prototype.tagName and have the poisoned getter
-     * memoized (R18-01). The lazy fallback inside resolveIntrinsicTagNameGet
-     * exists ONLY for non-DOM embeddings (test harnesses that import before
-     * installing DOM globals); production content-script/module evaluation always
-     * has Element defined, so production captures eagerly and the fallback never
-     * runs. Own-property overrides and post-capture prototype tampering are both
-     * invisible to the captured reference regardless.
-     */
-    const moduleLoadTagNameGet = typeof Element !== 'undefined'
-        ? Object.getOwnPropertyDescriptor(Element.prototype, 'tagName')?.get
-        : undefined;
-    let lazyTagNameGet = null;
-    function resolveIntrinsicTagNameGet() {
-        if (moduleLoadTagNameGet)
-            return moduleLoadTagNameGet;
-        // Fallback path for non-DOM-at-load embeddings only: resolve once a DOM
-        // exists. Re-resolution when unavailable is deliberate — a missing-at-load
-        // DOM must not latch permanent fail-closed.
-        if (lazyTagNameGet == null) {
-            lazyTagNameGet =
-                typeof Element !== 'undefined'
-                    ? (Object.getOwnPropertyDescriptor(Element.prototype, 'tagName')?.get ?? null)
-                    : null;
-        }
-        return lazyTagNameGet ?? undefined;
-    }
     function isFrameLikeElement(el) {
         if (!el)
             return false;
@@ -7471,7 +7530,7 @@ body *:focus, body *:focus-visible {
         // lying override (R17-01) makes the element unverifiable-as-non-frame —
         // treat it as frame-like rather than either propagating the throw or
         // opening the cross-principal click gate for a tampered frame.
-        const intrinsicGet = resolveIntrinsicTagNameGet();
+        const intrinsicGet = intrinsicTagNameGet();
         if (typeof intrinsicGet !== 'function')
             return true;
         let tagName;
@@ -7742,7 +7801,7 @@ body *:focus, body *:focus-visible {
         // single activation (initial, post-hover-exit, deferred fallback) — only
         // its visibility/expanded state does. Reusing a still-connected hint
         // avoids repeating the bounded-but-expensive sibling/child search.
-        if (hint && hint.isConnected)
+        if (hint && safeIsConnected(hint))
             return hint;
         const nextSibling = toggle.nextElementSibling;
         if (nextSibling && nextSibling.nodeType === 1 && looksLikeSubmenu(nextSibling, budget)) {
@@ -8118,7 +8177,11 @@ body *:focus, body *:focus-visible {
         }
         // 1. Stale-handler guard — see file header.
         const myHandlerId = state.handlerId;
-        const currentDomHandlerId = document.documentElement.getAttribute(HANDLER_ID_ATTR);
+        // Routed through the type-checking safe helper (R19-03): a throwing or
+        // non-string getAttribute on documentElement degrades to absent stamps —
+        // isCurrentInstall then fails closed — instead of escaping the keydown
+        // entry point for every key.
+        const currentDomHandlerId = safeGetAttr(document.documentElement, HANDLER_ID_ATTR);
         if (!isCurrentInstall(myHandlerId)) {
             debugLog(log$6, `stale handler blocked: my=${myHandlerId} current=${currentDomHandlerId}`);
             return;
@@ -8126,12 +8189,18 @@ body *:focus, body *:focus-visible {
         // 2. Atomic event lock — see file header.
         const timeStamp = Number.isFinite(event.timeStamp) ? event.timeStamp : 0;
         const eventLockKey = `${event.type || 'keydown'}:${event.key || ''}:${timeStamp.toFixed(3)}`;
-        const currentLock = document.documentElement.getAttribute(EVENT_LOCK_ATTR);
+        const currentLock = safeGetAttr(document.documentElement, EVENT_LOCK_ATTR);
         if (currentLock === eventLockKey) {
             debugLog(log$6, `event lock hit: ${eventLockKey}`);
             return;
         }
-        document.documentElement.setAttribute(EVENT_LOCK_ATTR, eventLockKey);
+        try {
+            document.documentElement.setAttribute(EVENT_LOCK_ATTR, eventLockKey);
+        }
+        catch {
+            // A throwing setAttribute on documentElement skips locking for this
+            // event rather than escaping the keydown listener (R19-03).
+        }
         const clearLock = () => {
             try {
                 const lockValue = document.documentElement.getAttribute(EVENT_LOCK_ATTR);
@@ -8854,7 +8923,7 @@ body *:focus, body *:focus-visible {
         // text makes parseInt return NaN, and a NaN handler id is falsy — which
         // would neuter the stale-world guard in isCurrentInstall for every world
         // injected after the tampering. Out-of-range values are treated as zero.
-        const counterAttr = document.documentElement.getAttribute(HANDLER_COUNTER_ATTR);
+        const counterAttr = safeGetAttr(document.documentElement, HANDLER_COUNTER_ATTR);
         const parsedCounter = parseInt(counterAttr || '0', 10);
         const existingCounter = Number.isFinite(parsedCounter) && parsedCounter >= 0 && parsedCounter < 1000000 ? parsedCounter : 0;
         const newCounter = existingCounter + 1;

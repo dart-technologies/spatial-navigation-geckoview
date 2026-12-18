@@ -101,7 +101,11 @@ export function handleKeyDown(event: KeyboardEvent, state: SpatialNavState): voi
 
     // 1. Stale-handler guard — see file header.
     const myHandlerId = state.handlerId;
-    const currentDomHandlerId = document.documentElement.getAttribute(HANDLER_ID_ATTR);
+    // Routed through the type-checking safe helper (R19-03): a throwing or
+    // non-string getAttribute on documentElement degrades to absent stamps —
+    // isCurrentInstall then fails closed — instead of escaping the keydown
+    // entry point for every key.
+    const currentDomHandlerId = safeGetAttr(document.documentElement, HANDLER_ID_ATTR);
     if (!isCurrentInstall(myHandlerId)) {
         debugLog(log, `stale handler blocked: my=${myHandlerId} current=${currentDomHandlerId}`);
         return;
@@ -110,14 +114,19 @@ export function handleKeyDown(event: KeyboardEvent, state: SpatialNavState): voi
     // 2. Atomic event lock — see file header.
     const timeStamp = Number.isFinite(event.timeStamp) ? event.timeStamp : 0;
     const eventLockKey = `${event.type || 'keydown'}:${event.key || ''}:${timeStamp.toFixed(3)}`;
-    const currentLock = document.documentElement.getAttribute(EVENT_LOCK_ATTR);
+    const currentLock = safeGetAttr(document.documentElement, EVENT_LOCK_ATTR);
 
     if (currentLock === eventLockKey) {
         debugLog(log, `event lock hit: ${eventLockKey}`);
         return;
     }
 
-    document.documentElement.setAttribute(EVENT_LOCK_ATTR, eventLockKey);
+    try {
+        document.documentElement.setAttribute(EVENT_LOCK_ATTR, eventLockKey);
+    } catch {
+        // A throwing setAttribute on documentElement skips locking for this
+        // event rather than escaping the keydown listener (R19-03).
+    }
 
     const clearLock = () => {
         try {
@@ -930,7 +939,7 @@ export function attachHandlers(state: SpatialNavState): void {
     // text makes parseInt return NaN, and a NaN handler id is falsy — which
     // would neuter the stale-world guard in isCurrentInstall for every world
     // injected after the tampering. Out-of-range values are treated as zero.
-    const counterAttr = document.documentElement.getAttribute(HANDLER_COUNTER_ATTR);
+    const counterAttr = safeGetAttr(document.documentElement, HANDLER_COUNTER_ATTR);
     const parsedCounter = parseInt(counterAttr || '0', 10);
     const existingCounter =
         Number.isFinite(parsedCounter) && parsedCounter >= 0 && parsedCounter < 1_000_000 ? parsedCounter : 0;
