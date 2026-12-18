@@ -26,6 +26,7 @@ import {
     removeAllBridges,
     setRootAttr,
     stampRect,
+    setElementFromPointHook,
 } from './helpers/dom_env';
 
 // Local alias to match existing call sites.
@@ -218,7 +219,7 @@ describe('tryCloseOpenMenuToggle — outside-click fallback', () => {
         };
         // Override elementFromPoint to return our `outside` element.
         const origEFP = document.elementFromPoint.bind(document);
-        document.elementFromPoint = () => outside;
+        setElementFromPointHook(() => outside);
 
         const state = createTestState([toggle]);
         const event = createKeyboardEvent({ key: 'Enter' });
@@ -234,7 +235,7 @@ describe('tryCloseOpenMenuToggle — outside-click fallback', () => {
         assert.ok(dispatched.includes('mouseup'));
         assert.ok(clicked >= 1);
 
-        document.elementFromPoint = origEFP;
+        setElementFromPointHook(origEFP);
     });
 
     test('JS fallback suppresses a passive hit inside an interactive ancestor', async () => {
@@ -248,7 +249,7 @@ describe('tryCloseOpenMenuToggle — outside-click fallback', () => {
         span.addEventListener('click', () => spanClicks++);
 
         const origEFP = document.elementFromPoint.bind(document);
-        document.elementFromPoint = () => span;
+        setElementFromPointHook(() => span);
 
         const state = createTestState([toggle]);
         const event = createKeyboardEvent({ key: 'Enter' });
@@ -258,7 +259,7 @@ describe('tryCloseOpenMenuToggle — outside-click fallback', () => {
 
         assert.equal(spanClicks, 0, 'passive child hit must not be clicked');
         assert.equal(anchorClicks, 0, 'click must not bubble into an interactive ancestor');
-        document.elementFromPoint = origEFP;
+        setElementFromPointHook(origEFP);
     });
 
     test('focus-restore setTimeout aborts when handler-id is stale on second tick', async () => {

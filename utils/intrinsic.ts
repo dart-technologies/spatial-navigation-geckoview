@@ -33,6 +33,12 @@ type DocumentHitTest = (this: Document, x: number, y: number) => Element | null;
 type NodeContains = (this: Node, other: Node | null) => boolean;
 type ShadowActiveGet = (this: ShadowRoot) => Element | null;
 type ElementMatches = (this: Element, selector: string) => boolean;
+type DocActiveGet = (this: Document) => Element | null;
+type FirstChildGet = (this: ParentNode) => Element | null;
+type NextSiblingGet = (this: Element) => Element | null;
+type ParentElementGet = (this: Node) => Element | null;
+type ShadowHostGet = (this: ShadowRoot) => Element | null;
+type GetRootNodeFn = (this: Node) => Node;
 
 const moduleLoadTagNameGet: TagNameGet | undefined =
     typeof Element !== 'undefined' ? captureAtLoad<TagNameGet>(Element, 'tagName') : undefined;
@@ -69,6 +75,29 @@ const moduleLoadShadowActiveGet: ShadowActiveGet | undefined =
         : undefined;
 const moduleLoadElementMatches: ElementMatches | undefined =
     typeof Element !== 'undefined' ? captureMethodAtLoad<ElementMatches>(Element, 'matches') : undefined;
+
+// firstElementChild is a ParentNode-mixin accessor: browsers install separate
+// copies on Element/Document/DocumentFragment prototypes, each brand-checked
+// to its host interface. Capture all three — the dispatch helper tries them in
+// likelihood order. (happy-dom installs only the Element copy, brandless.)
+const moduleLoadElemFirstChildGet: FirstChildGet | undefined =
+    typeof Element !== 'undefined' ? captureAtLoad<FirstChildGet>(Element, 'firstElementChild') : undefined;
+const moduleLoadFragFirstChildGet: FirstChildGet | undefined =
+    typeof DocumentFragment !== 'undefined'
+        ? captureAtLoad<FirstChildGet>(DocumentFragment, 'firstElementChild')
+        : undefined;
+const moduleLoadDocFirstChildGet: FirstChildGet | undefined =
+    typeof Document !== 'undefined' ? captureAtLoad<FirstChildGet>(Document, 'firstElementChild') : undefined;
+const moduleLoadNextSiblingGet: NextSiblingGet | undefined =
+    typeof Element !== 'undefined' ? captureAtLoad<NextSiblingGet>(Element, 'nextElementSibling') : undefined;
+const moduleLoadParentElementGet: ParentElementGet | undefined =
+    typeof Node !== 'undefined' ? captureAtLoad<ParentElementGet>(Node, 'parentElement') : undefined;
+const moduleLoadDocActiveGet: DocActiveGet | undefined =
+    typeof Document !== 'undefined' ? captureAtLoad<DocActiveGet>(Document, 'activeElement') : undefined;
+const moduleLoadShadowHostGet: ShadowHostGet | undefined =
+    typeof ShadowRoot !== 'undefined' ? captureAtLoad<ShadowHostGet>(ShadowRoot, 'host') : undefined;
+const moduleLoadGetRootNode: GetRootNodeFn | undefined =
+    typeof Node !== 'undefined' ? captureMethodAtLoad<GetRootNodeFn>(Node, 'getRootNode') : undefined;
 
 let lazyTagNameGet: TagNameGet | null | undefined = null;
 let lazyIsConnectedGet: IsConnectedGet | null | undefined = null;
@@ -222,3 +251,143 @@ export function safeIsConnected(el: Element): boolean {
         return false;
     }
 }
+
+/** Intrinsic Document.activeElement getter (R23-01) — the root nomination of
+ * the activation-target descent. Falls back to a lazy capture only where the
+ * constructor was undefined at module load. */
+export function intrinsicDocumentActiveGet(): DocActiveGet | undefined {
+    if (moduleLoadDocActiveGet) return moduleLoadDocActiveGet;
+    if (lazyDocActiveGet == null) {
+        lazyDocActiveGet =
+            typeof Document !== 'undefined'
+                ? (captureAtLoad<DocActiveGet>(Document, 'activeElement') ?? null)
+                : null;
+    }
+    return lazyDocActiveGet ?? undefined;
+}
+let lazyDocActiveGet: DocActiveGet | null | undefined = null;
+
+function elemFirstChildGet(): FirstChildGet | undefined {
+    if (moduleLoadElemFirstChildGet) return moduleLoadElemFirstChildGet;
+    if (lazyElemFirstChildGet == null) {
+        lazyElemFirstChildGet =
+            typeof Element !== 'undefined'
+                ? (captureAtLoad<FirstChildGet>(Element, 'firstElementChild') ?? null)
+                : null;
+    }
+    return lazyElemFirstChildGet ?? undefined;
+}
+let lazyElemFirstChildGet: FirstChildGet | null | undefined = null;
+
+function fragFirstChildGet(): FirstChildGet | undefined {
+    if (moduleLoadFragFirstChildGet) return moduleLoadFragFirstChildGet;
+    if (lazyFragFirstChildGet == null) {
+        lazyFragFirstChildGet =
+            typeof DocumentFragment !== 'undefined'
+                ? (captureAtLoad<FirstChildGet>(DocumentFragment, 'firstElementChild') ?? null)
+                : null;
+    }
+    return lazyFragFirstChildGet ?? undefined;
+}
+let lazyFragFirstChildGet: FirstChildGet | null | undefined = null;
+
+function docFirstChildGet(): FirstChildGet | undefined {
+    if (moduleLoadDocFirstChildGet) return moduleLoadDocFirstChildGet;
+    if (lazyDocFirstChildGet == null) {
+        lazyDocFirstChildGet =
+            typeof Document !== 'undefined'
+                ? (captureAtLoad<FirstChildGet>(Document, 'firstElementChild') ?? null)
+                : null;
+    }
+    return lazyDocFirstChildGet ?? undefined;
+}
+let lazyDocFirstChildGet: FirstChildGet | null | undefined = null;
+
+/**
+ * Intrinsic firstElementChild read with prototype-dispatch (R23-02). The
+ * ParentNode-mixin copies brand-check their host interface in real engines,
+ * so the Element copy is tried first (most nodes are elements) and a brand
+ * mismatch falls through to the fragment/document copies. Tri-state:
+ * Element/null ground truth, or undefined when NO capture exists in this
+ * embedding — the caller then falls back to guarded own reads (harness-only
+ * path). A genuine ParentNode always matches one of the three copies, so
+ * all-throwing is treated as a leaf: no children is the safe answer for
+ * traversal, and in security-proof consumers the intrinsic captures never
+ * lie in the first place.
+ */
+export function intrinsicFirstElementChild(node: ParentNode): Element | null | undefined {
+    let sawCapture = false;
+    for (const get of [elemFirstChildGet(), fragFirstChildGet(), docFirstChildGet()]) {
+        if (typeof get !== 'function') continue;
+        sawCapture = true;
+        try {
+            return get.call(node) ?? null;
+        } catch {
+            continue;
+        }
+    }
+    return sawCapture ? null : undefined;
+}
+
+/** Intrinsic nextElementSibling read (R23-02). Same tri-state contract. Only
+ * read on Elements by the walks, so the single Element-prototype copy (which
+ * browsers share with CharacterData via the mixin — element receivers always
+ * brand-match) suffices. */
+export function intrinsicNextElementSibling(node: Element): Element | null | undefined {
+    const get = moduleLoadNextSiblingGet ?? lazyNextSibling();
+    if (typeof get !== 'function') return undefined;
+    try {
+        return get.call(node) ?? null;
+    } catch {
+        return null;
+    }
+}
+function lazyNextSibling(): NextSiblingGet | undefined {
+    if (lazyNextSiblingGet == null) {
+        lazyNextSiblingGet =
+            typeof Element !== 'undefined'
+                ? (captureAtLoad<NextSiblingGet>(Element, 'nextElementSibling') ?? null)
+                : null;
+    }
+    return lazyNextSiblingGet ?? undefined;
+}
+let lazyNextSiblingGet: NextSiblingGet | null | undefined = null;
+
+/** Intrinsic Node.parentElement getter (R23-04) — ancestry proof links. */
+export function intrinsicParentElementGet(): ParentElementGet | undefined {
+    if (moduleLoadParentElementGet) return moduleLoadParentElementGet;
+    if (lazyParentElementGet == null) {
+        lazyParentElementGet =
+            typeof Node !== 'undefined'
+                ? (captureAtLoad<ParentElementGet>(Node, 'parentElement') ?? null)
+                : null;
+    }
+    return lazyParentElementGet ?? undefined;
+}
+let lazyParentElementGet: ParentElementGet | null | undefined = null;
+
+/** Intrinsic ShadowRoot.host getter (R23-04) — the shadow ancestry hop. */
+export function intrinsicShadowHostGet(): ShadowHostGet | undefined {
+    if (moduleLoadShadowHostGet) return moduleLoadShadowHostGet;
+    if (lazyShadowHostGet == null) {
+        lazyShadowHostGet =
+            typeof ShadowRoot !== 'undefined'
+                ? (captureAtLoad<ShadowHostGet>(ShadowRoot, 'host') ?? null)
+                : null;
+    }
+    return lazyShadowHostGet ?? undefined;
+}
+let lazyShadowHostGet: ShadowHostGet | null | undefined = null;
+
+/** Intrinsic Node.getRootNode method (R23-04). */
+export function intrinsicGetRootNode(): GetRootNodeFn | undefined {
+    if (moduleLoadGetRootNode) return moduleLoadGetRootNode;
+    if (lazyGetRootNode == null) {
+        lazyGetRootNode =
+            typeof Node !== 'undefined'
+                ? (captureMethodAtLoad<GetRootNodeFn>(Node, 'getRootNode') ?? null)
+                : null;
+    }
+    return lazyGetRootNode ?? undefined;
+}
+let lazyGetRootNode: GetRootNodeFn | null | undefined = null;

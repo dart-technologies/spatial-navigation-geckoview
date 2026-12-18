@@ -26,6 +26,7 @@ import {
     setActiveElement,
     installBrowserBridge,
     removeBrowserBridge,
+    setElementFromPointHook,
 } from './helpers/dom_env';
 import { handleKeyDown, attachHandlers } from '../navigation/handlers';
 import { refreshFocusables } from '../utils/dom';
@@ -53,7 +54,7 @@ describe('trusted-click-deterministic-toctou', () => {
         // pointerover handler synchronously rearranges layout so the pending
         // coordinates now hit the attacker element.
         let substituted = false;
-        document.elementFromPoint = () => (substituted ? attacker : target);
+        setElementFromPointHook(() => (substituted ? attacker : target));
         target.addEventListener('pointerover', () => {
             substituted = true;
         });
@@ -79,7 +80,7 @@ describe('trusted-click-deterministic-toctou', () => {
         );
         let targetClicks = 0;
         target.click = () => targetClicks++;
-        document.elementFromPoint = () => target;
+        setElementFromPointHook(() => target);
 
         setActiveElement(target);
         setRootAttr('data-spatnav-handler-id', '1');
@@ -105,7 +106,7 @@ describe('trusted-click-deterministic-toctou', () => {
         attacker.click = () => attackerClicks++;
 
         let substituted = false;
-        document.elementFromPoint = () => (substituted ? attacker : target);
+        setElementFromPointHook(() => (substituted ? attacker : target));
         // Flip on focus instead of pointerover: the revalidation happens after
         // BOTH page-visible side effects, so either trigger must be caught.
         target.addEventListener('focus', () => {
@@ -216,14 +217,14 @@ describe('menu-toggle-ancestor-click-redirection', () => {
     function geometricHitTest(
         elements: Array<{ el: HTMLElement; x: number; y: number; w: number; h: number }>
     ) {
-        document.elementFromPoint = (px: number, py: number) => {
+        setElementFromPointHook((px: number, py: number) => {
             // topmost = last painted
             for (let i = elements.length - 1; i >= 0; i--) {
                 const r = elements[i]!;
                 if (px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h) return r.el;
             }
             return null;
-        };
+        });
     }
 
     test('plain aria-haspopup wrapper does not hijack activation of a focused descendant', () => {
@@ -343,7 +344,7 @@ describe('trusted-click-deterministic-toctou-bypass (round 2)', () => {
             rect: { x: 100, y: 100, width: 100, height: 50 },
         });
         let planted = false;
-        document.elementFromPoint = () => (planted ? plantedChild : target);
+        setElementFromPointHook(() => (planted ? plantedChild : target));
         target.addEventListener('pointerover', () => {
             target.appendChild(plantedChild);
             planted = true;
@@ -376,13 +377,13 @@ describe('menu-toggle-ancestor-click-redirection-unfixed (round 2)', () => {
     function geometricHitTest(
         elements: Array<{ el: HTMLElement; x: number; y: number; w: number; h: number }>
     ) {
-        document.elementFromPoint = (px: number, py: number) => {
+        setElementFromPointHook((px: number, py: number) => {
             for (let i = elements.length - 1; i >= 0; i--) {
                 const r = elements[i]!;
                 if (px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h) return r.el;
             }
             return null;
-        };
+        });
     }
 
     test('role=button toggle containing an independent control does not escalate', () => {
@@ -536,13 +537,13 @@ describe('trusted-click-cross-origin-frame-redirection (round 4)', () => {
     function geometricHitTest(
         elements: Array<{ el: HTMLElement; x: number; y: number; w: number; h: number }>
     ) {
-        document.elementFromPoint = (px: number, py: number) => {
+        setElementFromPointHook((px: number, py: number) => {
             for (let i = elements.length - 1; i >= 0; i--) {
                 const r = elements[i]!;
                 if (px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h) return r.el;
             }
             return null;
-        };
+        });
     }
 
     test('iframe covering the entire focused container suppresses the trusted click', () => {
@@ -664,13 +665,13 @@ describe('menu-toggle-ancestor-click-redirection-bypass (round 4)', () => {
     function geometricHitTest(
         elements: Array<{ el: HTMLElement; x: number; y: number; w: number; h: number }>
     ) {
-        document.elementFromPoint = (px: number, py: number) => {
+        setElementFromPointHook((px: number, py: number) => {
             for (let i = elements.length - 1; i >= 0; i--) {
                 const r = elements[i]!;
                 if (px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h) return r.el;
             }
             return null;
-        };
+        });
     }
 
     function buildCleanToggle() {
@@ -857,7 +858,7 @@ describe('menu-submenu-detection-aggregate-walk-dos (round 4)', () => {
         try {
             const { tryCloseOpenMenuToggle } = await import('../navigation/menu_toggle');
             const state = createTestState([]);
-            document.elementFromPoint = () => document.body;
+            setElementFromPointHook(() => document.body);
             tryCloseOpenMenuToggle({
                 actionElement: toggle,
                 state,
@@ -898,7 +899,7 @@ describe('trusted-click-cross-origin-frame-redirection-bypass (round 5)', () => 
         // happy-dom has no layout or shadow hit-testing: the document-level
         // hit is always the host (retargeting), and the shadow-level hit is
         // the frame — exactly what real engines produce for this layout.
-        document.elementFromPoint = () => host;
+        setElementFromPointHook(() => host);
         (shadow as unknown as { elementFromPoint: (x: number, y: number) => Element }).elementFromPoint =
             () => frame;
 
@@ -928,7 +929,7 @@ describe('trusted-click-cross-origin-frame-redirection-bypass (round 5)', () => 
         const inner = document.createElement('span');
         shadow.appendChild(inner);
 
-        document.elementFromPoint = () => host;
+        setElementFromPointHook(() => host);
         (shadow as unknown as { elementFromPoint: (x: number, y: number) => Element }).elementFromPoint =
             () => inner;
 
@@ -954,7 +955,7 @@ describe('trusted-click-cross-origin-frame-redirection-bypass (round 5)', () => 
         // resolved, so the recipient is unproven.
         host.attachShadow({ mode: 'open' });
 
-        document.elementFromPoint = () => host;
+        setElementFromPointHook(() => host);
 
         let hostClicks = 0;
         host.click = () => hostClicks++;
@@ -984,7 +985,7 @@ describe('trusted-click-cross-origin-frame-redirection-bypass (round 5)', () => 
 
         // The outer hit stays the host throughout — only strict COMPOSED
         // identity catches the shadow-child substitution.
-        document.elementFromPoint = () => host;
+        setElementFromPointHook(() => host);
         let swapped = false;
         (shadow as unknown as { elementFromPoint: (x: number, y: number) => Element }).elementFromPoint =
             () => (swapped ? document.createElement('iframe') : innocent);
@@ -1019,13 +1020,13 @@ describe('menu-toggle root shadow escalation (round 5)', () => {
     function geometricHitTest(
         elements: Array<{ el: HTMLElement; x: number; y: number; w: number; h: number }>
     ) {
-        document.elementFromPoint = (px: number, py: number) => {
+        setElementFromPointHook((px: number, py: number) => {
             for (let i = elements.length - 1; i >= 0; i--) {
                 const r = elements[i]!;
                 if (px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h) return r.el;
             }
             return null;
-        };
+        });
     }
 
     test("interactive content in the toggle root's own shadow blocks escalation", () => {
@@ -1091,7 +1092,7 @@ describe('focus-trap-close-search-unbounded-walk (round 5)', () => {
             const state = createTestState([inner], {}, { focusTrapDetection: true });
             state.currentIndex = 0;
             setActiveElement(inner);
-            document.elementFromPoint = () => document.body;
+            setElementFromPointHook(() => document.body);
             moveInDirection({ axis: 'y', sign: 1, name: 'down' }, null, state);
             assert.notEqual(state.currentTrap, null, 'sanity: trap detection actually ran');
         } finally {
@@ -1205,14 +1206,12 @@ describe('modal-dialog-implicit-inert (round 7)', () => {
     afterEach(() => teardownDomEnv());
 
     function makeModal(dialog: HTMLElement): void {
-        // happy-dom does not implement :modal matching semantics — emulate the
-        // platform by patching the dialog's own matches(), exactly the signal
-        // the scan consumes per dialog element.
-        const origMatches = dialog.matches.bind(dialog);
-        dialog.matches = ((selector: string) => {
-            if (selector === ':modal') return true;
-            return origMatches(selector);
-        }) as typeof dialog.matches;
+        // The harness emulates :modal at the prototype level (dom_env.ts) keyed
+        // on the dialog's open state — intrinsic matches reads (R23-05) bypass
+        // instance-level patches entirely, so modality must be genuine platform
+        // state: a showModal() dialog is open and therefore :modal.
+        (dialog as unknown as { showModal?: () => void }).showModal?.();
+        if (!dialog.hasAttribute('open')) dialog.setAttribute('open', '');
     }
 
     test('candidates outside an open modal dialog are excluded; inside are kept', () => {
@@ -1315,17 +1314,17 @@ describe('modal-dialog-implicit-inert (round 7)', () => {
         const btn = attachElement(
             createElement({ tagName: 'button', tabindex: '0', rect: { x: 10, y: 10, width: 80, height: 30 } })
         );
-        const origMatches = Element.prototype.matches;
-        Element.prototype.matches = function (this: Element, selector: string) {
-            if (selector === ':modal') throw new Error('unsupported pseudo-class');
-            return origMatches.call(this, selector);
-        } as typeof Element.prototype.matches;
+        // Unsupported-engine simulation goes through the harness escape hatch:
+        // production reads matches() through the memoized intrinsic capture,
+        // which instance/prototype REASSIGNMENT after capture cannot reach —
+        // the harness wrapper consults this flag before delegating.
+        (globalThis as { __spatialTestModalUnsupported?: boolean }).__spatialTestModalUnsupported = true;
         try {
             const state = createTestState([], {}, {});
             refreshFocusables(state);
             assert.ok(state.focusableElements.includes(btn), 'unsupported engines must not break scans');
         } finally {
-            Element.prototype.matches = origMatches;
+            delete (globalThis as { __spatialTestModalUnsupported?: boolean }).__spatialTestModalUnsupported;
         }
     });
 });
@@ -1381,11 +1380,12 @@ describe('modal scan-cache architecture (round 9)', () => {
     afterEach(() => teardownDomEnv());
 
     function makeModal(dialog: HTMLElement): void {
-        const origMatches = dialog.matches.bind(dialog);
-        dialog.matches = ((selector: string) => {
-            if (selector === ':modal') return true;
-            return origMatches(selector);
-        }) as typeof dialog.matches;
+        // The harness emulates :modal at the prototype level (dom_env.ts) keyed
+        // on the dialog's open state — intrinsic matches reads (R23-05) bypass
+        // instance-level patches entirely, so modality must be genuine platform
+        // state: a showModal() dialog is open and therefore :modal.
+        (dialog as unknown as { showModal?: () => void }).showModal?.();
+        if (!dialog.hasAttribute('open')) dialog.setAttribute('open', '');
     }
 
     test('R8-2: shadow-hosted modal inerts the background even with traverseShadowDom disabled', () => {
@@ -1919,9 +1919,15 @@ describe('round-15 remediations', () => {
             threw = true;
         }
         assert.equal(threw, false, 'modal discovery must not throw on per-element tampering');
-        assert.ok(
-            tagNameReads > 0,
-            'positive control: the throwing getter was actually exercised by the walk'
+        // R23-05 strengthened the semantics: isModalDialog reads tagName through
+        // the intrinsic capture, so the own throwing getter is never even
+        // consulted — tampering is impotent rather than merely isolated. Zero
+        // reads is the correct post-fix signal; the walk completing without a
+        // throw remains the behavioral assertion.
+        assert.equal(
+            tagNameReads,
+            0,
+            'intrinsic tagName reads bypass the own throwing getter entirely — tampering never fires'
         );
     });
 });
@@ -1949,6 +1955,13 @@ describe('round-16 remediations', () => {
             configurable: true,
         });
 
+        // R23-02 strengthened the semantics: the walk reads firstElementChild
+        // through the intrinsic capture, so the throwing own getter never
+        // fires AND the hostile parent's subtree is fully scanned — a
+        // focusable nested INSIDE it is collected, which pre-fix was
+        // impossible (the node was treated as a leaf).
+        const nested = createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } });
+        hostileParent.appendChild(nested);
         const state = createTestState([], {}, {});
         let threw = false;
         try {
@@ -1957,11 +1970,15 @@ describe('round-16 remediations', () => {
             threw = true;
         }
         assert.equal(threw, false, 'scan must not throw on traversal tampering');
-        assert.ok(reads > 0, 'positive control: the throwing getter was exercised');
+        assert.equal(reads, 0, 'intrinsic traversal never consults the throwing own getter');
         assert.ok(state.focusableElements.includes(before), 'element before the hostile one collected');
         assert.ok(
             (state.focusableElements as Element[]).includes(after),
             'discriminator: scan continues past the throwing node'
+        );
+        assert.ok(
+            (state.focusableElements as Element[]).includes(nested),
+            'intrinsic traversal scans the subtree the lying/throwing getter tried to hide'
         );
         delete (hostileParent as unknown as Record<string, unknown>).firstElementChild;
     });
@@ -2283,13 +2300,11 @@ describe('round-17 remediations', () => {
         // throttle window rather than discarding it (pre-fix behavior re-walked
         // and re-cached every flush).
         const dialog = attachElement(createElement({ tagName: 'dialog', rect: { width: 200, height: 200 } }));
-        // happy-dom lacks :modal semantics — patch the dialog's own matches so
-        // re-evaluation genuinely re-discovers it (established pattern from the
-        // round-8 modal tests); otherwise the walk finds nothing and the cache
-        // clears for an environment reason unrelated to the fix.
-        const realMatches = (dialog as unknown as { matches: (s: string) => boolean }).matches?.bind(dialog);
-        (dialog as unknown as { matches: (s: string) => boolean }).matches = (sel: string) =>
-            sel === ':modal' || sel === 'dialog:modal' ? true : realMatches ? realMatches(sel) : false;
+        // Genuine platform modality (the harness emulates :modal from the open
+        // state) — intrinsic matches reads bypass instance-level patches, so
+        // re-evaluation re-discovers the dialog only when it is genuinely open.
+        (dialog as unknown as { showModal?: () => void }).showModal?.();
+        if (!dialog.hasAttribute('open')) dialog.setAttribute('open', '');
         Object.defineProperty(dialog, 'isConnected', {
             get: () => {
                 throw new Error('hostile');
@@ -2387,6 +2402,13 @@ describe('round-17 remediations', () => {
     test('R17-07: getActiveElement tolerates a throwing document.activeElement', async () => {
         const { getActiveElement } = await import('../utils/dom');
         const original = Object.getOwnPropertyDescriptor(document, 'activeElement');
+        // R23-01 discrimination: genuinely focus a button first (BEFORE the trap
+        // is planted, so focus machinery never trips it). Pre-intrinsic, the
+        // throwing own read degraded getActiveElement to null; the R23-01
+        // intrinsic capture bypasses the hostile accessor entirely — the throw
+        // never fires and the genuine focus is returned.
+        const focused = attachElement(createElement({ tagName: 'button', tabindex: '0' }));
+        setActiveElement(focused);
         let reads = 0;
         Object.defineProperty(document, 'activeElement', {
             get: () => {
@@ -2406,8 +2428,12 @@ describe('round-17 remediations', () => {
             else delete (document as unknown as Record<string, unknown>).activeElement;
         }
         assert.equal(threw, false, 'must degrade, not throw');
-        assert.ok(reads > 0, 'positive control: hostile getter executed');
-        assert.equal(result, null, 'degrades to null active element');
+        assert.equal(reads, 0, 'intrinsic capture never consults the throwing own getter');
+        assert.equal(
+            result,
+            focused,
+            'intrinsic read returns genuine focus — the hostile accessor is impotent'
+        );
     });
 
     test('R17-04: incremental insertEntry tolerates throwing group-container getAttribute', async () => {
@@ -2539,18 +2565,18 @@ describe('round-17 remediations', () => {
         delete (el as unknown as Record<string, unknown>).isConnected;
     });
 
-    test('R19-05: lying modal-ness reads cannot force per-flush re-walks', async () => {
+    test('R19-05/R23-05: lying modal-ness reads cannot hide a genuine modal or force re-walks', async () => {
         const dialog = attachElement(createElement({ tagName: 'dialog', rect: { width: 200, height: 200 } }));
-        // The dialog LIES about modality: matches(':modal') returns false though
-        // the element remains connected. isModalDialog fail-softs that to
-        // not-modal — indistinguishable from a genuine close — which pre-fix
-        // bypassed the probeThrew-only throttle and re-walked every flush.
+        // Genuinely modal in platform state — then the dialog LIES about it:
+        // own matches(':modal') returns false. Pre-R23-05 the own read was
+        // authoritative and the modal vanished (filtering silently absent);
+        // the intrinsic read is immune — modality must survive the lie.
+        (dialog as unknown as { showModal?: () => void }).showModal?.();
+        if (!dialog.hasAttribute('open')) dialog.setAttribute('open', '');
         const realMatches = (dialog as unknown as { matches: (s: string) => boolean }).matches?.bind(dialog);
-        let modalReads = 0;
         (dialog as unknown as { matches: (s: string) => boolean }).matches = (sel: string) => {
             if (sel === ':modal' || sel === 'dialog:modal') {
-                modalReads++;
-                return false; // the lie
+                return false; // the lie — impotent against the intrinsic read
             }
             return realMatches ? realMatches(sel) : false;
         };
@@ -2574,7 +2600,16 @@ describe('round-17 remediations', () => {
             document.querySelector = realQS;
         }
         assert.equal(threw, false, 'flush resolution must not throw');
-        assert.ok(modalReads > 0, 'positive control: the lying modal-ness read was exercised');
+        // Positive control for R23-05: the lie must be impotent — the genuine
+        // modal still excludes background candidates after an authoritative scan.
+        const { refreshFocusables } = await import('../utils/dom');
+        const state2 = createTestState([], {}, {});
+        refreshFocusables(state2);
+        assert.equal(
+            state2.scanModalDialog,
+            dialog as unknown as Element,
+            'intrinsic modality detection must see through the lying own matches'
+        );
         assert.ok(
             rewalks <= 1,
             `re-walks must converge — first flush amortizes once, then the cache settles (saw ${rewalks}; pre-fix: one per flush)`
@@ -2606,15 +2641,8 @@ describe('round-17 remediations', () => {
         assert.equal(host.shadowRoot, null, 'positive control: the lie is observable on the own read');
         // document.elementFromPoint must hit our host for the descent to be
         // exercised — shim it at the document level for the duration.
-        const realEFP = document.elementFromPoint.bind(document);
-        (document as unknown as { elementFromPoint: (x: number, y: number) => Element }).elementFromPoint =
-            () => host as unknown as Element;
-        let result;
-        try {
-            result = resolveComposedHit(10, 10);
-        } finally {
-            (document as unknown as { elementFromPoint: unknown }).elementFromPoint = realEFP;
-        }
+        setElementFromPointHook(() => host as unknown as Element);
+        const result = resolveComposedHit(10, 10);
         assert.ok(
             result.frameLikeInChain || !result.fullyResolved,
             'the proof must not report a verified non-frame hit while the shadow boundary lies — pre-fix this was the cross-principal fail-open'
@@ -2627,15 +2655,8 @@ describe('round-17 remediations', () => {
             },
             configurable: true,
         });
-        const realEFP2 = document.elementFromPoint.bind(document);
-        (document as unknown as { elementFromPoint: (x: number, y: number) => Element }).elementFromPoint =
-            () => host as unknown as Element;
-        let result2;
-        try {
-            result2 = resolveComposedHit(10, 10);
-        } finally {
-            (document as unknown as { elementFromPoint: unknown }).elementFromPoint = realEFP2;
-        }
+        setElementFromPointHook(() => host as unknown as Element);
+        const result2 = resolveComposedHit(10, 10);
         assert.ok(
             result2.frameLikeInChain || !result2.fullyResolved,
             'throwing shadow boundary must likewise fail closed'
@@ -2745,40 +2766,247 @@ describe('round-17 remediations', () => {
         const inner = createElement({ tagName: 'button' });
         shadow.appendChild(inner);
         const foreign = attachElement(createElement({ tagName: 'button' }));
-        // Focus machinery in happy-dom: patch document.activeElement to the host.
-        const originalAE = Object.getOwnPropertyDescriptor(document, 'activeElement');
-        Object.defineProperty(document, 'activeElement', {
-            get: () => host,
+        // Genuine focus machinery: happy-dom implements real shadow activeElement
+        // tracking, and the R23-01/R23-03 intrinsic captures bypass own-property
+        // patches entirely — the attack surface (forged nominations) is not
+        // reachable in the harness by construction, which IS the proof shape.
+        setActiveElement(inner as unknown as HTMLElement);
+        assert.equal(
+            (shadow as unknown as { activeElement: Element | null }).activeElement,
+            inner,
+            'control: harness shadow focus tracking is genuine'
+        );
+        // A lying own activeElement on the shadow — the round-22 attack — is now
+        // impotent: the descent reads intrinsically and accepts the genuine member.
+        Object.defineProperty(shadow, 'activeElement', {
+            get: () => foreign,
             configurable: true,
         });
         try {
-            // Attack: the shadow root's own activeElement LIES — nominating a
-            // foreign light-DOM element not contained in the shadow tree.
-            Object.defineProperty(shadow, 'activeElement', {
-                get: () => foreign,
-                configurable: true,
-            });
             const result = getActiveElement();
-            assert.notEqual(
-                result,
-                foreign,
-                'the foreign nomination must be rejected — membership proof fails'
-            );
             assert.equal(
                 result,
-                host,
-                'descent stops at the last verified host rather than accepting the nomination'
+                inner,
+                'intrinsic descent accepts the genuine shadow member — the foreign own-patch never participates'
             );
-            // Negative control: a genuine shadow member IS accepted.
-            Object.defineProperty(shadow, 'activeElement', {
-                get: () => inner,
+            assert.notEqual(result, foreign, 'the foreign nomination is structurally impossible');
+        } finally {
+            delete (shadow as unknown as Record<string, unknown>).activeElement;
+        }
+        // Source-level pin for the membership proof itself (harness cannot reach
+        // the fallback path where forged nominations were possible): the proof
+        // must remain intrinsic and fail-closed.
+        const { readFileSync } = await import('node:fs');
+        const src = readFileSync(new URL('../utils/dom.ts', import.meta.url), 'utf8');
+        assert.ok(
+            src.includes('intrinsicNodeContains'),
+            'the shadow membership proof must verify through the intrinsic capture'
+        );
+    });
+});
+
+describe('round-24 remediations', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => teardownDomEnv());
+
+    test('R23-01: lying document.activeElement cannot nominate a victim as activation target', async () => {
+        const { getActiveElement } = await import('../utils/dom');
+        const genuine = attachElement(createElement({ tagName: 'button', tabindex: '0' }));
+        const victim = attachElement(createElement({ tagName: 'div', tabindex: '0' }));
+        setActiveElement(genuine);
+        assert.equal(document.activeElement, genuine as unknown as Element, 'control: genuine focus tracked');
+        // Attack: own lying activeElement nominates a never-focused victim.
+        Object.defineProperty(document, 'activeElement', {
+            get: () => victim,
+            configurable: true,
+        });
+        let result: Element | null = null;
+        try {
+            result = getActiveElement();
+        } finally {
+            delete (document as unknown as Record<string, unknown>).activeElement;
+        }
+        assert.equal(
+            result,
+            genuine as unknown as Element,
+            'the intrinsic root read must bypass the forged nomination entirely'
+        );
+    });
+
+    test('R23-02: lying firstElementChild cannot hide interactive descendants from the escalation scan', () => {
+        // Escalation activates a focused decorative descendant on the interactive
+        // toggle ancestor — but must REFUSE when the toggle contains an
+        // independent control. The attack: hide that control behind a lying
+        // child-traversal getter so own-read traversal never visits it.
+        const build = () => {
+            const toggle = attachElement(
+                createElement({ tagName: 'div', rect: { x: 100, y: 100, width: 200, height: 60 } })
+            );
+            toggle.setAttribute('role', 'button');
+            toggle.setAttribute('aria-haspopup', 'true');
+            toggle.setAttribute('tabindex', '0');
+            const label = createElement({ tagName: 'span', rect: { x: 110, y: 110, width: 80, height: 20 } });
+            toggle.appendChild(label);
+            return { toggle, label };
+        };
+        const hitTest = (toggle: HTMLElement, label: HTMLElement) => {
+            setElementFromPointHook((px: number, py: number) => {
+                for (const r of [
+                    { el: label, x: 110, y: 110, w: 80, h: 20 },
+                    { el: toggle, x: 100, y: 100, w: 200, h: 60 },
+                ]) {
+                    if (px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h)
+                        return r.el as unknown as Element;
+                }
+                return null;
+            });
+        };
+
+        // Negative control: a clean toggle escalates in this harness setup —
+        // the discrimination baseline the attack case must be compared against.
+        {
+            const { toggle, label } = build();
+            hitTest(toggle, label);
+            setActiveElement(label);
+            setRootAttr('data-spatnav-handler-id', '1');
+            const capture = installBrowserBridge();
+            handleKeyDown(
+                createKeyboardEvent({ key: 'Enter', timeStamp: 961 }),
+                createTestState([label], { handlerId: 1 })
+            );
+            assert.equal(capture.count, 1, 'control: clean toggle escalates — the escalation path is live');
+            const ctlMsg = capture.messages[0] as { x: number; y: number };
+            assert.equal(ctlMsg.x, 400, 'control: escalation clicks the TOGGLE center (device px at dpr 2)');
+            removeBrowserBridge();
+            teardownDomEnv();
+            setupDomEnv();
+        }
+
+        // Attack: same shape, but the toggle also contains an independent
+        // control hidden behind a wrapper whose firstElementChild LIES null.
+        {
+            const { toggle, label } = build();
+            const wrapper = createElement({
+                tagName: 'div',
+                rect: { x: 300, y: 110, width: 60, height: 20 },
+            });
+            toggle.appendChild(wrapper);
+            const hiddenButton = createElement({
+                tagName: 'button',
+                rect: { x: 300, y: 110, width: 60, height: 20 },
+            });
+            wrapper.appendChild(hiddenButton);
+            Object.defineProperty(wrapper, 'firstElementChild', {
+                get: () => null,
                 configurable: true,
             });
-            const honest = getActiveElement();
-            assert.equal(honest, inner, 'negative control: genuine shadow active element accepted');
-        } finally {
-            if (originalAE) Object.defineProperty(document, 'activeElement', originalAE);
-            else delete (document as unknown as Record<string, unknown>).activeElement;
+            hitTest(toggle, label);
+            setActiveElement(label);
+            setRootAttr('data-spatnav-handler-id', '1');
+            const capture = installBrowserBridge();
+            try {
+                handleKeyDown(
+                    createKeyboardEvent({ key: 'Enter', timeStamp: 962 }),
+                    createTestState([label], { handlerId: 1 })
+                );
+            } finally {
+                delete (wrapper as unknown as Record<string, unknown>).firstElementChild;
+            }
+            // Escalation is observable through the click COORDINATES: escalation
+            // clicks the toggle center (400, 260 device px); refusal falls back
+            // to ordinary activation of the label — its own center (300, 240).
+            assert.equal(capture.count, 1, 'ordinary activation still earns the trusted click');
+            const atkMsg = capture.messages[0] as { x: number; y: number };
+            assert.equal(
+                atkMsg.x,
+                300,
+                'intrinsic traversal must find the hidden independent control — no escalation to the toggle center'
+            );
+            assert.equal(atkMsg.y, 240, 'the click targets the genuinely focused label, not the toggle');
+            removeBrowserBridge();
         }
+    });
+
+    test('R23-03: composed-hit membership cannot be self-verified by a lying shadow contains', async () => {
+        const { resolveComposedHit } = await import('../navigation/click_utils');
+        const host = attachElement(createElement({ tagName: 'div', rect: { width: 100, height: 50 } }));
+        const shadow = host.attachShadow({ mode: 'open' });
+        const foreign = attachElement(createElement({ tagName: 'button' }));
+        // Shim the shadow hit-test to return a FOREIGN element (fake hit-test),
+        // and arm the shadow's own contains=()=>true so a face-value membership
+        // check would certify the forgery.
+        (shadow as unknown as { elementFromPoint: (x: number, y: number) => Element }).elementFromPoint =
+            () => foreign as unknown as Element;
+        Object.defineProperty(shadow, 'contains', {
+            value: () => true,
+            configurable: true,
+        });
+        setElementFromPointHook(() => host as unknown as Element);
+        const result = resolveComposedHit(10, 10);
+        delete (shadow as unknown as Record<string, unknown>).contains;
+        assert.equal(
+            result.fullyResolved,
+            false,
+            'intrinsic membership verification must reject the self-certified foreign hit'
+        );
+        assert.notEqual(
+            result.deepest,
+            foreign as unknown as Element,
+            'the foreign hit must never become the click target'
+        );
+    });
+
+    test('R23-04: lying parentElement cannot forge containment inside a modal', async () => {
+        const { containsShadowAware } = await import('../utils/dom-walk');
+        const modal = attachElement(createElement({ tagName: 'dialog', rect: { width: 200, height: 200 } }));
+        const outside = attachElement(createElement({ tagName: 'button' }));
+        assert.equal(
+            containsShadowAware(modal as unknown as Element, outside as unknown as Element),
+            false,
+            'control: unrelated button is not within the modal'
+        );
+        // Attack: the background button's own parentElement LIES — pointing at
+        // the modal, which face-value ancestry walking reads as containment.
+        Object.defineProperty(outside, 'parentElement', {
+            get: () => modal,
+            configurable: true,
+        });
+        const forged = containsShadowAware(modal as unknown as Element, outside as unknown as Element);
+        delete (outside as unknown as Record<string, unknown>).parentElement;
+        assert.equal(forged, false, 'intrinsic ancestry must see through the forged parent hop');
+    });
+
+    test('R23-05: lying shadowRoot cannot suppress shadow-hosted modal discovery', async () => {
+        // Light-scan mode: the composed modal pass only runs when the scan
+        // observes a dialog or shadow host. A host whose own shadowRoot LIES
+        // null must not be able to suppress discovery of the modal inside its
+        // genuine shadow tree.
+        const host = attachElement(createElement({ tagName: 'div', rect: { width: 400, height: 400 } }));
+        const shadow = host.attachShadow({ mode: 'open' });
+        const dialog = createElement({ tagName: 'dialog', rect: { x: 0, y: 0, width: 200, height: 200 } });
+        shadow.appendChild(dialog);
+        (dialog as unknown as { showModal?: () => void }).showModal?.();
+        if (!dialog.hasAttribute('open')) dialog.setAttribute('open', '');
+        const insideBtn = createElement({
+            tagName: 'button',
+            tabindex: '0',
+            rect: { x: 10, y: 10, width: 80, height: 30 },
+        });
+        dialog.appendChild(insideBtn);
+        Object.defineProperty(host, 'shadowRoot', {
+            get: () => null,
+            configurable: true,
+        });
+        const state = createTestState([], {}, {});
+        try {
+            refreshFocusables(state);
+        } finally {
+            delete (host as unknown as Record<string, unknown>).shadowRoot;
+        }
+        assert.equal(
+            state.scanModalDialog,
+            dialog as unknown as Element,
+            'intrinsic shadow signals must discover the modal despite the lying host'
+        );
     });
 });

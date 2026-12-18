@@ -11,6 +11,9 @@ import {
     intrinsicShadowRootGet,
     intrinsicShadowActiveGet,
     intrinsicNodeContains,
+    intrinsicDocumentActiveGet,
+    intrinsicTagNameGet,
+    intrinsicMatches,
 } from './intrinsic';
 import {
     FocusGroup,
@@ -212,9 +215,23 @@ function findFocusablesDeep(
                 // slot.assignedElements() would materialize the full assigned array
                 // up front — exactly what this bounded walk exists to avoid.
                 const host = element as HTMLElement;
-                if (host.shadowRoot && !visited.has(host.shadowRoot)) {
+                // Intrinsic shadow read (R23-05): in deep-scan mode this
+                // descent is also the modal-collection path — a lying own
+                // shadowRoot=null hides shadow-hosted dialogs from discovery
+                // and their inertness scoping never applies.
+                let hostShadow: ShadowRoot | null = null;
+                const hostShadowGet = intrinsicShadowRootGet();
+                try {
+                    hostShadow =
+                        typeof hostShadowGet === 'function'
+                            ? (hostShadowGet.call(host) ?? null)
+                            : (host.shadowRoot ?? null);
+                } catch {
+                    hostShadow = null;
+                }
+                if (hostShadow && !visited.has(hostShadow)) {
                     const shadowResults = findFocusablesDeep(
-                        host.shadowRoot,
+                        hostShadow,
                         config,
                         groupContainers,
                         visited,
@@ -618,7 +635,14 @@ export function getActiveElement(): Element | null {
     // rather than escaping every keydown/refresh caller.
     let active: Element | null = null;
     try {
-        active = document.activeElement;
+        // Intrinsic-first (R23-01): this read is the ROOT nomination of the
+        // activation-target chain — an own document.activeElement getter can
+        // nominate any element as user-focused, and every downstream shadow
+        // step being intrinsic does not help if the root is forged. The
+        // intrinsic getter bypasses own/prototype tampering entirely; the own
+        // read is the harness-only fallback where no capture exists.
+        const docActiveGet = intrinsicDocumentActiveGet();
+        active = typeof docActiveGet === 'function' ? docActiveGet.call(document) : document.activeElement;
     } catch {
         return null;
     }
@@ -657,9 +681,18 @@ export function getActiveElement(): Element | null {
         if (!shadowActive || shadowActive === active) break;
         // Membership proof: the nominated element must belong to this shadow
         // tree — a lying activeElement nomination outside it is rejected.
+        // Intrinsic contains (R23-03): in fallback embeddings where the
+        // nomination itself came from an own read, an own contains=()=>true
+        // would let the attacker verify their own forgery. Unverifiable
+        // containment fails closed — the descent stops at the last verified
+        // host rather than accepting the nomination.
         let member = false;
+        const containsFn = intrinsicNodeContains();
         try {
-            member = shadow.contains(shadowActive);
+            member =
+                typeof containsFn === 'function'
+                    ? containsFn.call(shadow, shadowActive) === true
+                    : shadow.contains(shadowActive) === true;
         } catch {
             member = false;
         }
@@ -818,10 +851,16 @@ function hasInertAncestor(el: Element): boolean {
  * pseudo-class degrade to false (no modal filtering) rather than throwing.
  */
 function isModalDialog(el: Element): boolean {
-    // tagName read inside the try as well (R14-01): own throwing tagName
-    // getters are the same per-element tampering vector as throwing matches.
+    // Intrinsic reads (R23-05): modality decides page-wide candidate
+    // exclusion, so its evidence must be ground truth — own tagName/matches
+    // reads let a genuine dialog hide (filtering silently absent) or a plain
+    // element masquerade (page-wide exclusion). Unverifiable fails closed to
+    // not-modal, matching the historical throwing-accessor degradation.
     try {
-        return el.tagName === 'DIALOG' && el.matches(':modal');
+        const tagGet = intrinsicTagNameGet();
+        const tag = typeof tagGet === 'function' ? tagGet.call(el) : ((el as HTMLElement).tagName as unknown);
+        if (tag !== 'DIALOG') return false;
+        return intrinsicMatches(el, ':modal') === true;
     } catch {
         return false;
     }
@@ -1134,12 +1173,44 @@ export function refreshFocusables(state: SpatialNavState): void {
                 // Cheap one-read-per-element signals that gate the modal pass
                 // below: without any dialog or shadow host in the light tree the
                 // composed pass provably finds nothing, and most pages skip it.
-                if (!sawDialog && el.tagName === 'DIALOG') sawDialog = true;
+                // Intrinsic signal reads (R23-05): these cheap gates decide
+                // whether the composed modal pass runs at all — own reads
+                // would let a lying element suppress the very scan that
+                // discovers its modality. Unverifiable reads fail toward
+                // RUNNING the pass (cost-positive, bounded, correctness-closed).
+                if (!sawDialog) {
+                    const tagGet = intrinsicTagNameGet();
+                    let tag: unknown = null;
+                    let tagVerifiable = true;
+                    try {
+                        tag =
+                            typeof tagGet === 'function'
+                                ? tagGet.call(el)
+                                : ((el as HTMLElement).tagName as unknown);
+                        if (typeof tagGet !== 'function') tagVerifiable = false;
+                    } catch {
+                        tagVerifiable = false;
+                    }
+                    if (tag === 'DIALOG' || !tagVerifiable) sawDialog = true;
+                }
                 // The extension's own overlay host always carries an open shadow
                 // root; counting it would defeat this gate in every production
                 // page. It is extension chrome, not page content (R10-01).
-                if (!sawShadowHost && el !== state.overlayHost && (el as HTMLElement).shadowRoot)
-                    sawShadowHost = true;
+                if (!sawShadowHost && el !== state.overlayHost) {
+                    const gateShadowGet = intrinsicShadowRootGet();
+                    let hostShadow: unknown = null;
+                    let shadowVerifiable = true;
+                    try {
+                        hostShadow =
+                            typeof gateShadowGet === 'function'
+                                ? gateShadowGet.call(el)
+                                : ((el as HTMLElement).shadowRoot as unknown);
+                        if (typeof gateShadowGet !== 'function') shadowVerifiable = false;
+                    } catch {
+                        shadowVerifiable = false;
+                    }
+                    if (hostShadow || !shadowVerifiable) sawShadowHost = true;
+                }
                 const innermost = tracker ? tracker.visit(el as HTMLElement, depth) : null;
                 if (el.matches(focusableSelector)) {
                     collected.push(el as HTMLElement);

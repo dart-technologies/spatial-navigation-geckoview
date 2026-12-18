@@ -9,7 +9,14 @@
  */
 
 import { createLogger, warnThrottled } from './logger';
-import { intrinsicShadowRootGet } from './intrinsic';
+import {
+    intrinsicShadowRootGet,
+    intrinsicFirstElementChild,
+    intrinsicNextElementSibling,
+    intrinsicParentElementGet,
+    intrinsicShadowHostGet,
+    intrinsicGetRootNode,
+} from './intrinsic';
 
 const log = createLogger('DOM');
 
@@ -29,6 +36,15 @@ export const MAX_SCAN_NODES = 100_000;
  * siblings; it can only degrade its own page.
  */
 function safeFirstChild(node: ParentNode): Element | null {
+    // Intrinsic-first (R23-02): this walk backs security proofs (menu-toggle
+    // escalation scanning for interactive descendants, composed-hit subtree
+    // inspection), and an own firstElementChild getter LYING null hides an
+    // entire subtree from those proofs — the non-throwing successor to the
+    // R15-01 throwing getter. Intrinsic reads are ground truth in every
+    // production embedding; the guarded own read is the harness-only fallback
+    // where no capture exists.
+    const intrinsic = intrinsicFirstElementChild(node);
+    if (intrinsic !== undefined) return intrinsic;
     try {
         return node.firstElementChild;
     } catch {
@@ -37,6 +53,9 @@ function safeFirstChild(node: ParentNode): Element | null {
 }
 
 function safeNextSibling(node: Element): Element | null {
+    // Intrinsic-first — see safeFirstChild (R23-02).
+    const intrinsic = intrinsicNextElementSibling(node);
+    if (intrinsic !== undefined) return intrinsic;
     try {
         return node.nextElementSibling;
     } catch {
@@ -225,22 +244,35 @@ export function getBoundedTextContent(root: Node, maxChars = 256, maxNodes = 100
  * a top-level shadow child is the shadow host.
  */
 export function getShadowAwareParent(element: Element): Element | null {
-    // parentElement is attacker-overridable per element (R16-05): an own
-    // throwing getter otherwise aborts scoring containment checks and geometry
-    // resolution for the entire candidate batch. Unreadable means no parent —
-    // the element degrades to root-level containment, which is fail-open only
-    // toward its own page.
+    // Intrinsic reads throughout (R23-04): containment proofs built on this
+    // primitive (modal implicit-inert filtering, focus-group and CSS
+    // containment in scoring) are SECURITY gates — an own parentElement getter
+    // can point INTO the modal/group and falsely claim containment, and an own
+    // getRootNode can fabricate a shadow hop. Intrinsic reads return ground
+    // truth, so a verified hop needs no cross-check; where no capture exists
+    // (harness embeddings) the guarded own reads are the documented fallback.
+    // An unreadable hop ends the chain — ancestry that cannot be verified is
+    // no ancestry, which fails CLOSED for the containment consumers (treated
+    // as not-within).
     let parent: Element | null = null;
+    const parentGet = intrinsicParentElementGet();
     try {
-        parent = element.parentElement;
+        parent =
+            typeof parentGet === 'function'
+                ? (parentGet.call(element) ?? null)
+                : (element.parentElement ?? null);
     } catch {
         return null;
     }
     if (parent) return parent;
     try {
-        const root = element.getRootNode?.();
+        const getRootNode = intrinsicGetRootNode();
+        const root = typeof getRootNode === 'function' ? getRootNode.call(element) : element.getRootNode?.();
         if (root && root.nodeType === 11) {
-            return ((root as ShadowRoot).host as Element | null) ?? null;
+            const hostGet = intrinsicShadowHostGet();
+            return typeof hostGet === 'function'
+                ? (hostGet.call(root as ShadowRoot) ?? null)
+                : (((root as ShadowRoot).host as Element | null) ?? null);
         }
     } catch {
         // Detached/mock nodes may not support getRootNode.

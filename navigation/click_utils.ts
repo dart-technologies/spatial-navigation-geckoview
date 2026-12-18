@@ -175,10 +175,16 @@ export function resolveComposedHit(x: number, y: number): ComposedHitResolution 
         }
         if (!inner || inner === deepest) break; // genuine termination — nothing deeper hit
         // A hit result outside the shadow tree is proof of a fake hit-test —
-        // unverifiable, fail closed.
+        // unverifiable, fail closed. Intrinsic contains (R23-03): wherever the
+        // hit-test itself fell back to an own read, an own contains=()=>true
+        // would be the attacker verifying their own forgery.
         let innerIsComposedMember = false;
+        const containsFn = intrinsicNodeContains();
         try {
-            innerIsComposedMember = shadow.contains(inner);
+            innerIsComposedMember =
+                typeof containsFn === 'function'
+                    ? containsFn.call(shadow, inner) === true
+                    : shadow.contains(inner) === true;
         } catch {
             innerIsComposedMember = false;
         }

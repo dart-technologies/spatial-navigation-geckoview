@@ -24,6 +24,7 @@ import {
     setActiveElement,
     installBrowserBridge,
     removeBrowserBridge,
+    setElementFromPointHook,
 } from './helpers/dom_env';
 import {
     handleKeyDown,
@@ -34,7 +35,7 @@ import {
 
 /** happy-dom has no layout hit-testing; force a verified in-target hit for native-click tests. */
 function mockHitTarget(target: Element): void {
-    document.elementFromPoint = () => target;
+    setElementFromPointHook(() => target);
 }
 
 // ---------------------------------------------------------------------------
@@ -182,7 +183,7 @@ describe('handleKeyDown: trusted-click hardening', () => {
         occluder.click = () => occluderClicks++;
 
         setActiveElement(target);
-        document.elementFromPoint = () => occluder;
+        setElementFromPointHook(() => occluder);
         setRootAttr('data-spatnav-handler-id', '1');
         const capture = installBrowserBridge();
 
@@ -212,7 +213,7 @@ describe('handleKeyDown: trusted-click hardening', () => {
         target.click = () => targetClicks++;
         occluder.click = () => occluderClicks++;
         setActiveElement(target);
-        document.elementFromPoint = () => occluder;
+        setElementFromPointHook(() => occluder);
         setRootAttr('data-spatnav-handler-id', '1');
         const capture = installBrowserBridge();
 

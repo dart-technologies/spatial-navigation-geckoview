@@ -10,7 +10,13 @@ import { test, describe, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { clampToViewport, pickClickPoint } from '../navigation/click_utils';
-import { setupDomEnv, teardownDomEnv, createElement, attachElement } from './helpers/dom_env';
+import {
+    setupDomEnv,
+    teardownDomEnv,
+    createElement,
+    attachElement,
+    setElementFromPointHook,
+} from './helpers/dom_env';
 
 describe('clampToViewport', () => {
     beforeEach(() => setupDomEnv({ innerWidth: 1920, innerHeight: 1080 }));
@@ -59,10 +65,10 @@ describe('pickClickPoint', () => {
             })
         );
         // Override elementFromPoint to return target on center, else null.
-        document.elementFromPoint = (x, y) => {
+        setElementFromPointHook((x, y) => {
             if (x === 150 && y === 225) return target;
             return null;
-        };
+        });
         const result = pickClickPoint(target);
         assert.equal(result.label, 'center');
         assert.equal(result.hit, target);
@@ -77,7 +83,7 @@ describe('pickClickPoint', () => {
         );
         const child = createElement({ tagName: 'span' });
         (target as unknown as { appendChild: (n: unknown) => void }).appendChild(child);
-        document.elementFromPoint = () => child;
+        setElementFromPointHook(() => child);
         const result = pickClickPoint(target);
         assert.equal(result.hit, child);
     });

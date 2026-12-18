@@ -66,6 +66,37 @@ export function setupDomEnv(options: DomEnvOptions = {}): DomEnv {
         window.document.body.innerHTML = options.html;
     }
 
+    // happy-dom does not implement :modal matching semantics — emulate the
+    // platform at the PROTOTYPE level. Production modality detection reads
+    // matches() through a captured intrinsic (immune to instance-level
+    // patching, R23-05), so the simulation must live where the capture can
+    // see it: the prototype itself, installed before the first scan resolves
+    // the lazy capture. The capture memoizes the FIRST window's wrapper for
+    // the whole file — sound because the wrapper consults only instance
+    // state (tagName/open) and happy-dom is brandless across windows.
+    // Escape hatch for unsupported-engine simulation: set
+    // globalThis.__spatialTestModalUnsupported and the wrapper throws on
+    // ':modal', exactly like a pre-:modal engine.
+    const matchesProto = window.Element.prototype as unknown as {
+        matches: (selector: string) => boolean;
+        __spatialModalEmulated?: boolean;
+    };
+    if (!matchesProto.__spatialModalEmulated) {
+        const originalMatches = matchesProto.matches;
+        matchesProto.matches = function (this: Element, selector: string): boolean {
+            if (selector === ':modal') {
+                if (
+                    (globalThis as { __spatialTestModalUnsupported?: boolean }).__spatialTestModalUnsupported
+                ) {
+                    throw new Error('unsupported pseudo-class');
+                }
+                return this.tagName === 'DIALOG' && (this as unknown as { open?: boolean }).open === true;
+            }
+            return originalMatches.call(this, selector);
+        };
+        matchesProto.__spatialModalEmulated = true;
+    }
+
     // Expose the standard browser globals the production code uses directly.
     const g = globalThis as unknown as {
         window: Window;
@@ -100,6 +131,76 @@ export function setupDomEnv(options: DomEnvOptions = {}): DomEnv {
     g.HTMLElement = window.HTMLElement as unknown as typeof HTMLElement;
     g.Element = window.Element as unknown as typeof Element;
     g.Node = window.Node as unknown as typeof Node;
+    // Constructor globals the intrinsic captures resolve against (R23-*):
+    // production browsers expose these universally; the harness must too.
+    (g as { Document?: unknown }).Document = window.Document;
+    (g as { DocumentFragment?: unknown }).DocumentFragment = window.DocumentFragment;
+    (g as { ShadowRoot?: unknown }).ShadowRoot = (window as unknown as { ShadowRoot?: unknown }).ShadowRoot;
+    // Platform-faithfulness bridge: real browsers expose activeElement as an
+    // accessor on Document.prototype; happy-dom implements it deeper in the
+    // instance chain. Copy the genuine accessor onto the prototype so the
+    // production intrinsic capture (which reads Document.prototype) resolves
+    // in the harness exactly as it does in production — instance-level hostile
+    // overrides are then bypassed by intrinsic reads in tests the same way.
+    const docProto = window.Document.prototype as object;
+    if (!Object.getOwnPropertyDescriptor(docProto, 'activeElement')) {
+        let chain: object | null = window.document as unknown as object;
+        let genuine: PropertyDescriptor | undefined;
+        while (chain) {
+            const desc = Object.getOwnPropertyDescriptor(chain, 'activeElement');
+            if (desc?.get) {
+                genuine = desc;
+                break;
+            }
+            chain = Object.getPrototypeOf(chain) as object | null;
+        }
+        if (genuine?.get) {
+            Object.defineProperty(docProto, 'activeElement', {
+                get: genuine.get,
+                configurable: true,
+            });
+        }
+    }
+
+    // Hit-test platform hook: production reads document.elementFromPoint
+    // through a memoized intrinsic capture (R20-01/R21-01), so test control of
+    // hit results must live at the PROTOTYPE the capture resolves — own
+    // assignments on the document instance are bypassed exactly like hostile
+    // page tampering. happy-dom's native implementation returns null always
+    // (no layout engine), so replacing it costs nothing. The shim delegates
+    // to a mutable global hook reset by every setupDomEnv — the capture
+    // memoizes the shim once per file while per-test control stays live.
+    const hitTestShim = function (this: Document, x: number, y: number): Element | null {
+        const hook = (
+            globalThis as { __spatialTestElementFromPoint?: (x: number, y: number) => Element | null }
+        ).__spatialTestElementFromPoint;
+        return hook ? hook(x, y) : null;
+    };
+    // happy-dom implements the document instance's prototype chain on an
+    // INTERNAL Document class distinct from the exposed window.Document — the
+    // instance never inherits window.Document.prototype. Shim both: the
+    // instance-chain object (so plain reads hit the hook) and the exposed
+    // prototype (what the production intrinsic capture resolves).
+    const shimTargets: object[] = [window.Document.prototype as object];
+    let chainObj: object | null = window.document as unknown as object;
+    while (chainObj) {
+        if (
+            Object.prototype.hasOwnProperty.call(chainObj, 'elementFromPoint') &&
+            !shimTargets.includes(chainObj)
+        ) {
+            shimTargets.push(chainObj);
+            break;
+        }
+        chainObj = Object.getPrototypeOf(chainObj) as object | null;
+    }
+    for (const target of shimTargets) {
+        const mut = target as { elementFromPoint?: unknown; __spatialHitTestShimmed?: boolean };
+        if (!mut.__spatialHitTestShimmed) {
+            mut.elementFromPoint = hitTestShim;
+            mut.__spatialHitTestShimmed = true;
+        }
+    }
+    delete (globalThis as { __spatialTestElementFromPoint?: unknown }).__spatialTestElementFromPoint;
     g.MouseEvent = window.MouseEvent as unknown as typeof MouseEvent;
     g.KeyboardEvent = window.KeyboardEvent as unknown as typeof KeyboardEvent;
     // happy-dom doesn't export PointerEvent; alias to MouseEvent which production code feature-detects.
@@ -587,6 +688,19 @@ export function setActiveElement(el: HTMLElement | null): void {
     } else {
         (activeWindow.document.activeElement as unknown as HTMLElement | null)?.blur?.();
     }
+}
+
+/**
+ * Control what the platform hit-test returns (the harness shim on
+ * Document.prototype.elementFromPoint). Intrinsic hit-test reads resolve to
+ * the shim, so this is the only effective control — own assignments on the
+ * document instance are bypassed by the production intrinsic capture.
+ * Automatically reset by the next setupDomEnv().
+ */
+export function setElementFromPointHook(fn: ((x: number, y: number) => Element | null) | null): void {
+    const g = globalThis as { __spatialTestElementFromPoint?: unknown };
+    if (fn) g.__spatialTestElementFromPoint = fn;
+    else delete g.__spatialTestElementFromPoint;
 }
 
 // ---------------------------------------------------------------------------
