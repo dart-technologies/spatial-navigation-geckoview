@@ -4031,7 +4031,14 @@ body *:focus, body *:focus-visible {
             const entry = state.focusables[i];
             if (!entry || !entry.element)
                 continue;
-            updateEntryGeometry(entry, state);
+            // Per-candidate isolation (R18-02): same containment as
+            // chooseBestCandidate — one throwing entry must not abort wrap scoring.
+            try {
+                updateEntryGeometry(entry, state);
+            }
+            catch {
+                continue;
+            }
             if (!entry.rect || entry.width <= 1 || entry.height <= 1)
                 continue;
             if (wrapRestrictedGroup && !containsShadowAware(wrapRestrictedGroup.element, entry.element))
@@ -5003,6 +5010,29 @@ body *:focus, body *:focus-visible {
      */
     const modalReevalAt = new WeakMap();
     const MODAL_REEVAL_MIN_INTERVAL_MS = 2000;
+    /**
+     * The intrinsic isConnected getter, captured eagerly at module load (R18-06 —
+     * same pattern as the R17-01 tagName capture). A cached modal dialog whose own
+     * isConnected getter LIES false (non-throwing) bypassed the throwing-probe
+     * throttle and forced a full composed re-evaluation walk on every flush — the
+     * same amplification as R16-07 through the non-throwing door. The intrinsic
+     * read is immune to own overrides, and genuine detachment is still observed
+     * truthfully, so legitimate cache invalidation is unaffected.
+     */
+    const moduleLoadIsConnectedGet = typeof Node !== 'undefined'
+        ? Object.getOwnPropertyDescriptor(Node.prototype, 'isConnected')?.get
+        : undefined;
+    function intrinsicIsConnected(el) {
+        const get = moduleLoadIsConnectedGet;
+        if (typeof get !== 'function')
+            return null; // unavailable — caller falls back
+        try {
+            return get.call(el);
+        }
+        catch {
+            return null;
+        }
+    }
     function resolveFlushModalDialog(state) {
         const cached = state.scanModalDialog;
         if (cached === null) {
@@ -5014,11 +5044,25 @@ body *:focus, body *:focus-visible {
         }
         let valid = false;
         let probeThrew = false;
-        try {
-            valid = cached.isConnected && isModalDialog(cached);
+        // Prefer the intrinsic connection read: own isConnected overrides —
+        // throwing OR lying — are invisible to it (R18-06). Only when the intrinsic
+        // read is unavailable does the own property participate at all.
+        const intrinsic = intrinsicIsConnected(cached);
+        if (intrinsic !== null) {
+            try {
+                valid = intrinsic && isModalDialog(cached);
+            }
+            catch {
+                probeThrew = true;
+            }
         }
-        catch {
-            probeThrew = true;
+        else {
+            try {
+                valid = cached.isConnected && isModalDialog(cached);
+            }
+            catch {
+                probeThrew = true;
+            }
         }
         if (valid)
             return cached;
@@ -5034,6 +5078,11 @@ body *:focus, body *:focus-visible {
             }
             modalReevalAt.set(state, Date.now());
         }
+        // intrinsic === false (genuine detachment) and non-throwing invalid probes
+        // both land here without throttling — exactly the pre-existing amortized
+        // behavior for genuine modal churn. Lying own isConnected getters never
+        // reach this point at all (R18-06): the intrinsic read above either
+        // validated the cache or reported true detachment.
         // The cached modal vanished through the one incremental-visible transition
         // (detachment) or closed without a scan in between. Re-evaluate once and
         // re-cache — the walk is amortized to genuine modal churn, not per-flush.
@@ -7336,7 +7385,11 @@ body *:focus, body *:focus-visible {
      */
     function safeGetAttr(el, attr) {
         try {
-            return el.getAttribute(attr);
+            // Type-check the result (R18-05): a hostile getAttribute override need
+            // not throw — returning a non-string object breaks every downstream
+            // .toLowerCase/.split consumer. Non-strings degrade to absent.
+            const v = el.getAttribute(attr);
+            return typeof v === 'string' ? v : null;
         }
         catch {
             return null;
@@ -7379,22 +7432,35 @@ body *:focus, body *:focus-visible {
      * that feeds a cross-principal security gate, so it is the one place identity
      * must be intrinsic rather than merely throw-guarded.
      */
-    // Lazy-memoized rather than eager: module evaluation order in unusual
-    // embeddings (test harnesses that import before DOM globals exist) must not
-    // throw at module scope nor permanently latch the fail-closed-absent state.
-    let intrinsicTagNameGet = null;
+    /**
+     * The intrinsic tagName getter (R17-01/R18-01). Capture is EAGER at module
+     * load — the earliest moment available — because in shared-realm deployments
+     * a page script running after bundle load but before first use could
+     * otherwise poison Element.prototype.tagName and have the poisoned getter
+     * memoized (R18-01). The lazy fallback inside resolveIntrinsicTagNameGet
+     * exists ONLY for non-DOM embeddings (test harnesses that import before
+     * installing DOM globals); production content-script/module evaluation always
+     * has Element defined, so production captures eagerly and the fallback never
+     * runs. Own-property overrides and post-capture prototype tampering are both
+     * invisible to the captured reference regardless.
+     */
+    const moduleLoadTagNameGet = typeof Element !== 'undefined'
+        ? Object.getOwnPropertyDescriptor(Element.prototype, 'tagName')?.get
+        : undefined;
+    let lazyTagNameGet = null;
     function resolveIntrinsicTagNameGet() {
-        // `== null` covers both the unresolved null sentinel and a prior undefined
-        // resolution — an unavailable-at-first-use capture must NOT latch, since
-        // embeddings where the DOM arrives after module evaluation would otherwise
-        // fail closed forever.
-        if (intrinsicTagNameGet == null) {
-            intrinsicTagNameGet =
+        if (moduleLoadTagNameGet)
+            return moduleLoadTagNameGet;
+        // Fallback path for non-DOM-at-load embeddings only: resolve once a DOM
+        // exists. Re-resolution when unavailable is deliberate — a missing-at-load
+        // DOM must not latch permanent fail-closed.
+        if (lazyTagNameGet == null) {
+            lazyTagNameGet =
                 typeof Element !== 'undefined'
                     ? (Object.getOwnPropertyDescriptor(Element.prototype, 'tagName')?.get ?? null)
                     : null;
         }
-        return intrinsicTagNameGet ?? undefined;
+        return lazyTagNameGet ?? undefined;
     }
     function isFrameLikeElement(el) {
         if (!el)
@@ -7608,7 +7674,15 @@ body *:focus, body *:focus-visible {
     function looksLikeSubmenu(el, budget) {
         if (budget.nodes <= 0)
             return false;
-        const tag = el.tagName.toLowerCase();
+        // Guarded per R18-04: classification reads on page-owned elements degrade
+        // to non-matching rather than escaping the close path.
+        let tag = '';
+        try {
+            tag = typeof el.tagName === 'string' ? el.tagName.toLowerCase() : '';
+        }
+        catch {
+            return false;
+        }
         if (tag === 'ul' || tag === 'ol')
             return true;
         const role = safeGetAttr(el, 'role');
@@ -7629,7 +7703,15 @@ body *:focus, body *:focus-visible {
         while (current && depth < NAV_ROOT_DEPTH_LIMIT) {
             if (budget.nodes <= 0)
                 return null;
-            const tagName = current.tagName?.toLowerCase();
+            // Optional chaining does not contain a throwing own getter or a
+            // non-string return (R18-04) — degrade this node to non-matching.
+            let tagName = '';
+            try {
+                tagName = typeof current.tagName === 'string' ? current.tagName.toLowerCase() : '';
+            }
+            catch {
+                tagName = '';
+            }
             if (tagName === 'nav' || tagName === 'header')
                 return current;
             const role = safeGetAttr(current, 'role');
@@ -8322,13 +8404,22 @@ body *:focus, body *:focus-visible {
         catch {
             // ignore
         }
-        const actionTag = actionElement.tagName.toLowerCase();
+        let actionTag = '';
+        try {
+            // Guarded per R18-03: the escalated action element is as attacker-
+            // controlled as the active element — an unreadable tag degrades to
+            // the empty tag (non-native activation path), never escapes.
+            actionTag = typeof actionElement.tagName === 'string' ? actionElement.tagName.toLowerCase() : '';
+        }
+        catch {
+            actionTag = '';
+        }
         const actionRole = safeGetAttr(actionElement, 'role');
         const isMenuToggle = isMenuToggleElement(actionElement);
         // Native click is needed for elements that gate behavior on Trusted events:
         // anchors without href, role=button divs/spans, custom interactive elements,
         // or media (lightboxes/players). See NATIVE_CLICK_TAGS.
-        const wantsNativeClick = (actionTag === 'a' && !actionElement.hasAttribute('href')) ||
+        const wantsNativeClick = (actionTag === 'a' && safeGetAttr(actionElement, 'href') === null) ||
             NATIVE_CLICK_TAGS.has(actionTag) ||
             actionRole === 'button';
         // `browser` (Firefox) and `chrome` (Chromium) may both be undeclared in

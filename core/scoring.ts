@@ -497,7 +497,13 @@ export function findWrapCandidate(
         const entry = state.focusables[i];
         if (!entry || !entry.element) continue;
 
-        updateEntryGeometry(entry, state);
+        // Per-candidate isolation (R18-02): same containment as
+        // chooseBestCandidate — one throwing entry must not abort wrap scoring.
+        try {
+            updateEntryGeometry(entry, state);
+        } catch {
+            continue;
+        }
         if (!entry.rect || entry.width <= 1 || entry.height <= 1) continue;
         if (wrapRestrictedGroup && !containsShadowAware(wrapRestrictedGroup.element, entry.element)) continue;
 

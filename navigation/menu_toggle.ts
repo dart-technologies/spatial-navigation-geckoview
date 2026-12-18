@@ -74,7 +74,14 @@ function hasInteractiveDescendant(el: Element, selector: string, budget: { nodes
 
 function looksLikeSubmenu(el: HTMLElement, budget: { nodes: number }): boolean {
     if (budget.nodes <= 0) return false;
-    const tag = el.tagName.toLowerCase();
+    // Guarded per R18-04: classification reads on page-owned elements degrade
+    // to non-matching rather than escaping the close path.
+    let tag = '';
+    try {
+        tag = typeof el.tagName === 'string' ? el.tagName.toLowerCase() : '';
+    } catch {
+        return false;
+    }
     if (tag === 'ul' || tag === 'ol') return true;
 
     const role = safeGetAttr(el, 'role');
@@ -100,7 +107,14 @@ function findNavigationRoot(start: Element, budget: { nodes: number }): Element 
 
     while (current && depth < NAV_ROOT_DEPTH_LIMIT) {
         if (budget.nodes <= 0) return null;
-        const tagName = current.tagName?.toLowerCase();
+        // Optional chaining does not contain a throwing own getter or a
+        // non-string return (R18-04) — degrade this node to non-matching.
+        let tagName = '';
+        try {
+            tagName = typeof current.tagName === 'string' ? current.tagName.toLowerCase() : '';
+        } catch {
+            tagName = '';
+        }
         if (tagName === 'nav' || tagName === 'header') return current;
 
         const role = safeGetAttr(current, 'role');

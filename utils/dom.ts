@@ -860,6 +860,31 @@ export function findOpenModalDialog(doc: Document): Element | null {
 const modalReevalAt = new WeakMap<object, number>();
 const MODAL_REEVAL_MIN_INTERVAL_MS = 2_000;
 
+/**
+ * The intrinsic isConnected getter, captured eagerly at module load (R18-06 —
+ * same pattern as the R17-01 tagName capture). A cached modal dialog whose own
+ * isConnected getter LIES false (non-throwing) bypassed the throwing-probe
+ * throttle and forced a full composed re-evaluation walk on every flush — the
+ * same amplification as R16-07 through the non-throwing door. The intrinsic
+ * read is immune to own overrides, and genuine detachment is still observed
+ * truthfully, so legitimate cache invalidation is unaffected.
+ */
+const moduleLoadIsConnectedGet: ((this: Node) => boolean) | undefined =
+    typeof Node !== 'undefined'
+        ? (Object.getOwnPropertyDescriptor(Node.prototype, 'isConnected')?.get as
+              ((this: Node) => boolean) | undefined)
+        : undefined;
+
+function intrinsicIsConnected(el: Element): boolean | null {
+    const get = moduleLoadIsConnectedGet;
+    if (typeof get !== 'function') return null; // unavailable — caller falls back
+    try {
+        return get.call(el);
+    } catch {
+        return null;
+    }
+}
+
 function resolveFlushModalDialog(state: SpatialNavState): Element | null {
     const cached = state.scanModalDialog;
     if (cached === null) {
@@ -871,10 +896,22 @@ function resolveFlushModalDialog(state: SpatialNavState): Element | null {
     }
     let valid = false;
     let probeThrew = false;
-    try {
-        valid = cached.isConnected && isModalDialog(cached);
-    } catch {
-        probeThrew = true;
+    // Prefer the intrinsic connection read: own isConnected overrides —
+    // throwing OR lying — are invisible to it (R18-06). Only when the intrinsic
+    // read is unavailable does the own property participate at all.
+    const intrinsic = intrinsicIsConnected(cached);
+    if (intrinsic !== null) {
+        try {
+            valid = intrinsic && isModalDialog(cached);
+        } catch {
+            probeThrew = true;
+        }
+    } else {
+        try {
+            valid = cached.isConnected && isModalDialog(cached);
+        } catch {
+            probeThrew = true;
+        }
     }
     if (valid) return cached;
     if (probeThrew) {
@@ -889,6 +926,11 @@ function resolveFlushModalDialog(state: SpatialNavState): Element | null {
         }
         modalReevalAt.set(state, Date.now());
     }
+    // intrinsic === false (genuine detachment) and non-throwing invalid probes
+    // both land here without throttling — exactly the pre-existing amortized
+    // behavior for genuine modal churn. Lying own isConnected getters never
+    // reach this point at all (R18-06): the intrinsic read above either
+    // validated the cache or reported true detachment.
     // The cached modal vanished through the one incremental-visible transition
     // (detachment) or closed without a scan in between. Re-evaluate once and
     // re-cache — the walk is amortized to genuine modal churn, not per-flush.

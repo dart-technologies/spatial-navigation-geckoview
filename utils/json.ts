@@ -52,7 +52,11 @@ export function safeJson(value: unknown): string {
  */
 export function safeGetAttr(el: Element, attr: string): string | null {
     try {
-        return el.getAttribute(attr);
+        // Type-check the result (R18-05): a hostile getAttribute override need
+        // not throw — returning a non-string object breaks every downstream
+        // .toLowerCase/.split consumer. Non-strings degrade to absent.
+        const v: unknown = el.getAttribute(attr);
+        return typeof v === 'string' ? v : null;
     } catch {
         return null;
     }

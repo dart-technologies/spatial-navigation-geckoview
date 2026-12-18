@@ -415,7 +415,15 @@ function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handl
         // ignore
     }
 
-    const actionTag = actionElement.tagName.toLowerCase();
+    let actionTag = '';
+    try {
+        // Guarded per R18-03: the escalated action element is as attacker-
+        // controlled as the active element — an unreadable tag degrades to
+        // the empty tag (non-native activation path), never escapes.
+        actionTag = typeof actionElement.tagName === 'string' ? actionElement.tagName.toLowerCase() : '';
+    } catch {
+        actionTag = '';
+    }
     const actionRole = safeGetAttr(actionElement, 'role');
     const isMenuToggle = isMenuToggleElement(actionElement);
 
@@ -423,7 +431,7 @@ function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handl
     // anchors without href, role=button divs/spans, custom interactive elements,
     // or media (lightboxes/players). See NATIVE_CLICK_TAGS.
     const wantsNativeClick =
-        (actionTag === 'a' && !actionElement.hasAttribute('href')) ||
+        (actionTag === 'a' && safeGetAttr(actionElement, 'href') === null) ||
         NATIVE_CLICK_TAGS.has(actionTag) ||
         actionRole === 'button';
 

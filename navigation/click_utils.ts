@@ -40,23 +40,39 @@ const FRAME_LIKE_TAGS = new Set(['iframe', 'frame', 'object', 'embed', 'fencedfr
  * that feeds a cross-principal security gate, so it is the one place identity
  * must be intrinsic rather than merely throw-guarded.
  */
-// Lazy-memoized rather than eager: module evaluation order in unusual
-// embeddings (test harnesses that import before DOM globals exist) must not
-// throw at module scope nor permanently latch the fail-closed-absent state.
-let intrinsicTagNameGet: ((this: Element) => string) | undefined | null = null;
+/**
+ * The intrinsic tagName getter (R17-01/R18-01). Capture is EAGER at module
+ * load — the earliest moment available — because in shared-realm deployments
+ * a page script running after bundle load but before first use could
+ * otherwise poison Element.prototype.tagName and have the poisoned getter
+ * memoized (R18-01). The lazy fallback inside resolveIntrinsicTagNameGet
+ * exists ONLY for non-DOM embeddings (test harnesses that import before
+ * installing DOM globals); production content-script/module evaluation always
+ * has Element defined, so production captures eagerly and the fallback never
+ * runs. Own-property overrides and post-capture prototype tampering are both
+ * invisible to the captured reference regardless.
+ */
+const moduleLoadTagNameGet: ((this: Element) => string) | undefined =
+    typeof Element !== 'undefined'
+        ? (Object.getOwnPropertyDescriptor(Element.prototype, 'tagName')?.get as
+              ((this: Element) => string) | undefined)
+        : undefined;
+
+let lazyTagNameGet: ((this: Element) => string) | null | undefined = null;
+
 function resolveIntrinsicTagNameGet(): ((this: Element) => string) | undefined {
-    // `== null` covers both the unresolved null sentinel and a prior undefined
-    // resolution — an unavailable-at-first-use capture must NOT latch, since
-    // embeddings where the DOM arrives after module evaluation would otherwise
-    // fail closed forever.
-    if (intrinsicTagNameGet == null) {
-        intrinsicTagNameGet =
+    if (moduleLoadTagNameGet) return moduleLoadTagNameGet;
+    // Fallback path for non-DOM-at-load embeddings only: resolve once a DOM
+    // exists. Re-resolution when unavailable is deliberate — a missing-at-load
+    // DOM must not latch permanent fail-closed.
+    if (lazyTagNameGet == null) {
+        lazyTagNameGet =
             typeof Element !== 'undefined'
                 ? ((Object.getOwnPropertyDescriptor(Element.prototype, 'tagName')?.get as
                       ((this: Element) => string) | undefined) ?? null)
                 : null;
     }
-    return intrinsicTagNameGet ?? undefined;
+    return lazyTagNameGet ?? undefined;
 }
 
 export function isFrameLikeElement(el: Element | null | undefined): boolean {

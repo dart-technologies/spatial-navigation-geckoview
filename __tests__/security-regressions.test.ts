@@ -2496,4 +2496,35 @@ describe('round-17 remediations', () => {
         );
         delete (bad as unknown as Record<string, unknown>).getBoundingClientRect;
     });
+
+    test('R18-06: intrinsic isConnected primitive sees through lying own overrides', async () => {
+        // The modal-cache probe prefers the intrinsic Node.prototype isConnected
+        // read captured at module load. In this harness the capture resolves to
+        // undefined (DOM globals install after module evaluation), so the probe
+        // falls back — the fallback path is covered by R16-07's probe-count
+        // test. What CAN be verified here is the production primitive itself:
+        // the descriptor exists in this DOM implementation and intrinsic reads
+        // are immune to own overrides — the mechanism the fix relies on.
+        const desc = Object.getOwnPropertyDescriptor(Node.prototype, 'isConnected');
+        assert.ok(desc?.get, 'the intrinsic descriptor must exist for the production capture');
+        const el = attachElement(createElement({ tagName: 'div' }));
+        assert.equal(desc.get.call(el), true, 'control: intrinsic read of attached element is true');
+        Object.defineProperty(el, 'isConnected', {
+            get: () => false, // the lying override from R18-06
+            configurable: true,
+        });
+        assert.equal(el.isConnected, false, 'positive control: the lie is observable on the own read');
+        assert.equal(
+            desc.get.call(el),
+            true,
+            'intrinsic read reports true connection despite the lying override'
+        );
+        const detached = createElement({ tagName: 'div' });
+        assert.equal(
+            desc.get.call(detached),
+            false,
+            'negative control: genuine detachment still reads false — legitimate invalidation unaffected'
+        );
+        delete (el as unknown as Record<string, unknown>).isConnected;
+    });
 });
