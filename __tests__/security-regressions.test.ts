@@ -2110,3 +2110,210 @@ describe('round-16 remediations', () => {
         delete (media as unknown as Record<string, unknown>).matches;
     });
 });
+
+describe('round-17 remediations', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => teardownDomEnv());
+
+    test('R16-01: throwing shadowRoot getter cannot break getActiveElement', async () => {
+        const hostile = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        let reads = 0;
+        Object.defineProperty(hostile, 'shadowRoot', {
+            get: () => {
+                reads++;
+                throw new Error('hostile');
+            },
+            configurable: true,
+        });
+        (hostile as HTMLElement).focus?.();
+        const { getActiveElement } = await import('../utils/dom');
+        let threw = false;
+        let result: unknown;
+        try {
+            result = getActiveElement();
+        } catch {
+            threw = true;
+        }
+        assert.equal(threw, false, 'getActiveElement must not throw');
+        if (reads > 0) {
+            // if the descent was exercised, it resolved rather than throwing
+            assert.ok(true, 'descent exercised and survived');
+        }
+        delete (hostile as unknown as Record<string, unknown>).shadowRoot;
+    });
+
+    test('R16-02: non-string getAttribute return cannot abort group discovery', async () => {
+        const container = attachElement(createElement({ tagName: 'div', rect: { width: 200, height: 200 } }));
+        container.setAttribute('data-focus-group', 'g1');
+        const member = createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } });
+        (container as unknown as { appendChild: (n: unknown) => void }).appendChild(member);
+        Object.defineProperty(container, 'getAttribute', {
+            value: () => ({ evil: true }), // non-string malicious return — no throw
+            configurable: true,
+        });
+        const state = createTestState([], {}, {});
+        let threw = false;
+        try {
+            refreshFocusables(state);
+        } catch {
+            threw = true;
+        }
+        assert.equal(threw, false, 'non-string attribute return must not abort refresh');
+        delete (container as unknown as Record<string, unknown>).getAttribute;
+    });
+
+    test('R16-03: throwing proxy collection cannot abort sentinel setup', async () => {
+        const container = attachElement(createElement({ tagName: 'div', rect: { width: 200, height: 200 } }));
+        container.setAttribute('data-virtualized', '');
+        const evilCollection = new Proxy(
+            {},
+            {
+                get: () => {
+                    throw new Error('hostile');
+                },
+            }
+        );
+        Object.defineProperty(container, 'children', {
+            get: () => evilCollection, // non-throwing getter returning a hostile object
+            configurable: true,
+        });
+        const { attachVirtualScrollSentinels } = await import('../utils/dom');
+        const state = createTestState([], {}, { virtualContainerSelectors: ['[data-virtualized]'] });
+        let threw = false;
+        try {
+            attachVirtualScrollSentinels(state);
+        } catch {
+            threw = true;
+        }
+        assert.equal(threw, false, 'malicious collection must not abort sentinel setup');
+        assert.ok(state.virtualContainers.length > 0, 'positive control: container detected');
+        delete (container as unknown as Record<string, unknown>).children;
+    });
+
+    test('R16-04: describeElement survives throwing id getter with partial output', async () => {
+        const hostile = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        Object.defineProperty(hostile, 'id', {
+            get: () => {
+                throw new Error('hostile');
+            },
+            configurable: true,
+        });
+        const { describeElement } = await import('../utils/dom');
+        let result = '';
+        let threw = false;
+        try {
+            result = describeElement(hostile as unknown as Element);
+        } catch {
+            threw = true;
+        }
+        assert.equal(threw, false, 'describeElement must not throw');
+        assert.ok(result.includes('button'), `partial output preserved — got "${result}"`);
+        delete (hostile as unknown as Record<string, unknown>).id;
+    });
+
+    test('R16-05: throwing parentElement degrades to null, not a scoring abort', async () => {
+        const hostile = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        let reads = 0;
+        Object.defineProperty(hostile, 'parentElement', {
+            get: () => {
+                reads++;
+                throw new Error('hostile');
+            },
+            configurable: true,
+        });
+        const { getShadowAwareParent } = await import('../utils/dom-walk');
+        let threw = false;
+        let result: unknown = 'unset';
+        try {
+            result = getShadowAwareParent(hostile as unknown as Element);
+        } catch {
+            threw = true;
+        }
+        assert.equal(threw, false, 'must not throw');
+        if (reads > 0) {
+            assert.equal(result, null, 'unreadable parent degrades to null');
+        }
+        delete (hostile as unknown as Record<string, unknown>).parentElement;
+    });
+
+    test('R16-06: frame classification fails CLOSED on throwing/non-string tagName', async () => {
+        const hostile = attachElement(createElement({ tagName: 'div', rect: { width: 80, height: 30 } }));
+        Object.defineProperty(hostile, 'tagName', {
+            get: () => {
+                throw new Error('hostile');
+            },
+            configurable: true,
+        });
+        const { isFrameLikeElement } = await import('../navigation/click_utils');
+        let threw = false;
+        let result: boolean | undefined;
+        try {
+            result = isFrameLikeElement(hostile as unknown as Element);
+        } catch {
+            threw = true;
+        }
+        assert.equal(threw, false, 'classification must not throw');
+        assert.equal(
+            result,
+            true,
+            'security direction: unverifiable classification must fail CLOSED (frame-like), never open the cross-principal click gate'
+        );
+        delete (hostile as unknown as Record<string, unknown>).tagName;
+    });
+
+    test('R16-07: unverifiable modal probe keeps cache instead of re-walking per flush', async () => {
+        // Cost/behavior hybrid: with a throwing isConnected the cached entry is
+        // unverifiable — the resolver must return the cached modal within the
+        // throttle window rather than discarding it (pre-fix behavior re-walked
+        // and re-cached every flush).
+        const dialog = attachElement(createElement({ tagName: 'dialog', rect: { width: 200, height: 200 } }));
+        // happy-dom lacks :modal semantics — patch the dialog's own matches so
+        // re-evaluation genuinely re-discovers it (established pattern from the
+        // round-8 modal tests); otherwise the walk finds nothing and the cache
+        // clears for an environment reason unrelated to the fix.
+        const realMatches = (dialog as unknown as { matches: (s: string) => boolean }).matches?.bind(dialog);
+        (dialog as unknown as { matches: (s: string) => boolean }).matches = (sel: string) =>
+            sel === ':modal' || sel === 'dialog:modal' ? true : realMatches ? realMatches(sel) : false;
+        Object.defineProperty(dialog, 'isConnected', {
+            get: () => {
+                throw new Error('hostile');
+            },
+            configurable: true,
+        });
+        const state = createTestState([], {}, {});
+        state.scanModalDialog = dialog as unknown as Element;
+        const { refreshAttributes } = await import('../utils/dom');
+        // Cost-only fix — count re-evaluation probes. findOpenModalDialog always
+        // probes doc.querySelector('dialog:modal') first, so each re-walk is
+        // observable. Pre-fix both flushes re-evaluate (2 probes); post-fix the
+        // second flush is inside the throttle window (1 probe total).
+        const realQS = document.querySelector.bind(document);
+        let modalProbes = 0;
+        document.querySelector = (sel: string) => {
+            if (sel === 'dialog:modal') modalProbes++;
+            return realQS(sel);
+        };
+        let threw = false;
+        try {
+            refreshAttributes(state, []);
+            refreshAttributes(state, []);
+        } catch {
+            threw = true;
+        } finally {
+            document.querySelector = realQS;
+        }
+        assert.equal(threw, false, 'flush resolution must not throw');
+        assert.ok(modalProbes > 0, 'positive control: re-evaluation actually ran at least once');
+        assert.ok(
+            modalProbes <= 1,
+            `re-evaluation must be throttled across flushes — saw ${modalProbes} probes (pre-fix: 2)`
+        );
+        delete (dialog as unknown as Record<string, unknown>).isConnected;
+    });
+});

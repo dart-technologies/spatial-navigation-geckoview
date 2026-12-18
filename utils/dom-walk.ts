@@ -216,7 +216,17 @@ export function getBoundedTextContent(root: Node, maxChars = 256, maxNodes = 100
  * a top-level shadow child is the shadow host.
  */
 export function getShadowAwareParent(element: Element): Element | null {
-    const parent = element.parentElement;
+    // parentElement is attacker-overridable per element (R16-05): an own
+    // throwing getter otherwise aborts scoring containment checks and geometry
+    // resolution for the entire candidate batch. Unreadable means no parent —
+    // the element degrades to root-level containment, which is fail-open only
+    // toward its own page.
+    let parent: Element | null = null;
+    try {
+        parent = element.parentElement;
+    } catch {
+        return null;
+    }
     if (parent) return parent;
     try {
         const root = element.getRootNode?.();

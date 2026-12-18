@@ -5,6 +5,8 @@
  * click path easier to test and reason about.
  */
 
+import { safeGetBoundingClientRect } from '../core/geometry';
+
 function clamp(value: number, min: number, max: number): number {
     return Math.min(Math.max(value, min), max);
 }
@@ -32,8 +34,21 @@ const FRAME_LIKE_TAGS = new Set(['iframe', 'frame', 'object', 'embed', 'fencedfr
 
 export function isFrameLikeElement(el: Element | null | undefined): boolean {
     if (!el) return false;
-    const tagName = el.tagName;
-    return typeof tagName === 'string' && FRAME_LIKE_TAGS.has(tagName.toLowerCase());
+    // Every consumer is a security gate (hit classification, trusted-click
+    // eligibility), so unreadability must fail CLOSED: an own throwing
+    // tagName getter or non-string malicious return (R16-06) makes the
+    // element unverifiable-as-non-frame — treat it as frame-like rather than
+    // either propagating the throw (the DoS muse flagged) or defaulting to
+    // not-frame-like (which would open the cross-principal click gate for a
+    // tampered frame).
+    let tagName: unknown;
+    try {
+        tagName = el.tagName;
+    } catch {
+        return true;
+    }
+    if (typeof tagName !== 'string') return true;
+    return FRAME_LIKE_TAGS.has(tagName.toLowerCase());
 }
 
 /** Cap on shadow-boundary crossings when resolving the composed recipient of a point. */
@@ -127,7 +142,12 @@ export function pickClickPoint(target: Element): {
     /** True only when the chosen viewport point hit the target or its descendant. */
     withinTarget: boolean;
 } {
-    const rect = target.getBoundingClientRect();
+    // Routed through the guarded helper (R16-06): an own throwing
+    // getBoundingClientRect on the target otherwise propagates through
+    // handleActivationKey, which has no guard around this call — breaking even
+    // the untrusted JS-click fallback. The safe helper degrades to a zero rect,
+    // and downstream finite/withinTarget checks then refuse trusted injection.
+    const rect = safeGetBoundingClientRect(target);
     const inset = 1;
 
     const centerPoint = { label: 'center', x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };

@@ -385,26 +385,28 @@ export function attachVirtualScrollSentinels(state: SpatialNavState): void {
         // Per-container isolation (R15-05): children is an attacker-overridable
         // accessor — a throwing container must not abort sentinel setup (which
         // runs before key handler attachment during init) nor config updates.
-        let children: HTMLCollection;
+        // The ENTIRE per-container block stays inside the guard (R16-03): the
+        // accessor need not throw — it can return a throwing proxy or fake
+        // collection whose length/index reads throw, or non-Element entries.
         try {
-            children = container.children;
+            const children = container.children;
+            const observeIfElement = (candidate: unknown) => {
+                if (candidate instanceof Element) observer.observe(candidate);
+            };
+            if (children.length > 2) {
+                // Observe elements near the boundaries
+                const sentinelIndexes = [1, Math.floor(children.length / 2), children.length - 2];
+                for (const index of sentinelIndexes) {
+                    observeIfElement(children[index]);
+                }
+            } else if (children.length > 0) {
+                observeIfElement(children[0]);
+                if (children.length > 1) {
+                    observeIfElement(children[children.length - 1]);
+                }
+            }
         } catch {
             continue;
-        }
-        if (children.length > 2) {
-            // Observe elements near the boundaries
-            const sentinelIndexes = [1, Math.floor(children.length / 2), children.length - 2];
-            for (const index of sentinelIndexes) {
-                const child = children[index];
-                if (child) observer.observe(child);
-            }
-        } else if (children.length > 0) {
-            const first = children[0];
-            if (first) observer.observe(first);
-            if (children.length > 1) {
-                const last = children[children.length - 1];
-                if (last) observer.observe(last);
-            }
         }
     }
 
@@ -507,7 +509,25 @@ export function announce(
  * @returns Verbose description
  */
 export function getAccessibleDescription(el: HTMLElement, config: Partial<SpatialNavConfig>): string {
-    if (!el || !el.tagName) {
+    // Fail-soft wrapper (R16-04): every read below is attacker-overridable and
+    // this runs on the live-region announcement path per navigation — one
+    // throwing accessor or non-string malicious return degrades the
+    // description to '' instead of escaping into the keydown handler.
+    try {
+        return getAccessibleDescriptionInner(el, config);
+    } catch {
+        return '';
+    }
+}
+
+function getAccessibleDescriptionInner(el: HTMLElement, config: Partial<SpatialNavConfig>): string {
+    let tagName = '';
+    try {
+        tagName = typeof el?.tagName === 'string' ? el.tagName : '';
+    } catch {
+        return '';
+    }
+    if (!el || !tagName) {
         return '';
     }
 
@@ -518,9 +538,14 @@ export function getAccessibleDescription(el: HTMLElement, config: Partial<Spatia
     // trim/split/compare touches it — so a huge label/title cannot amplify a
     // keypress into a large transient copy.
     const ACCESSIBLE_TEXT_MAX = 256;
-    const ariaLabel = el.getAttribute('aria-label')?.slice(0, ACCESSIBLE_TEXT_MAX);
-    const ariaLabelledBy = el.getAttribute('aria-labelledby')?.slice(0, 512);
-    const title = el.getAttribute('title')?.slice(0, ACCESSIBLE_TEXT_MAX);
+    const ariaLabelRaw: unknown = el.getAttribute('aria-label');
+    const ariaLabelledByRaw: unknown = el.getAttribute('aria-labelledby');
+    const titleRaw: unknown = el.getAttribute('title');
+    const ariaLabel =
+        typeof ariaLabelRaw === 'string' ? ariaLabelRaw.slice(0, ACCESSIBLE_TEXT_MAX) : undefined;
+    const ariaLabelledBy =
+        typeof ariaLabelledByRaw === 'string' ? ariaLabelledByRaw.slice(0, 512) : undefined;
+    const title = typeof titleRaw === 'string' ? titleRaw.slice(0, ACCESSIBLE_TEXT_MAX) : undefined;
     if (ariaLabel) {
         parts.push(ariaLabel.trim().substring(0, ACCESSIBLE_TEXT_MAX));
     } else if (ariaLabelledBy) {
@@ -589,7 +614,16 @@ export function getActiveElement(): Element | null {
     // active element with the same depth cap used for shadow traversal. Closed
     // roots intentionally remain opaque at their host.
     for (let depth = 0; active && depth < MAX_SHADOW_DEPTH; depth++) {
-        const shadowActive = (active as HTMLElement).shadowRoot?.activeElement ?? null;
+        // Per-step isolation (R16-01): optional chaining does not contain an
+        // own throwing shadowRoot/activeElement getter, and this helper runs
+        // on every keydown/refresh. A throwing step resolves to the last
+        // reachable element — matching the R14 shadow-isolation policy.
+        let shadowActive: Element | null = null;
+        try {
+            shadowActive = (active as HTMLElement).shadowRoot?.activeElement ?? null;
+        } catch {
+            break;
+        }
         if (!shadowActive || shadowActive === active) break;
         active = shadowActive;
     }
@@ -608,18 +642,41 @@ export function getActiveElement(): Element | null {
  * @returns Description string
  */
 export function describeElement(el: Element | null): string {
-    if (!el || !el.tagName) {
+    // Fail-soft throughout (R16-04): every property read on a page element is
+    // attacker-overridable, and this descriptor runs on non-debug paths
+    // (position hints, preview data-target writes, instrumentation). A
+    // throwing accessor degrades that piece of the description, not the
+    // caller. Non-string malicious returns are type-checked the same way.
+    let tagName = '';
+    try {
+        tagName = typeof el?.tagName === 'string' ? el.tagName : '';
+    } catch {
+        return '';
+    }
+    if (!el || !tagName) {
         return '';
     }
     // ids/classes are attacker-controlled and this descriptor is copied into
     // logs, position hints, and test instrumentation. Bound them so a huge
     // attribute cannot amplify routine navigation into large string copies.
-    const id = el.id ? '#' + el.id.substring(0, 64) : '';
+    let rawId = '';
+    try {
+        rawId = typeof el.id === 'string' ? el.id : '';
+    } catch {
+        rawId = '';
+    }
+    const id = rawId ? '#' + rawId.substring(0, 64) : '';
     let classes = '';
     // Slice before trim — the focus-recovery scan evaluates this once per
     // entry, so an unbounded whitespace-heavy class multiplied a full-string
     // trim by the candidate count (measured ~3.6ms per element pre-fix).
-    const boundedClassName = typeof el.className === 'string' ? el.className.slice(0, 128) : '';
+    let rawClassName = '';
+    try {
+        rawClassName = typeof el.className === 'string' ? el.className : '';
+    } catch {
+        rawClassName = '';
+    }
+    const boundedClassName = rawClassName.slice(0, 128);
     if (boundedClassName.trim().length > 0) {
         classes =
             '.' +
@@ -630,9 +687,14 @@ export function describeElement(el: Element | null): string {
                 .map((cls) => cls.substring(0, 32))
                 .join('.');
     }
-    const boundedText = getBoundedTextContent(el, 256, 256).trim();
+    let boundedText = '';
+    try {
+        boundedText = getBoundedTextContent(el, 256, 256).trim();
+    } catch {
+        boundedText = '';
+    }
     const text = boundedText ? ` ("${boundedText.substring(0, 20)}")` : '';
-    return el.tagName.toLowerCase() + id + classes + text;
+    return tagName.toLowerCase() + id + classes + text;
 }
 
 /**
@@ -779,6 +841,17 @@ export function findOpenModalDialog(doc: Document): Element | null {
  * flush. Shadow-internal showModal is invisible to document-level observers
  * platform-wide; that gap predates this design and bounds any implementation.
  */
+/**
+ * Re-evaluation throttle for unverifiable modal-cache probes (R16-07): a
+ * dialog with an own throwing isConnected getter made every probe throw, and
+ * treating that as proven-stale re-ran the full composed discovery walk on
+ * EVERY incremental flush — permanently defeating the O(1) scan cache the
+ * flush design depends on. Keyed per state so separate installations do not
+ * share the budget.
+ */
+const modalReevalAt = new WeakMap<object, number>();
+const MODAL_REEVAL_MIN_INTERVAL_MS = 2_000;
+
 function resolveFlushModalDialog(state: SpatialNavState): Element | null {
     const cached = state.scanModalDialog;
     if (cached === null) {
@@ -789,12 +862,25 @@ function resolveFlushModalDialog(state: SpatialNavState): Element | null {
         return null;
     }
     let valid = false;
+    let probeThrew = false;
     try {
         valid = cached.isConnected && isModalDialog(cached);
     } catch {
-        valid = false;
+        probeThrew = true;
     }
     if (valid) return cached;
+    if (probeThrew) {
+        // Unverifiable is not vanished (R16-07): a throwing accessor proves
+        // nothing about staleness. Keep the cached entry and rate-limit
+        // re-evaluation instead of paying a full composed walk per flush —
+        // eventual correction within the throttle window, impact confined to
+        // the tampering page either way.
+        const lastReeval = modalReevalAt.get(state) || 0;
+        if (Date.now() - lastReeval < MODAL_REEVAL_MIN_INTERVAL_MS) {
+            return cached;
+        }
+        modalReevalAt.set(state, Date.now());
+    }
     // The cached modal vanished through the one incremental-visible transition
     // (detachment) or closed without a scan in between. Re-evaluate once and
     // re-cache — the walk is amortized to genuine modal churn, not per-flush.
@@ -1069,6 +1155,10 @@ export function refreshFocusables(state: SpatialNavState): void {
         } catch {
             return null;
         }
+        // Non-string malicious returns (R16-02): an overridden getAttribute
+        // need not throw — returning an object breaks parseFocusGroupAttribute
+        // mid-refresh with the group map already reset.
+        if (typeof attr !== 'string') return null;
         const parsed = parseFocusGroupAttribute(attr);
         if (!parsed || !parsed.id) {
             return null;
