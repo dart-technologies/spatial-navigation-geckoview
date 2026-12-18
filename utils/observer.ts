@@ -6,6 +6,7 @@
  */
 
 import { refreshFocusables, refreshAttributes, getActiveElement, focusableSelector } from './dom';
+import { safeIsConnected } from './intrinsic';
 import { scheduleOverlayUpdate, storePositionHint } from './focus-helpers';
 import { hideOverlay } from '../core/overlay';
 import { createLogger, debugLog } from './logger';
@@ -361,7 +362,7 @@ function flushMutations(state: SpatialNavState): void {
             const isValidFocus =
                 !!active &&
                 active instanceof HTMLElement &&
-                active.isConnected &&
+                safeIsConnected(active) &&
                 active !== document.body &&
                 active !== document.documentElement;
             if (isValidFocus) {
@@ -369,7 +370,7 @@ function flushMutations(state: SpatialNavState): void {
             } else if (state.overlay) {
                 debugLog(log, 'current focus invalidated by mutation, hiding overlay', {
                     hasActive: !!active,
-                    isConnected: active?.isConnected,
+                    isConnected: active ? safeIsConnected(active) : false,
                     isBody: active === document.body,
                 });
                 hideOverlay(state);

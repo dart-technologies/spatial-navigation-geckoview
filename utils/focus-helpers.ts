@@ -6,6 +6,7 @@
  */
 
 import { showOverlay, hideOverlay } from '../core/overlay';
+import { safeTagName } from './json';
 import { hidePreviewElements, updatePreviewVisuals } from '../core/preview';
 import { findDirectionalCandidate } from '../core/scoring';
 import { directionByName, type DirectionMap } from '../core/config';
@@ -200,13 +201,19 @@ export function clearPendingOverlayUpdate(state: SpatialNavState): void {
  * the ring returns; if focus genuinely moved to browser/native chrome, it
  * stays hidden.
  */
+function safeActiveTag(): string {
+    try {
+        return safeTagName(document.activeElement);
+    } catch {
+        return '(unknown)';
+    }
+}
+
 export function suppressOverlay(state: SpatialNavState, reason: string): void {
     const now = Date.now();
     if (now - (suppressedWarningAt.get(state) || 0) >= SUPPRESSED_WARNING_MIN_INTERVAL_MS) {
         suppressedWarningAt.set(state, now);
-        log.warn(
-            `suppressOverlay(reason=${reason}) scrollY=${window.scrollY} active=${document.activeElement?.tagName?.toLowerCase() ?? '(null)'}`
-        );
+        log.warn(`suppressOverlay(reason=${reason}) scrollY=${window.scrollY} active=${safeActiveTag()}`);
     }
     state.overlaySuppressed = true;
     if (state.updateTimer) {

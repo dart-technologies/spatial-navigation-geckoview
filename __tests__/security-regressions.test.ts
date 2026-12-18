@@ -1798,13 +1798,18 @@ describe('round-14 remediations', () => {
         const { readFileSync } = await import('node:fs');
         const overlaySrc = readFileSync(new URL('../core/overlay.ts', import.meta.url), 'utf8');
         const handlersSrc = readFileSync(new URL('../navigation/handlers.ts', import.meta.url), 'utf8');
+        // Consolidated in R20-03/08: both call sites route through
+        // safeTagWithId, which performs the slice centrally in utils/json.ts —
+        // assert the central bound AND the call-site routing.
+        const jsonSrc = readFileSync(new URL('../utils/json.ts', import.meta.url), 'utf8');
+        assert.ok(/id\.slice\(0,\s*64\)/.test(jsonSrc), 'safeTagWithId must slice the id centrally');
         assert.ok(
-            /element\.id\.slice\(0,\s*64\)/.test(overlaySrc),
-            'overlay id interpolation must be sliced'
+            /safeTagWithId\(element\)/.test(overlaySrc),
+            'overlay id interpolation must route through the bounded helper'
         );
         assert.ok(
-            /active\.id\.slice\(0,\s*64\)/.test(handlersSrc),
-            'scroll-listener id interpolation must be sliced'
+            /safeTagWithId\(active\)/.test(handlersSrc),
+            'scroll-listener id interpolation must route through the bounded helper'
         );
     });
 });
@@ -2574,5 +2579,67 @@ describe('round-17 remediations', () => {
             rewalks <= 1,
             `re-walks must converge — first flush amortizes once, then the cache settles (saw ${rewalks}; pre-fix: one per flush)`
         );
+    });
+
+    test('R20-01: lying/throwing shadowRoot cannot fail-open the composed-hit proof', async () => {
+        const { resolveComposedHit } = await import('../navigation/click_utils');
+        const host = attachElement(createElement({ tagName: 'div', rect: { width: 100, height: 50 } }));
+        const shadow = host.attachShadow({ mode: 'open' });
+        const innerFrame = createElement({ tagName: 'iframe', rect: { width: 100, height: 50 } });
+        shadow.appendChild(innerFrame);
+        // Shim the shadow hit-test (happy-dom lacks ShadowRoot.elementFromPoint)
+        // to return the inner frame — the genuine shadow-hosted-frame scenario.
+        (shadow as unknown as { elementFromPoint: (x: number, y: number) => Element }).elementFromPoint =
+            () => innerFrame as unknown as Element;
+        // Control: honest host — resolution descends, finds the frame-like hit.
+        const honest = resolveComposedHit(10, 10);
+        // The document-level hit is outside our control in happy-dom; assert
+        // only on the tamper-resistance invariants below.
+        void honest;
+        // Attack 1: own shadowRoot getter LYING null — pre-fix the loop broke
+        // silently with fullyResolved=true and frameLikeInChain=false: the
+        // trusted click would be spent into the uninspected shadow frame.
+        Object.defineProperty(host, 'shadowRoot', {
+            get: () => null,
+            configurable: true,
+        });
+        assert.equal(host.shadowRoot, null, 'positive control: the lie is observable on the own read');
+        // document.elementFromPoint must hit our host for the descent to be
+        // exercised — shim it at the document level for the duration.
+        const realEFP = document.elementFromPoint.bind(document);
+        (document as unknown as { elementFromPoint: (x: number, y: number) => Element }).elementFromPoint =
+            () => host as unknown as Element;
+        let result;
+        try {
+            result = resolveComposedHit(10, 10);
+        } finally {
+            (document as unknown as { elementFromPoint: unknown }).elementFromPoint = realEFP;
+        }
+        assert.ok(
+            result.frameLikeInChain || !result.fullyResolved,
+            'the proof must not report a verified non-frame hit while the shadow boundary lies — pre-fix this was the cross-principal fail-open'
+        );
+        delete (host as unknown as Record<string, unknown>).shadowRoot;
+        // Attack 2: throwing own shadowRoot getter — same invariant.
+        Object.defineProperty(host, 'shadowRoot', {
+            get: () => {
+                throw new Error('hostile');
+            },
+            configurable: true,
+        });
+        const realEFP2 = document.elementFromPoint.bind(document);
+        (document as unknown as { elementFromPoint: (x: number, y: number) => Element }).elementFromPoint =
+            () => host as unknown as Element;
+        let result2;
+        try {
+            result2 = resolveComposedHit(10, 10);
+        } finally {
+            (document as unknown as { elementFromPoint: unknown }).elementFromPoint = realEFP2;
+        }
+        assert.ok(
+            result2.frameLikeInChain || !result2.fullyResolved,
+            'throwing shadow boundary must likewise fail closed'
+        );
+        delete (host as unknown as Record<string, unknown>).shadowRoot;
     });
 });

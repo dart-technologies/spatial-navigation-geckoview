@@ -25,7 +25,7 @@ import { updateEntryGeometry, safeGetBoundingClientRect } from '../core/geometry
 import { moveInDirection, ensureValidFocus } from './movement';
 import { refreshFocusables, getActiveElement, describeElement } from '../utils/dom';
 import { findDirectionalCandidate, type NavigationCandidate } from '../core/scoring';
-import { safeGetAttr } from '../utils/json';
+import { safeGetAttr, safeTagWithId } from '../utils/json';
 import { HANDLER_ID_ATTR, isCurrentInstall } from '../utils/installation';
 import { markInternalAttributeMutation } from '../utils/observer';
 import { createLogger, debugLog } from '../utils/logger';
@@ -893,7 +893,7 @@ export function attachScrollListener(state: SpatialNavState): void {
                             // bundles. Production strips this entirely.
                             debugLog(
                                 log,
-                                `scroll listener: update dY=${deltaY} dX=${deltaX} rectT=${rect.top.toFixed(1)} VPh=${window.innerHeight} suppressed=${state.overlaySuppressed} active=${active.tagName.toLowerCase()}${active.id ? '#' + active.id.slice(0, 64) : ''}`
+                                `scroll listener: update dY=${deltaY} dX=${deltaX} rectT=${rect.top.toFixed(1)} VPh=${window.innerHeight} suppressed=${state.overlaySuppressed} active=${safeTagWithId(active)}`
                             );
 
                             scheduleOverlayUpdate(active, state);

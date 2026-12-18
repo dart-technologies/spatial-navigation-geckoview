@@ -6,7 +6,12 @@
  */
 
 import { safeGetBoundingClientRect } from '../core/geometry';
-import { intrinsicTagNameGet } from '../utils/intrinsic';
+import {
+    intrinsicTagNameGet,
+    intrinsicShadowRootGet,
+    intrinsicShadowHitTest,
+    intrinsicDocumentHitTest,
+} from '../utils/intrinsic';
 
 function clamp(value: number, min: number, max: number): number {
     return Math.min(Math.max(value, min), max);
@@ -91,28 +96,70 @@ export interface ComposedHitResolution {
  * whose hit-testing API is unavailable make the chain unverifiable.
  */
 export function resolveComposedHit(x: number, y: number): ComposedHitResolution {
-    let outer: Element | null;
+    // The document-level entry is equally instance-overridable (R20-01 self-
+    // review): a fake elementFromPoint on document could substitute a benign
+    // outer hit for the real frame-like one. Prefer the captured intrinsic;
+    // a throwing hit-test is unverifiable — outer null with fullyResolved
+    // FALSE, since "no hit" and "unverifiable hit" must not share a verdict.
+    let outer: Element | null = null;
+    let entryUnverifiable = false;
+    const docHitTest = intrinsicDocumentHitTest();
     try {
-        outer = document.elementFromPoint(x, y);
+        if (typeof docHitTest === 'function') {
+            outer = docHitTest.call(document, x, y);
+        } else {
+            outer = document.elementFromPoint(x, y);
+        }
     } catch {
         outer = null;
+        entryUnverifiable = true;
     }
     if (!outer) {
-        return { outer: null, deepest: null, frameLikeInChain: false, fullyResolved: true };
+        return { outer: null, deepest: null, frameLikeInChain: false, fullyResolved: !entryUnverifiable };
     }
     let deepest: Element = outer;
     let frameLikeInChain = isFrameLikeElement(outer);
     let fullyResolved = true;
     let depth = 0;
     for (; depth < MAX_COMPOSED_HIT_DEPTH; depth++) {
-        let shadow: ShadowRoot | null;
-        try {
-            shadow = (deepest as HTMLElement).shadowRoot ?? null;
-        } catch {
-            shadow = null;
+        // R20-01: this loop is a SECURITY PROOF — its output decides whether a
+        // trusted cross-principal-capable native click is spent. Every step
+        // that cannot be verified must therefore fail CLOSED
+        // (fullyResolved=false), never degrade to a resolved-looking partial
+        // answer. Pre-fix, a throwing or null-lying own shadowRoot getter (or
+        // a throwing/fake shadow hit-test) silently broke the loop with
+        // fullyResolved still true, and the compositor physically delivered
+        // the trusted event into an uninspected shadow-hosted iframe.
+        let shadow: ShadowRoot | null = null;
+        const intrinsicShadowGet = intrinsicShadowRootGet();
+        if (typeof intrinsicShadowGet === 'function') {
+            try {
+                shadow = intrinsicShadowGet.call(deepest) ?? null;
+            } catch {
+                fullyResolved = false;
+                break;
+            }
+        } else {
+            // Fallback for non-standard embeddings: the own read is the only
+            // option, but any irregularity is unverifiable — fail closed.
+            try {
+                shadow = (deepest as HTMLElement).shadowRoot ?? null;
+            } catch {
+                fullyResolved = false;
+                break;
+            }
         }
-        if (!shadow) break;
-        const shadowHitTest = (shadow as ShadowRoot & { elementFromPoint?: unknown }).elementFromPoint;
+        if (!shadow) break; // genuine absence of an open shadow — resolved
+        // Hit-test inside the shadow: the captured intrinsic method is immune
+        // to post-load prototype replacement and instance fakes; instance
+        // properties are consulted only when no intrinsic exists in the
+        // embedding at all (test shims — production browsers always expose
+        // ShadowRoot.prototype.elementFromPoint, so the fallback is dead code
+        // in real deployments).
+        let shadowHitTest: unknown = intrinsicShadowHitTest();
+        if (typeof shadowHitTest !== 'function') {
+            shadowHitTest = (shadow as ShadowRoot & { elementFromPoint?: unknown }).elementFromPoint;
+        }
         if (typeof shadowHitTest !== 'function') {
             fullyResolved = false;
             break;
@@ -121,9 +168,23 @@ export function resolveComposedHit(x: number, y: number): ComposedHitResolution 
         try {
             inner = (shadowHitTest as (x: number, y: number) => Element | null).call(shadow, x, y);
         } catch {
-            inner = null;
+            // A throwing hit-test is unverifiable, not empty (R20-01).
+            fullyResolved = false;
+            break;
         }
-        if (!inner || inner === deepest) break;
+        if (!inner || inner === deepest) break; // genuine termination — nothing deeper hit
+        // A hit result outside the shadow tree is proof of a fake hit-test —
+        // unverifiable, fail closed.
+        let innerIsComposedMember = false;
+        try {
+            innerIsComposedMember = shadow.contains(inner);
+        } catch {
+            innerIsComposedMember = false;
+        }
+        if (!innerIsComposedMember) {
+            fullyResolved = false;
+            break;
+        }
         deepest = inner;
         if (isFrameLikeElement(inner)) frameLikeInChain = true;
     }

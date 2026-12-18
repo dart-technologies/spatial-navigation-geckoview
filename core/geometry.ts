@@ -70,14 +70,17 @@ export function resolveScrollKey(element: HTMLElement, state: SpatialNavState): 
         // A throwing ancestor degrades the key to 'body' (collisions only cost
         // scroll-group precision, never correctness) rather than escaping
         // scoring for the whole batch.
-        let style: CSSStyleDeclaration;
+        let overflow: string;
         try {
-            style = window.getComputedStyle(node);
+            const style = window.getComputedStyle(node);
+            // The concatenation reads are inside the guard too (R20-02): in the
+            // shared realm even the style object's accessors participate in
+            // the attack surface — a throwing read degrades to the body key.
+            overflow = (style.overflow + style.overflowX + style.overflowY).toLowerCase();
         } catch {
             state.scrollCache.set(element, 'body');
             return 'body';
         }
-        const overflow = (style.overflow + style.overflowX + style.overflowY).toLowerCase();
         if (overflow.includes('auto') || overflow.includes('scroll')) {
             // IDs/classes are page-controlled and may be arbitrarily large.
             // Bound each component before using it as a cache/grouping key;

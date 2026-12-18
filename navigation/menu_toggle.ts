@@ -131,7 +131,14 @@ function findNavigationRoot(start: Element, budget: { nodes: number }): Element 
             }
         }
 
-        current = current.parentElement;
+        // Guarded per R20-05: parentElement is attacker-overridable per
+        // element — a throwing ancestor ends the ascent (degrading to
+        // no-nav-root-found) rather than escaping the close path.
+        try {
+            current = current.parentElement;
+        } catch {
+            return null;
+        }
         depth += 1;
     }
 
@@ -155,7 +162,15 @@ function findAssociatedSubmenu(
     // avoids repeating the bounded-but-expensive sibling/child search.
     if (hint && safeIsConnected(hint)) return hint;
 
-    const nextSibling = (toggle as HTMLElement).nextElementSibling;
+    // Sibling/child structural reads are attacker-overridable (R20-05) —
+    // a throwing read degrades to no-associated-submenu rather than escaping
+    // the activation path.
+    let nextSibling: Element | null = null;
+    try {
+        nextSibling = (toggle as HTMLElement).nextElementSibling;
+    } catch {
+        nextSibling = null;
+    }
     if (nextSibling && nextSibling.nodeType === 1 && looksLikeSubmenu(nextSibling as HTMLElement, budget)) {
         return nextSibling as HTMLElement;
     }
@@ -165,19 +180,30 @@ function findAssociatedSubmenu(
     // still allowed ~512 x 1000 node visits per detection (x3 detections per
     // keypress) — a main-thread stall on low-power TV hardware. The children
     // cap is also lowered; real menu containers have a handful of children.
-    const container = (toggle as HTMLElement).closest?.(
-        '.folder-parent, li, nav, header, [role="menuitem"]'
-    ) as HTMLElement | null;
+    let container: HTMLElement | null = null;
+    try {
+        container = (toggle as HTMLElement).closest?.(
+            '.folder-parent, li, nav, header, [role="menuitem"]'
+        ) as HTMLElement | null;
+    } catch {
+        container = null;
+    }
     if (container) {
-        const children = container.children;
-        const maxChildren = Math.min(children.length, 64);
-        for (let i = 0; i < maxChildren; i++) {
-            if (budget.nodes <= 0) return null;
-            const child = children[i];
-            if (!child || child === toggle) continue;
-            if (child.nodeType === 1 && looksLikeSubmenu(child as HTMLElement, budget)) {
-                return child as HTMLElement;
+        // The children collection is attacker-overridable per element — the
+        // whole scan sits inside one guard, degrading to no-submenu-found.
+        try {
+            const children = container.children;
+            const maxChildren = Math.min(children.length, 64);
+            for (let i = 0; i < maxChildren; i++) {
+                if (budget.nodes <= 0) return null;
+                const child = children[i];
+                if (!child || child === toggle) continue;
+                if (child.nodeType === 1 && looksLikeSubmenu(child as HTMLElement, budget)) {
+                    return child as HTMLElement;
+                }
             }
+        } catch {
+            return null;
         }
     }
 

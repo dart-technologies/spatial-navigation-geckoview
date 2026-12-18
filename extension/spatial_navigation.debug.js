@@ -1072,6 +1072,74 @@ var SpatialNavigation = (function (exports) {
     }
 
     /**
+     * JSON utilities for Spatial Navigation System
+     *
+     * Provides safe JSON serialization shared across all modules.
+     */
+    /**
+     * Safely serialize any value to JSON, handling Error objects and circular references.
+     * This is used for logging and debugging across the entire spatial navigation system.
+     *
+     * @param value - The value to serialize
+     * @returns JSON string representation
+     */
+    /**
+     * Safely get an attribute from an element, handling any exceptions.
+     *
+     * @param el - The element to get the attribute from
+     * @param attr - The attribute name
+     * @returns The attribute value or null
+     */
+    function safeGetAttr(el, attr) {
+        try {
+            // Type-check the result (R18-05): a hostile getAttribute override need
+            // not throw — returning a non-string object breaks every downstream
+            // .toLowerCase/.split consumer. Non-strings degrade to absent.
+            const v = el.getAttribute(attr);
+            return typeof v === 'string' ? v : null;
+        }
+        catch {
+            return null;
+        }
+    }
+    /**
+     * Fail-soft tagName read for diagnostic/log paths (R20-03/04/08): template
+     * strings in prod-retained log calls are constructed before level checks, so
+     * a throwing or non-string own tagName escapes the keydown/scroll/overlay
+     * paths even when logging is silent. Degrades to '(unknown)'. Security gates
+     * use the intrinsic capture instead — this is for availability-only reads.
+     */
+    function safeTagName(el) {
+        if (!el)
+            return '(null)';
+        try {
+            const t = el.tagName;
+            return typeof t === 'string' ? t.toLowerCase() : '(unknown)';
+        }
+        catch {
+            return '(unknown)';
+        }
+    }
+    /**
+     * `safeTagName` plus a bounded `#id` suffix — the composition diagnostic
+     * templates actually want. The id read is equally attacker-overridable.
+     */
+    function safeTagWithId(el) {
+        const tag = safeTagName(el);
+        if (!el)
+            return tag;
+        try {
+            const id = el.id;
+            if (typeof id === 'string' && id)
+                return `${tag}#${id.slice(0, 64)}`;
+        }
+        catch {
+            // fall through — tag only
+        }
+        return tag;
+    }
+
+    /**
      * Bounded DOM-walk primitive.
      *
      * Factored out of `utils/dom` so low-level modules (e.g. `core/geometry`) can
@@ -1378,15 +1446,18 @@ var SpatialNavigation = (function (exports) {
             // A throwing ancestor degrades the key to 'body' (collisions only cost
             // scroll-group precision, never correctness) rather than escaping
             // scoring for the whole batch.
-            let style;
+            let overflow;
             try {
-                style = window.getComputedStyle(node);
+                const style = window.getComputedStyle(node);
+                // The concatenation reads are inside the guard too (R20-02): in the
+                // shared realm even the style object's accessors participate in
+                // the attack surface — a throwing read degrades to the body key.
+                overflow = (style.overflow + style.overflowX + style.overflowY).toLowerCase();
             }
             catch {
                 state.scrollCache.set(element, 'body');
                 return 'body';
             }
-            const overflow = (style.overflow + style.overflowX + style.overflowY).toLowerCase();
             if (overflow.includes('auto') || overflow.includes('scroll')) {
                 // IDs/classes are page-controlled and may be arbitrarily large.
                 // Bound each component before using it as a cache/grouping key;
@@ -2646,7 +2717,7 @@ body *:focus, body *:focus-visible {
         // id sliced before interpolation (R13-03): the template string is
         // constructed per positioning pass in the shipped debug bundle
         // before the level check — a multi-megabyte id would copy per call.
-        `overlay positioned on ${element.tagName.toLowerCase()}${element.id ? '#' + element.id.slice(0, 64) : ''}`, {
+        `overlay positioned on ${safeTagWithId(element)}`, {
             L: rect.left.toFixed(1),
             T: rect.top.toFixed(1),
             W: rect.width.toFixed(1),
@@ -3050,8 +3121,32 @@ body *:focus, body *:focus-visible {
     };
     const moduleLoadTagNameGet = typeof Element !== 'undefined' ? captureAtLoad(Element, 'tagName') : undefined;
     const moduleLoadIsConnectedGet = typeof Node !== 'undefined' ? captureAtLoad(Node, 'isConnected') : undefined;
+    const moduleLoadShadowRootGet = typeof Element !== 'undefined' ? captureAtLoad(Element, 'shadowRoot') : undefined;
+    // elementFromPoint lives on the DocumentOrShadowRoot mixin — on
+    // ShadowRoot.prototype in browsers. Captured as an own/prototype method
+    // rather than an accessor.
+    const captureMethodAtLoad = (ctor, key) => {
+        if (typeof ctor !== 'function')
+            return undefined;
+        try {
+            const v = ctor.prototype[key];
+            return typeof v === 'function' ? v : undefined;
+        }
+        catch {
+            return undefined;
+        }
+    };
+    const moduleLoadShadowHitTest = typeof ShadowRoot !== 'undefined'
+        ? captureMethodAtLoad(ShadowRoot, 'elementFromPoint')
+        : undefined;
+    const moduleLoadDocumentHitTest = typeof Document !== 'undefined'
+        ? captureMethodAtLoad(Document, 'elementFromPoint')
+        : undefined;
     let lazyTagNameGet = null;
     let lazyIsConnectedGet = null;
+    let lazyShadowRootGet = null;
+    let lazyShadowHitTest = null;
+    let lazyDocumentHitTest = null;
     /** Intrinsic tagName getter — see module comment for the capture ordering. */
     function intrinsicTagNameGet() {
         if (moduleLoadTagNameGet)
@@ -3087,6 +3182,42 @@ body *:focus, body *:focus-visible {
         catch {
             return null;
         }
+    }
+    /** Intrinsic shadowRoot getter — see module comment for the capture ordering. */
+    function intrinsicShadowRootGet() {
+        if (moduleLoadShadowRootGet)
+            return moduleLoadShadowRootGet;
+        if (lazyShadowRootGet == null) {
+            lazyShadowRootGet =
+                typeof Element !== 'undefined'
+                    ? (captureAtLoad(Element, 'shadowRoot') ?? null)
+                    : null;
+        }
+        return lazyShadowRootGet ?? undefined;
+    }
+    /** Intrinsic ShadowRoot.elementFromPoint — see module comment for the capture ordering. */
+    function intrinsicShadowHitTest() {
+        if (moduleLoadShadowHitTest)
+            return moduleLoadShadowHitTest;
+        if (lazyShadowHitTest == null) {
+            lazyShadowHitTest =
+                typeof ShadowRoot !== 'undefined'
+                    ? (captureMethodAtLoad(ShadowRoot, 'elementFromPoint') ?? null)
+                    : null;
+        }
+        return lazyShadowHitTest ?? undefined;
+    }
+    /** Intrinsic Document.elementFromPoint — see module comment for the capture ordering. */
+    function intrinsicDocumentHitTest() {
+        if (moduleLoadDocumentHitTest)
+            return moduleLoadDocumentHitTest;
+        if (lazyDocumentHitTest == null) {
+            lazyDocumentHitTest =
+                typeof Document !== 'undefined'
+                    ? (captureMethodAtLoad(Document, 'elementFromPoint') ?? null)
+                    : null;
+        }
+        return lazyDocumentHitTest ?? undefined;
     }
     /**
      * Best-effort connection check for AVAILABILITY paths (as opposed to the
@@ -5155,10 +5286,12 @@ body *:focus, body *:focus-visible {
         // modal-ness read as false (R19-05). The false-modality case covers lying
         // or throwing tagName/matches reads inside isModalDialog, which fail-soft
         // to not-modal indistinguishably from a genuine close. The throttle is
-        // safe for genuine closes: closing toggles the observed 'open' attribute,
-        // which the mutation path already classifies as full-scan — the cache is
-        // authoritatively refreshed there, making per-flush re-evaluation pure
-        // amplification either way.
+        // safe for genuine light-DOM closes: closing toggles the observed
+        // 'open' attribute, which the mutation path already classifies as
+        // full-scan — the cache is authoritatively refreshed there, making
+        // per-flush re-evaluation pure amplification. Shadow-hosted closes are
+        // covered instead by resetting the throttle on every authoritative scan
+        // re-cache (R20-07).
         const connectedButInvalid = intrinsic === true || probeThrew;
         if (connectedButInvalid) {
             const lastReeval = modalReevalAt.get(state) || 0;
@@ -5994,11 +6127,19 @@ body *:focus, body *:focus-visible {
      * the ring returns; if focus genuinely moved to browser/native chrome, it
      * stays hidden.
      */
+    function safeActiveTag() {
+        try {
+            return safeTagName(document.activeElement);
+        }
+        catch {
+            return '(unknown)';
+        }
+    }
     function suppressOverlay(state, reason) {
         const now = Date.now();
         if (now - (suppressedWarningAt.get(state) || 0) >= SUPPRESSED_WARNING_MIN_INTERVAL_MS) {
             suppressedWarningAt.set(state, now);
-            log$b.warn(`suppressOverlay(reason=${reason}) scrollY=${window.scrollY} active=${document.activeElement?.tagName?.toLowerCase() ?? '(null)'}`);
+            log$b.warn(`suppressOverlay(reason=${reason}) scrollY=${window.scrollY} active=${safeActiveTag()}`);
         }
         state.overlaySuppressed = true;
         if (state.updateTimer) {
@@ -6561,7 +6702,7 @@ body *:focus, body *:focus-visible {
                 // back to body / documentElement. Otherwise reposition.
                 const isValidFocus = !!active &&
                     active instanceof HTMLElement &&
-                    active.isConnected &&
+                    safeIsConnected(active) &&
                     active !== document.body &&
                     active !== document.documentElement;
                 if (isValidFocus) {
@@ -6570,7 +6711,7 @@ body *:focus, body *:focus-visible {
                 else if (state.overlay) {
                     debugLog(log$9, 'current focus invalidated by mutation, hiding overlay', {
                         hasActive: !!active,
-                        isConnected: active?.isConnected,
+                        isConnected: active ? safeIsConnected(active) : false,
                         isBody: active === document.body,
                     });
                     hideOverlay(state);
@@ -7454,38 +7595,6 @@ body *:focus, body *:focus-visible {
     }
 
     /**
-     * JSON utilities for Spatial Navigation System
-     *
-     * Provides safe JSON serialization shared across all modules.
-     */
-    /**
-     * Safely serialize any value to JSON, handling Error objects and circular references.
-     * This is used for logging and debugging across the entire spatial navigation system.
-     *
-     * @param value - The value to serialize
-     * @returns JSON string representation
-     */
-    /**
-     * Safely get an attribute from an element, handling any exceptions.
-     *
-     * @param el - The element to get the attribute from
-     * @param attr - The attribute name
-     * @returns The attribute value or null
-     */
-    function safeGetAttr(el, attr) {
-        try {
-            // Type-check the result (R18-05): a hostile getAttribute override need
-            // not throw — returning a non-string object breaks every downstream
-            // .toLowerCase/.split consumer. Non-strings degrade to absent.
-            const v = el.getAttribute(attr);
-            return typeof v === 'string' ? v : null;
-        }
-        catch {
-            return null;
-        }
-    }
-
-    /**
      * Click/hit-testing helpers for Spatial Navigation.
      *
      * Kept separate from handlers.ts to reduce file size and make the
@@ -7557,31 +7666,76 @@ body *:focus, body *:focus-visible {
      * whose hit-testing API is unavailable make the chain unverifiable.
      */
     function resolveComposedHit(x, y) {
-        let outer;
+        // The document-level entry is equally instance-overridable (R20-01 self-
+        // review): a fake elementFromPoint on document could substitute a benign
+        // outer hit for the real frame-like one. Prefer the captured intrinsic;
+        // a throwing hit-test is unverifiable — outer null with fullyResolved
+        // FALSE, since "no hit" and "unverifiable hit" must not share a verdict.
+        let outer = null;
+        let entryUnverifiable = false;
+        const docHitTest = intrinsicDocumentHitTest();
         try {
-            outer = document.elementFromPoint(x, y);
+            if (typeof docHitTest === 'function') {
+                outer = docHitTest.call(document, x, y);
+            }
+            else {
+                outer = document.elementFromPoint(x, y);
+            }
         }
         catch {
             outer = null;
+            entryUnverifiable = true;
         }
         if (!outer) {
-            return { outer: null, deepest: null, frameLikeInChain: false, fullyResolved: true };
+            return { outer: null, deepest: null, frameLikeInChain: false, fullyResolved: !entryUnverifiable };
         }
         let deepest = outer;
         let frameLikeInChain = isFrameLikeElement(outer);
         let fullyResolved = true;
         let depth = 0;
         for (; depth < MAX_COMPOSED_HIT_DEPTH; depth++) {
-            let shadow;
-            try {
-                shadow = deepest.shadowRoot ?? null;
+            // R20-01: this loop is a SECURITY PROOF — its output decides whether a
+            // trusted cross-principal-capable native click is spent. Every step
+            // that cannot be verified must therefore fail CLOSED
+            // (fullyResolved=false), never degrade to a resolved-looking partial
+            // answer. Pre-fix, a throwing or null-lying own shadowRoot getter (or
+            // a throwing/fake shadow hit-test) silently broke the loop with
+            // fullyResolved still true, and the compositor physically delivered
+            // the trusted event into an uninspected shadow-hosted iframe.
+            let shadow = null;
+            const intrinsicShadowGet = intrinsicShadowRootGet();
+            if (typeof intrinsicShadowGet === 'function') {
+                try {
+                    shadow = intrinsicShadowGet.call(deepest) ?? null;
+                }
+                catch {
+                    fullyResolved = false;
+                    break;
+                }
             }
-            catch {
-                shadow = null;
+            else {
+                // Fallback for non-standard embeddings: the own read is the only
+                // option, but any irregularity is unverifiable — fail closed.
+                try {
+                    shadow = deepest.shadowRoot ?? null;
+                }
+                catch {
+                    fullyResolved = false;
+                    break;
+                }
             }
             if (!shadow)
-                break;
-            const shadowHitTest = shadow.elementFromPoint;
+                break; // genuine absence of an open shadow — resolved
+            // Hit-test inside the shadow: the captured intrinsic method is immune
+            // to post-load prototype replacement and instance fakes; instance
+            // properties are consulted only when no intrinsic exists in the
+            // embedding at all (test shims — production browsers always expose
+            // ShadowRoot.prototype.elementFromPoint, so the fallback is dead code
+            // in real deployments).
+            let shadowHitTest = intrinsicShadowHitTest();
+            if (typeof shadowHitTest !== 'function') {
+                shadowHitTest = shadow.elementFromPoint;
+            }
             if (typeof shadowHitTest !== 'function') {
                 fullyResolved = false;
                 break;
@@ -7591,10 +7745,25 @@ body *:focus, body *:focus-visible {
                 inner = shadowHitTest.call(shadow, x, y);
             }
             catch {
-                inner = null;
+                // A throwing hit-test is unverifiable, not empty (R20-01).
+                fullyResolved = false;
+                break;
             }
             if (!inner || inner === deepest)
+                break; // genuine termination — nothing deeper hit
+            // A hit result outside the shadow tree is proof of a fake hit-test —
+            // unverifiable, fail closed.
+            let innerIsComposedMember = false;
+            try {
+                innerIsComposedMember = shadow.contains(inner);
+            }
+            catch {
+                innerIsComposedMember = false;
+            }
+            if (!innerIsComposedMember) {
+                fullyResolved = false;
                 break;
+            }
             deepest = inner;
             if (isFrameLikeElement(inner))
                 frameLikeInChain = true;
@@ -7785,7 +7954,15 @@ body *:focus, body *:focus-visible {
                     return current;
                 }
             }
-            current = current.parentElement;
+            // Guarded per R20-05: parentElement is attacker-overridable per
+            // element — a throwing ancestor ends the ascent (degrading to
+            // no-nav-root-found) rather than escaping the close path.
+            try {
+                current = current.parentElement;
+            }
+            catch {
+                return null;
+            }
             depth += 1;
         }
         return null;
@@ -7803,7 +7980,16 @@ body *:focus, body *:focus-visible {
         // avoids repeating the bounded-but-expensive sibling/child search.
         if (hint && safeIsConnected(hint))
             return hint;
-        const nextSibling = toggle.nextElementSibling;
+        // Sibling/child structural reads are attacker-overridable (R20-05) —
+        // a throwing read degrades to no-associated-submenu rather than escaping
+        // the activation path.
+        let nextSibling = null;
+        try {
+            nextSibling = toggle.nextElementSibling;
+        }
+        catch {
+            nextSibling = null;
+        }
         if (nextSibling && nextSibling.nodeType === 1 && looksLikeSubmenu(nextSibling, budget)) {
             return nextSibling;
         }
@@ -7812,19 +7998,32 @@ body *:focus, body *:focus-visible {
         // still allowed ~512 x 1000 node visits per detection (x3 detections per
         // keypress) — a main-thread stall on low-power TV hardware. The children
         // cap is also lowered; real menu containers have a handful of children.
-        const container = toggle.closest?.('.folder-parent, li, nav, header, [role="menuitem"]');
+        let container = null;
+        try {
+            container = toggle.closest?.('.folder-parent, li, nav, header, [role="menuitem"]');
+        }
+        catch {
+            container = null;
+        }
         if (container) {
-            const children = container.children;
-            const maxChildren = Math.min(children.length, 64);
-            for (let i = 0; i < maxChildren; i++) {
-                if (budget.nodes <= 0)
-                    return null;
-                const child = children[i];
-                if (!child || child === toggle)
-                    continue;
-                if (child.nodeType === 1 && looksLikeSubmenu(child, budget)) {
-                    return child;
+            // The children collection is attacker-overridable per element — the
+            // whole scan sits inside one guard, degrading to no-submenu-found.
+            try {
+                const children = container.children;
+                const maxChildren = Math.min(children.length, 64);
+                for (let i = 0; i < maxChildren; i++) {
+                    if (budget.nodes <= 0)
+                        return null;
+                    const child = children[i];
+                    if (!child || child === toggle)
+                        continue;
+                    if (child.nodeType === 1 && looksLikeSubmenu(child, budget)) {
+                        return child;
+                    }
                 }
+            }
+            catch {
+                return null;
             }
         }
         return null;
@@ -8887,7 +9086,7 @@ body *:focus, body *:focus-visible {
                             // log.debug: fires on every requestAnimationFrame
                             // scroll batch, so log.info would flood debug
                             // bundles. Production strips this entirely.
-                            debugLog(log$6, `scroll listener: update dY=${deltaY} dX=${deltaX} rectT=${rect.top.toFixed(1)} VPh=${window.innerHeight} suppressed=${state.overlaySuppressed} active=${active.tagName.toLowerCase()}${active.id ? '#' + active.id.slice(0, 64) : ''}`);
+                            debugLog(log$6, `scroll listener: update dY=${deltaY} dX=${deltaX} rectT=${rect.top.toFixed(1)} VPh=${window.innerHeight} suppressed=${state.overlaySuppressed} active=${safeTagWithId(active)}`);
                             scheduleOverlayUpdate(active, state);
                         }
                     }

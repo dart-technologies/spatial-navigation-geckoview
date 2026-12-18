@@ -6,6 +6,7 @@
  */
 
 import type { SpatialNavConfig } from './config';
+import { safeTagWithId } from '../utils/json';
 import type { SpatialNavState } from './state';
 import { calculateVisualRect } from './geometry';
 import { formatRuntimeLabel } from '../utils/runtime';
@@ -827,7 +828,7 @@ export function showOverlay(element: HTMLElement | null, state: SpatialNavState,
         // id sliced before interpolation (R13-03): the template string is
         // constructed per positioning pass in the shipped debug bundle
         // before the level check — a multi-megabyte id would copy per call.
-        `overlay positioned on ${element.tagName.toLowerCase()}${element.id ? '#' + element.id.slice(0, 64) : ''}`,
+        `overlay positioned on ${safeTagWithId(element)}`,
         {
             L: rect.left.toFixed(1),
             T: rect.top.toFixed(1),

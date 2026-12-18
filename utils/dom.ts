@@ -895,10 +895,12 @@ function resolveFlushModalDialog(state: SpatialNavState): Element | null {
     // modal-ness read as false (R19-05). The false-modality case covers lying
     // or throwing tagName/matches reads inside isModalDialog, which fail-soft
     // to not-modal indistinguishably from a genuine close. The throttle is
-    // safe for genuine closes: closing toggles the observed 'open' attribute,
-    // which the mutation path already classifies as full-scan — the cache is
-    // authoritatively refreshed there, making per-flush re-evaluation pure
-    // amplification either way.
+    // safe for genuine light-DOM closes: closing toggles the observed
+    // 'open' attribute, which the mutation path already classifies as
+    // full-scan — the cache is authoritatively refreshed there, making
+    // per-flush re-evaluation pure amplification. Shadow-hosted closes are
+    // covered instead by resetting the throttle on every authoritative scan
+    // re-cache (R20-07).
     const connectedButInvalid = intrinsic === true || probeThrew;
     if (connectedButInvalid) {
         const lastReeval = modalReevalAt.get(state) || 0;

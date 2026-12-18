@@ -27,14 +27,42 @@ const captureAtLoad = <T>(ctor: unknown, proto_key: string): T | undefined => {
 
 type TagNameGet = (this: Element) => string;
 type IsConnectedGet = (this: Node) => boolean;
+type ShadowRootGet = (this: Element) => ShadowRoot | null;
+type ShadowHitTest = (this: ShadowRoot, x: number, y: number) => Element | null;
+type DocumentHitTest = (this: Document, x: number, y: number) => Element | null;
 
 const moduleLoadTagNameGet: TagNameGet | undefined =
     typeof Element !== 'undefined' ? captureAtLoad<TagNameGet>(Element, 'tagName') : undefined;
 const moduleLoadIsConnectedGet: IsConnectedGet | undefined =
     typeof Node !== 'undefined' ? captureAtLoad<IsConnectedGet>(Node, 'isConnected') : undefined;
+const moduleLoadShadowRootGet: ShadowRootGet | undefined =
+    typeof Element !== 'undefined' ? captureAtLoad<ShadowRootGet>(Element, 'shadowRoot') : undefined;
+// elementFromPoint lives on the DocumentOrShadowRoot mixin — on
+// ShadowRoot.prototype in browsers. Captured as an own/prototype method
+// rather than an accessor.
+const captureMethodAtLoad = <T>(ctor: unknown, key: string): T | undefined => {
+    if (typeof ctor !== 'function') return undefined;
+    try {
+        const v = (ctor as { prototype: Record<string, unknown> }).prototype[key];
+        return typeof v === 'function' ? (v as T) : undefined;
+    } catch {
+        return undefined;
+    }
+};
+const moduleLoadShadowHitTest: ShadowHitTest | undefined =
+    typeof ShadowRoot !== 'undefined'
+        ? captureMethodAtLoad<ShadowHitTest>(ShadowRoot, 'elementFromPoint')
+        : undefined;
+const moduleLoadDocumentHitTest: DocumentHitTest | undefined =
+    typeof Document !== 'undefined'
+        ? captureMethodAtLoad<DocumentHitTest>(Document, 'elementFromPoint')
+        : undefined;
 
 let lazyTagNameGet: TagNameGet | null | undefined = null;
 let lazyIsConnectedGet: IsConnectedGet | null | undefined = null;
+let lazyShadowRootGet: ShadowRootGet | null | undefined = null;
+let lazyShadowHitTest: ShadowHitTest | null | undefined = null;
+let lazyDocumentHitTest: DocumentHitTest | null | undefined = null;
 
 /** Intrinsic tagName getter — see module comment for the capture ordering. */
 export function intrinsicTagNameGet(): TagNameGet | undefined {
@@ -69,6 +97,42 @@ export function intrinsicIsConnected(el: Element): boolean | null {
     } catch {
         return null;
     }
+}
+
+/** Intrinsic shadowRoot getter — see module comment for the capture ordering. */
+export function intrinsicShadowRootGet(): ShadowRootGet | undefined {
+    if (moduleLoadShadowRootGet) return moduleLoadShadowRootGet;
+    if (lazyShadowRootGet == null) {
+        lazyShadowRootGet =
+            typeof Element !== 'undefined'
+                ? (captureAtLoad<ShadowRootGet>(Element, 'shadowRoot') ?? null)
+                : null;
+    }
+    return lazyShadowRootGet ?? undefined;
+}
+
+/** Intrinsic ShadowRoot.elementFromPoint — see module comment for the capture ordering. */
+export function intrinsicShadowHitTest(): ShadowHitTest | undefined {
+    if (moduleLoadShadowHitTest) return moduleLoadShadowHitTest;
+    if (lazyShadowHitTest == null) {
+        lazyShadowHitTest =
+            typeof ShadowRoot !== 'undefined'
+                ? (captureMethodAtLoad<ShadowHitTest>(ShadowRoot, 'elementFromPoint') ?? null)
+                : null;
+    }
+    return lazyShadowHitTest ?? undefined;
+}
+
+/** Intrinsic Document.elementFromPoint — see module comment for the capture ordering. */
+export function intrinsicDocumentHitTest(): DocumentHitTest | undefined {
+    if (moduleLoadDocumentHitTest) return moduleLoadDocumentHitTest;
+    if (lazyDocumentHitTest == null) {
+        lazyDocumentHitTest =
+            typeof Document !== 'undefined'
+                ? (captureMethodAtLoad<DocumentHitTest>(Document, 'elementFromPoint') ?? null)
+                : null;
+    }
+    return lazyDocumentHitTest ?? undefined;
 }
 
 /**
