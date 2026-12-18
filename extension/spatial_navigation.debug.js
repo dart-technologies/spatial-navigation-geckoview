@@ -601,15 +601,49 @@ var SpatialNavigation = (function (exports) {
      * Relational/structural pseudo-classes turn per-element matches() into
      * subtree evaluation: a selector like `*:has(>*)` makes a 100k-node scan
      * effectively superlinear at every refresh (R11-04). Length caps alone do
-     * not price this — reject the complexity outright. `:has(` is the
-     * superlinear one; `:is/:where/:not` with comma or combinator arguments
-     * multiply cost similarly, so those are restricted to simple arguments by
-     * rejecting any use with whitespace/combinators inside the parens (kept
-     * conservative-simple: reject nested functional pseudos wholesale instead).
+     * not price this — reject the complexity outright.
+     *
+     * R12-01 hardening — the naive literal spelling check was bypassable two
+     * ways, both verified end-to-end against a real engine:
+     * 1. CSS identifier escapes: `:h\61s(>*)` IS `:has(>*)` to the engine.
+     *    No legitimate iframe/virtual-container selector needs escapes, so any
+     *    backslash is rejected outright rather than attempting normalization.
+     * 2. Nested functional parens: `:is(:not(div) span)` — the `[^)]*` regex
+     *    classes terminate at the inner close paren and miss the combinator.
+     *    Solved structurally: quote-aware paren-depth scan caps nesting at 1.
+     * Comments (`/*` — CSS treats them as whitespace inside selectors) are
+     * rejected for the same reason: nothing legitimate needs them.
      */
     function hasHighComplexitySelector(selector) {
+        if (selector.includes('\\'))
+            return true;
+        if (selector.includes('/*'))
+            return true;
         if (/:has\s*\(/i.test(selector))
             return true;
+        let depth = 0;
+        let quote = null;
+        for (const ch of selector) {
+            if (quote) {
+                if (ch === quote)
+                    quote = null;
+                continue;
+            }
+            if (ch === '"' || ch === "'") {
+                quote = ch;
+                continue;
+            }
+            if (ch === '(') {
+                depth++;
+                if (depth > 1)
+                    return true;
+            }
+            else if (ch === ')') {
+                depth = Math.max(0, depth - 1);
+            }
+        }
+        // Depth is now provably <= 1, so `[^)]*` spans exactly one full argument
+        // list — these checks are exact rather than approximate.
         if (/:is\s*\([^)]*[\s>+~][^)]*\)/i.test(selector))
             return true;
         if (/:not\s*\([^)]*[\s>+~][^)]*\)/i.test(selector))
@@ -3440,9 +3474,14 @@ body *:focus, body *:focus-visible {
         }
         try {
             const style = getComputedStyle(element);
-            const containValue = style.getPropertyValue('--spatial-navigation-contain').trim();
-            const actionValue = style.getPropertyValue('--spatial-navigation-action').trim();
-            const functionValue = style.getPropertyValue('--spatial-navigation-function').trim();
+            // Slice before trim (R12-02): custom properties are stored as
+            // verbatim token streams, so a hostile page can set a multi-megabyte
+            // value once and have it copied on every read — up to 64 ancestors x
+            // 3 scoring passes per keypress. Every accepted keyword is <= 7
+            // chars; 64 is generous.
+            const containValue = style.getPropertyValue('--spatial-navigation-contain').slice(0, 64).trim();
+            const actionValue = style.getPropertyValue('--spatial-navigation-action').slice(0, 64).trim();
+            const functionValue = style.getPropertyValue('--spatial-navigation-function').slice(0, 64).trim();
             return {
                 contain: containValue === 'contain' ? 'contain' : 'auto',
                 action: actionValue === 'focus' || actionValue === 'scroll' ? actionValue : 'auto',

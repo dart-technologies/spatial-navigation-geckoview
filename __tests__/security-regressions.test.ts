@@ -1633,3 +1633,69 @@ describe('round-12 remediations', () => {
         }
     });
 });
+
+describe('round-13 remediations', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => teardownDomEnv());
+
+    test('R12-01: escaped and nested-paren selector spellings rejected end-to-end', async () => {
+        const { validateUserConfig } = await import('../core/config');
+        const evasions = [
+            ':h\\61s(>*)', // escaped :has — muse-verified live in Chromium
+            ':ha\\73(.item)', // escaped :has alternate
+            ':is(:not(div) span)', // nested-paren combinator smuggling
+            ':is(div/**/span)', // comment-as-whitespace combinator
+        ];
+        for (const sel of evasions) {
+            const dirty = validateUserConfig({ iframeSupport: { enabled: true, selector: sel } });
+            assert.equal(dirty.iframeSupport?.selector, undefined, `must reject: ${sel}`);
+        }
+    });
+
+    test('R12-01 controls: legitimate selector forms survive validation', async () => {
+        const { validateUserConfig } = await import('../core/config');
+        const legitimate = [
+            'iframe.chat-frame',
+            '[data-virtualized]',
+            '.ReactVirtualized__Grid',
+            ':is(button)',
+            'iframe[title="chat (main)"]', // parens inside quoted attribute values
+        ];
+        for (const sel of legitimate) {
+            const clean = validateUserConfig({ iframeSupport: { enabled: true, selector: sel } });
+            assert.equal(clean.iframeSupport?.selector, sel, `must survive: ${sel}`);
+        }
+    });
+
+    test('R12-02: spatial-navigation custom properties sliced before trim', async () => {
+        const { getCSSNavProperties } = await import('../utils/css-properties');
+        const host = attachElement(createElement({ tagName: 'div', rect: { width: 80, height: 30 } }));
+        const realGetComputedStyle = globalThis.getComputedStyle;
+        const realTrim = String.prototype.trim;
+        const huge = '  ' + 'x'.repeat(2_000_000);
+        globalThis.getComputedStyle = () =>
+            ({
+                getPropertyValue: (name: string) => (name === '--spatial-navigation-contain' ? huge : ''),
+            }) as unknown as CSSStyleDeclaration;
+        // The fix is cost-only — output equality cannot discriminate it.
+        // Instrument trim() itself: pre-fix it receives the 2MB token stream;
+        // post-fix it must never see more than the 64-char slice.
+        const trimInputLengths: number[] = [];
+        String.prototype.trim = function (this: string) {
+            trimInputLengths.push(this.length);
+            return realTrim.call(this);
+        };
+        try {
+            getCSSNavProperties(host as unknown as Element, { useCSSProperties: true } as never);
+            const maxSeen = Math.max(...trimInputLengths);
+            assert.ok(trimInputLengths.length > 0, 'positive control: trim path actually executed');
+            assert.ok(
+                maxSeen <= 64,
+                `trim must never receive unbounded input — saw ${maxSeen} chars (pre-fix: 2000002)`
+            );
+        } finally {
+            String.prototype.trim = realTrim;
+            globalThis.getComputedStyle = realGetComputedStyle;
+        }
+    });
+});

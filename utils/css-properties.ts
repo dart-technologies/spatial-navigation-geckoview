@@ -46,9 +46,14 @@ export function getCSSNavProperties(
     try {
         const style = getComputedStyle(element);
 
-        const containValue = style.getPropertyValue('--spatial-navigation-contain').trim();
-        const actionValue = style.getPropertyValue('--spatial-navigation-action').trim();
-        const functionValue = style.getPropertyValue('--spatial-navigation-function').trim();
+        // Slice before trim (R12-02): custom properties are stored as
+        // verbatim token streams, so a hostile page can set a multi-megabyte
+        // value once and have it copied on every read — up to 64 ancestors x
+        // 3 scoring passes per keypress. Every accepted keyword is <= 7
+        // chars; 64 is generous.
+        const containValue = style.getPropertyValue('--spatial-navigation-contain').slice(0, 64).trim();
+        const actionValue = style.getPropertyValue('--spatial-navigation-action').slice(0, 64).trim();
+        const functionValue = style.getPropertyValue('--spatial-navigation-function').slice(0, 64).trim();
 
         return {
             contain: containValue === 'contain' ? 'contain' : 'auto',
