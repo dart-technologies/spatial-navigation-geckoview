@@ -78,7 +78,11 @@ function looksLikeSubmenu(el: HTMLElement, budget: { nodes: number }): boolean {
     const role = safeGetAttr(el, 'role');
     if (role === 'menu' || role === 'listbox') return true;
 
-    const className = safeGetAttr(el, 'class') || '';
+    // Slice before regex: this runs per sibling/child candidate during
+    // escalation, so an unbounded whitespace/token-heavy class would multiply
+    // a full-string scan across the container's children (R10-05). The regex
+    // is a heuristic — precision-only tradeoff, same as the key/descriptor caps.
+    const className = (safeGetAttr(el, 'class') || '').slice(0, 512);
     if (/(menu|submenu|dropdown|child)/i.test(className)) return true;
 
     return hasInteractiveDescendant(

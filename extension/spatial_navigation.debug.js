@@ -4884,7 +4884,10 @@ body *:focus, body *:focus-visible {
                 // composed pass provably finds nothing, and most pages skip it.
                 if (!sawDialog && el.tagName === 'DIALOG')
                     sawDialog = true;
-                if (!sawShadowHost && el.shadowRoot)
+                // The extension's own overlay host always carries an open shadow
+                // root; counting it would defeat this gate in every production
+                // page. It is extension chrome, not page content (R10-01).
+                if (!sawShadowHost && el !== state.overlayHost && el.shadowRoot)
                     sawShadowHost = true;
                 const innermost = tracker ? tracker.visit(el, depth) : null;
                 if (el.matches(focusableSelector)) {
@@ -6058,8 +6061,13 @@ body *:focus, body *:focus-visible {
     }
     const MAX_OWNED_CHILDLIST_NODES = 8;
     function childListInvolvesElementNodes(nodeList) {
-        const length = Math.min(nodeList.length, MAX_OWNED_CHILDLIST_NODES);
-        for (let i = 0; i < length; i++) {
+        // Over-cap lists fail toward FOREIGN (R10-03): an element at index 8+
+        // must not launder the record into the exemption — the extension's
+        // announcer writes are single text nodes, so anything this large is
+        // suspicious by construction.
+        if (nodeList.length > MAX_OWNED_CHILDLIST_NODES)
+            return true;
+        for (let i = 0; i < nodeList.length; i++) {
             if (nodeList[i]?.nodeType === 1)
                 return true;
         }
@@ -6150,8 +6158,11 @@ body *:focus, body *:focus-visible {
      */
     function internalTargetContainsFocusable(target, _state) {
         let found = false;
+        let visited = 0;
+        const budget = 2000;
         try {
-            walkComposedElementsBounded(target, { nodes: 2000 }, (el) => {
+            walkComposedElementsBounded(target, { nodes: budget }, (el) => {
+                visited++;
                 if (el.matches(focusableSelector)) {
                     found = true;
                     return false; // stop the walk
@@ -6163,7 +6174,13 @@ body *:focus, body *:focus-visible {
             // Matcher/walker failures fail open toward escalation — the safe side.
             return true;
         }
-        return found;
+        if (found)
+            return true;
+        // Budget exhaustion is not a proof of absence (R10-04): a container
+        // larger than the walk budget could hide the match past the truncation
+        // point. Escalate — the conservative direction, and bounded in frequency
+        // because internal marks are rare.
+        return visited >= budget;
     }
     /**
      * Attach MutationObserver with buffered architecture.
@@ -6193,8 +6210,13 @@ body *:focus, body *:focus-visible {
                     // creates modal-ness, and that 'open' attribute record is
                     // observed regardless of where the dialog sits — so this
                     // filter cannot launder modal transitions.
+                    // Identity, not tag name (R10-02): closest('head') would
+                    // match a page-planted fake <head> anywhere in the tree,
+                    // letting page-controlled tag names decide mutation
+                    // ownership. Only the document's actual head counts.
                     const t = mutation.target;
-                    if (t && typeof t.closest === 'function' && t.closest('head'))
+                    const realHead = document.head;
+                    if (realHead && t instanceof Node && realHead.contains(t))
                         return false;
                     return mutation.addedNodes.length > 0 || mutation.removedNodes.length > 0;
                 }
@@ -7156,7 +7178,11 @@ body *:focus, body *:focus-visible {
         const role = safeGetAttr(el, 'role');
         if (role === 'menu' || role === 'listbox')
             return true;
-        const className = safeGetAttr(el, 'class') || '';
+        // Slice before regex: this runs per sibling/child candidate during
+        // escalation, so an unbounded whitespace/token-heavy class would multiply
+        // a full-string scan across the container's children (R10-05). The regex
+        // is a heuristic — precision-only tradeoff, same as the key/descriptor caps.
+        const className = (safeGetAttr(el, 'class') || '').slice(0, 512);
         if (/(menu|submenu|dropdown|child)/i.test(className))
             return true;
         return hasInteractiveDescendant(el, 'a[href], button, [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]', budget);

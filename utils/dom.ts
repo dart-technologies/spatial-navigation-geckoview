@@ -940,7 +940,11 @@ export function refreshFocusables(state: SpatialNavState): void {
             // below: without any dialog or shadow host in the light tree the
             // composed pass provably finds nothing, and most pages skip it.
             if (!sawDialog && el.tagName === 'DIALOG') sawDialog = true;
-            if (!sawShadowHost && (el as HTMLElement).shadowRoot) sawShadowHost = true;
+            // The extension's own overlay host always carries an open shadow
+            // root; counting it would defeat this gate in every production
+            // page. It is extension chrome, not page content (R10-01).
+            if (!sawShadowHost && el !== state.overlayHost && (el as HTMLElement).shadowRoot)
+                sawShadowHost = true;
             const innermost = tracker ? tracker.visit(el as HTMLElement, depth) : null;
             if (el.matches(focusableSelector)) {
                 collected.push(el as HTMLElement);

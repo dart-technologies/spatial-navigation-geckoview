@@ -384,8 +384,12 @@ function flushMutations(state: SpatialNavState): void {
 const MAX_OWNED_CHILDLIST_NODES = 8;
 
 function childListInvolvesElementNodes(nodeList: NodeList): boolean {
-    const length = Math.min(nodeList.length, MAX_OWNED_CHILDLIST_NODES);
-    for (let i = 0; i < length; i++) {
+    // Over-cap lists fail toward FOREIGN (R10-03): an element at index 8+
+    // must not launder the record into the exemption — the extension's
+    // announcer writes are single text nodes, so anything this large is
+    // suspicious by construction.
+    if (nodeList.length > MAX_OWNED_CHILDLIST_NODES) return true;
+    for (let i = 0; i < nodeList.length; i++) {
         if (nodeList[i]?.nodeType === 1) return true;
     }
     return false;
@@ -479,8 +483,11 @@ function staleObserverDisconnect(state: SpatialNavState, observer: MutationObser
  */
 function internalTargetContainsFocusable(target: Element, _state: SpatialNavState): boolean {
     let found = false;
+    let visited = 0;
+    const budget = 2000;
     try {
-        walkComposedElementsBounded(target, { nodes: 2000 }, (el) => {
+        walkComposedElementsBounded(target, { nodes: budget }, (el) => {
+            visited++;
             if (el.matches(focusableSelector)) {
                 found = true;
                 return false; // stop the walk
@@ -491,7 +498,12 @@ function internalTargetContainsFocusable(target: Element, _state: SpatialNavStat
         // Matcher/walker failures fail open toward escalation — the safe side.
         return true;
     }
-    return found;
+    if (found) return true;
+    // Budget exhaustion is not a proof of absence (R10-04): a container
+    // larger than the walk budget could hide the match past the truncation
+    // point. Escalate — the conservative direction, and bounded in frequency
+    // because internal marks are rare.
+    return visited >= budget;
 }
 
 /**
@@ -521,8 +533,13 @@ export function attachMutationObserver(state: SpatialNavState): void {
                     // creates modal-ness, and that 'open' attribute record is
                     // observed regardless of where the dialog sits — so this
                     // filter cannot launder modal transitions.
+                    // Identity, not tag name (R10-02): closest('head') would
+                    // match a page-planted fake <head> anywhere in the tree,
+                    // letting page-controlled tag names decide mutation
+                    // ownership. Only the document's actual head counts.
                     const t = mutation.target as Element;
-                    if (t && typeof t.closest === 'function' && t.closest('head')) return false;
+                    const realHead = document.head;
+                    if (realHead && t instanceof Node && realHead.contains(t)) return false;
                     return mutation.addedNodes.length > 0 || mutation.removedNodes.length > 0;
                 }
                 if (mutation.type === 'attributes') {

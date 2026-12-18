@@ -689,6 +689,109 @@ describe('observation root + ownership structure (round 10)', () => {
     });
 });
 
+describe('ownership and escalation hardening (round 11)', () => {
+    let mo: ReturnType<typeof installRecordingMutationObserver>;
+
+    beforeEach(() => {
+        setupDomEnv();
+        mo = installRecordingMutationObserver();
+    });
+    afterEach(() => {
+        mo.restore();
+        teardownDomEnv();
+    });
+
+    test('fake page-planted <head> does not hijack the head filter (R10-02)', async () => {
+        const a = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const newcomer = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const state = createTestState([a], {}, { observeMutations: true, mutationDebounce: 5 });
+        attachMutationObserver(state);
+        const obs = lastRecorder!;
+
+        const fakeHead = attachElement(createElement({ tagName: 'head' }));
+        obs.callback(
+            [
+                {
+                    type: 'childList',
+                    target: fakeHead,
+                    addedNodes: [document.createElement('div')],
+                    removedNodes: [],
+                },
+            ] as unknown as MutationRecord[],
+            obs as unknown as MutationObserver
+        );
+        await new Promise((r) => setTimeout(r, 25));
+        assert.ok(
+            state.focusableElements.includes(newcomer),
+            'mutations inside a fake head must NOT be filtered (full scan expected)'
+        );
+    });
+
+    test('element nodes past index 8 do not launder announcer childList (R10-03)', async () => {
+        const announcer = attachElement(createElement({ tagName: 'div' }));
+        const a = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const newcomer = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const state = createTestState([a], {}, { observeMutations: true, mutationDebounce: 5 });
+        state.announcer = announcer as HTMLElement;
+        attachMutationObserver(state);
+        const obs = lastRecorder!;
+
+        // nine text nodes then an element at index 9 — over-cap lists must
+        // fail toward foreign even though the first 8 are clean
+        const nodes = Array.from({ length: 9 }, () => document.createTextNode('x'));
+        nodes.push(document.createElement('dialog') as unknown as Text);
+        obs.callback(
+            [
+                { type: 'childList', target: announcer, addedNodes: nodes, removedNodes: [] },
+            ] as unknown as MutationRecord[],
+            obs as unknown as MutationObserver
+        );
+        await new Promise((r) => setTimeout(r, 25));
+        assert.ok(
+            state.focusableElements.includes(newcomer),
+            'over-cap or element-bearing announcer childList must not be exempt'
+        );
+    });
+
+    test('escalation walk truncation escalates rather than fails silent (R10-04)', async () => {
+        // container with >2000 non-focusable descendants then a focusable —
+        // the truncated walk cannot prove absence, so it must escalate.
+        const container = attachElement(createElement({ tagName: 'div' }));
+        for (let i = 0; i < 2100; i++) {
+            (container as unknown as { appendChild: (n: unknown) => void }).appendChild(
+                document.createElement('span')
+            );
+        }
+        const newcomer = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const state = createTestState([], {}, { observeMutations: true, mutationDebounce: 5 });
+        attachMutationObserver(state);
+
+        markInternalAttributeMutation(container, 'class');
+        const obs = lastRecorder!;
+        obs.callback(
+            [
+                { type: 'attributes', target: container, attributeName: 'class' },
+            ] as unknown as MutationRecord[],
+            obs as unknown as MutationObserver
+        );
+        await new Promise((r) => setTimeout(r, 30));
+        assert.ok(
+            state.focusableElements.includes(newcomer),
+            'truncated escalation proofs must escalate, not stay incremental'
+        );
+    });
+});
+
 describe('internal-mark container escalation (round 9)', () => {
     let mo: ReturnType<typeof installRecordingMutationObserver>;
 
