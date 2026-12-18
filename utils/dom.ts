@@ -179,49 +179,60 @@ function findFocusablesDeep(
     // the same budget.
     try {
         walkElementsBounded(root as Element | Document, budget, (element, depth) => {
-            if (isModalDialog(element)) modals.push(element);
-            const innermost = tracker ? tracker.visit(element as HTMLElement, depth) : null;
-            if (!seen.has(element) && element.matches(focusableSelector)) {
-                seen.add(element);
-                results.push(element as HTMLElement);
-                tracker?.record(element, innermost);
-            }
-
-            if (!traverseShadow) {
-                return;
-            }
-
-            // Descend into the element's shadow root, sharing the budget. We do
-            // NOT separately resolve <slot> assignments: slotted content is the
-            // host's LIGHT-DOM children, which this same walk already visits in
-            // the host's containing tree (deduped via `seen`). Calling
-            // slot.assignedElements() would materialize the full assigned array
-            // up front — exactly what this bounded walk exists to avoid.
-            const host = element as HTMLElement;
-            if (host.shadowRoot && !visited.has(host.shadowRoot)) {
-                const shadowResults = findFocusablesDeep(
-                    host.shadowRoot,
-                    config,
-                    groupContainers,
-                    visited,
-                    seen,
-                    budget,
-                    shadowDepth + 1,
-                    membership,
-                    innermost,
-                    modals
-                );
-                // Do not use `results.push(...shadowResults)`: the scan budget
-                // permits enough matches for spread arguments to hit engine
-                // argument-count limits on hostile pages. A plain loop keeps
-                // deep shadow traversal within the same bounded-memory model.
-                for (const shadowResult of shadowResults) {
-                    results.push(shadowResult);
+            // Per-element exception isolation (R14-01): a hostile page can
+            // define own throwing `matches`/`hasAttribute`/`shadowRoot`/
+            // `tagName` properties on individual elements. Without isolation
+            // the first such element aborts the entire scan, and the outer
+            // catch fires a prod-retained warn per refresh at mutation cadence.
+            // A throwing element is treated as a non-match — it can only
+            // degrade its own page.
+            try {
+                if (isModalDialog(element)) modals.push(element);
+                const innermost = tracker ? tracker.visit(element as HTMLElement, depth) : null;
+                if (!seen.has(element) && element.matches(focusableSelector)) {
+                    seen.add(element);
+                    results.push(element as HTMLElement);
+                    tracker?.record(element, innermost);
                 }
+
+                if (!traverseShadow) {
+                    return;
+                }
+
+                // Descend into the element's shadow root, sharing the budget. We do
+                // NOT separately resolve <slot> assignments: slotted content is the
+                // host's LIGHT-DOM children, which this same walk already visits in
+                // the host's containing tree (deduped via `seen`). Calling
+                // slot.assignedElements() would materialize the full assigned array
+                // up front — exactly what this bounded walk exists to avoid.
+                const host = element as HTMLElement;
+                if (host.shadowRoot && !visited.has(host.shadowRoot)) {
+                    const shadowResults = findFocusablesDeep(
+                        host.shadowRoot,
+                        config,
+                        groupContainers,
+                        visited,
+                        seen,
+                        budget,
+                        shadowDepth + 1,
+                        membership,
+                        innermost,
+                        modals
+                    );
+                    // Do not use `results.push(...shadowResults)`: the scan budget
+                    // permits enough matches for spread arguments to hit engine
+                    // argument-count limits on hostile pages. A plain loop keeps
+                    // deep shadow traversal within the same bounded-memory model.
+                    for (const shadowResult of shadowResults) {
+                        results.push(shadowResult);
+                    }
+                }
+            } catch {
+                return;
             }
         });
     } catch (e) {
-        log.warn('deep DOM traversal error', e);
+        warnThrottled(log, 'deep-scan-failed', 10_000, 'deep DOM traversal error', e);
     }
 
     return results;
@@ -271,17 +282,23 @@ export function detectVirtualContainers(config: Partial<SpatialNavConfig>): HTML
     try {
         walkElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el) => {
             if (containers.length >= MAX_VIRTUAL_CONTAINERS) return false;
-            if (el.matches(combined)) {
-                const host = el as HTMLElement;
-                if (!seen.has(host)) {
-                    seen.add(host);
-                    containers.push(host);
+            // Per-element isolation (R14-01): own throwing `matches` properties
+            // must not abort the scan — throwing elements are non-matches.
+            try {
+                if (el.matches(combined)) {
+                    const host = el as HTMLElement;
+                    if (!seen.has(host)) {
+                        seen.add(host);
+                        containers.push(host);
+                    }
                 }
+            } catch {
+                return undefined;
             }
             return undefined;
         });
     } catch (e) {
-        log.warn('virtual container scan failed', e);
+        warnThrottled(log, 'virtual-container-scan-failed', 10_000, 'virtual container scan failed', e);
     }
 
     return containers;
@@ -692,9 +709,10 @@ function hasInertAncestor(el: Element): boolean {
  * pseudo-class degrade to false (no modal filtering) rather than throwing.
  */
 function isModalDialog(el: Element): boolean {
-    if (el.tagName !== 'DIALOG') return false;
+    // tagName read inside the try as well (R14-01): own throwing tagName
+    // getters are the same per-element tampering vector as throwing matches.
     try {
-        return el.matches(':modal');
+        return el.tagName === 'DIALOG' && el.matches(':modal');
     } catch {
         return false;
     }
@@ -721,7 +739,7 @@ function topmostModal(modals: Element[]): Element | null {
  * Missing a deeper-than-budget shadow modal degrades to pre-modal-filtering
  * behavior (candidates remain) — never to wrongful exclusion.
  */
-function findOpenModalDialog(doc: Document): Element | null {
+export function findOpenModalDialog(doc: Document): Element | null {
     // Uniform composed-order discovery — no light fast path: a light hit that
     // short-circuits shadow discovery picks the wrong modal whenever a light
     // dialog and a later shadow dialog are stacked (R8-1). Engines without
@@ -936,19 +954,28 @@ export function refreshFocusables(state: SpatialNavState): void {
         let sawDialog = false;
         let sawShadowHost = false;
         walkElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el, depth) => {
-            // Cheap one-read-per-element signals that gate the modal pass
-            // below: without any dialog or shadow host in the light tree the
-            // composed pass provably finds nothing, and most pages skip it.
-            if (!sawDialog && el.tagName === 'DIALOG') sawDialog = true;
-            // The extension's own overlay host always carries an open shadow
-            // root; counting it would defeat this gate in every production
-            // page. It is extension chrome, not page content (R10-01).
-            if (!sawShadowHost && el !== state.overlayHost && (el as HTMLElement).shadowRoot)
-                sawShadowHost = true;
-            const innermost = tracker ? tracker.visit(el as HTMLElement, depth) : null;
-            if (el.matches(focusableSelector)) {
-                collected.push(el as HTMLElement);
-                tracker?.record(el, innermost);
+            // Per-element exception isolation (R14-01): own throwing
+            // matches/hasAttribute/tagName/shadowRoot properties abort the
+            // whole light scan otherwise — this visitor has no outer catch at
+            // all, so the throw escapes refreshFocusables. A throwing element
+            // is a non-match; it can only degrade its own page.
+            try {
+                // Cheap one-read-per-element signals that gate the modal pass
+                // below: without any dialog or shadow host in the light tree the
+                // composed pass provably finds nothing, and most pages skip it.
+                if (!sawDialog && el.tagName === 'DIALOG') sawDialog = true;
+                // The extension's own overlay host always carries an open shadow
+                // root; counting it would defeat this gate in every production
+                // page. It is extension chrome, not page content (R10-01).
+                if (!sawShadowHost && el !== state.overlayHost && (el as HTMLElement).shadowRoot)
+                    sawShadowHost = true;
+                const innermost = tracker ? tracker.visit(el as HTMLElement, depth) : null;
+                if (el.matches(focusableSelector)) {
+                    collected.push(el as HTMLElement);
+                    tracker?.record(el, innermost);
+                }
+            } catch {
+                return;
             }
         });
         scanHasDialogOrShadow = sawDialog || sawShadowHost;
@@ -987,11 +1014,18 @@ export function refreshFocusables(state: SpatialNavState): void {
             const tracker = membership ? new GroupScanTracker(null, membership, null) : null;
             if (selectorValid) {
                 walkElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el, depth) => {
-                    const innermost = tracker ? tracker.visit(el as HTMLElement, depth) : null;
-                    if (el.matches(selector) && !existing.has(el as HTMLElement)) {
-                        existing.add(el as HTMLElement);
-                        nodes.push(el as HTMLElement);
-                        tracker?.record(el, innermost);
+                    // Per-element isolation (R14-01) — the probe validates
+                    // selector SYNTAX, not element behavior; own throwing
+                    // matches/hasAttribute properties must not abort the walk.
+                    try {
+                        const innermost = tracker ? tracker.visit(el as HTMLElement, depth) : null;
+                        if (el.matches(selector) && !existing.has(el as HTMLElement)) {
+                            existing.add(el as HTMLElement);
+                            nodes.push(el as HTMLElement);
+                            tracker?.record(el, innermost);
+                        }
+                    } catch {
+                        return;
                     }
                 });
             }

@@ -1808,3 +1808,115 @@ describe('round-14 remediations', () => {
         );
     });
 });
+
+describe('round-15 remediations', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => teardownDomEnv());
+
+    test('R14-01: own throwing matches property cannot abort the light scan', async () => {
+        // Attacker plants a focusable element whose own `matches` throws.
+        // Pre-fix the light scan threw out of refreshFocusables entirely;
+        // post-fix the element is a non-match and the scan completes.
+        const before = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const hostile = attachElement(
+            createElement({ tagName: 'div', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const after = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        let hostileCalls = 0;
+        Object.defineProperty(hostile, 'matches', {
+            value: () => {
+                hostileCalls++;
+                throw new Error('hostile');
+            },
+            configurable: true,
+        });
+
+        const state = createTestState([], {}, {});
+        let threw = false;
+        try {
+            refreshFocusables(state);
+        } catch {
+            threw = true;
+        }
+        assert.ok(
+            hostileCalls > 0,
+            'positive control: the throwing matches was actually invoked by the scan'
+        );
+        assert.equal(threw, false, 'scan must not throw on per-element tampering');
+        const focusables: Element[] = state.focusableElements;
+        assert.ok(
+            focusables.includes(before),
+            'positive control: element before the hostile one is collected'
+        );
+        assert.ok(
+            focusables.includes(after),
+            'discriminator: element AFTER the hostile one must still be collected (pre-fix: scan aborted)'
+        );
+        assert.ok(!focusables.includes(hostile), 'throwing element is treated as non-match');
+    });
+
+    test('R14-01: own throwing matches property cannot abort the deep scan', async () => {
+        const before = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const hostile = attachElement(
+            createElement({ tagName: 'div', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const after = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        let hostileCalls = 0;
+        Object.defineProperty(hostile, 'matches', {
+            value: () => {
+                hostileCalls++;
+                throw new Error('hostile');
+            },
+            configurable: true,
+        });
+
+        const state = createTestState([], {}, { traverseShadowDom: true });
+        refreshFocusables(state);
+        assert.ok(
+            hostileCalls > 0,
+            'positive control: the throwing matches was actually invoked by the deep scan'
+        );
+        const focusables: Element[] = state.focusableElements;
+        assert.ok(
+            focusables.includes(before),
+            'positive control: element before the hostile one is collected'
+        );
+        assert.ok(
+            focusables.includes(after),
+            'discriminator: element AFTER the hostile one must still be collected in the deep scan'
+        );
+    });
+
+    test('R14-01: own throwing tagName getter cannot abort modal discovery', async () => {
+        const hostile = attachElement(createElement({ tagName: 'div', rect: { width: 80, height: 30 } }));
+        let tagNameReads = 0;
+        Object.defineProperty(hostile, 'tagName', {
+            get: () => {
+                tagNameReads++;
+                throw new Error('hostile');
+            },
+            configurable: true,
+        });
+        // Modal resolution must degrade the element, not the scan.
+        const { findOpenModalDialog } = await import('../utils/dom');
+        let threw = false;
+        try {
+            findOpenModalDialog(document);
+        } catch {
+            threw = true;
+        }
+        assert.equal(threw, false, 'modal discovery must not throw on per-element tampering');
+        assert.ok(
+            tagNameReads > 0,
+            'positive control: the throwing getter was actually exercised by the walk'
+        );
+    });
+});
