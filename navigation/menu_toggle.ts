@@ -9,6 +9,7 @@
  */
 
 import { safeGetAttr } from '../utils/json';
+import { safeGetBoundingClientRect } from '../core/geometry';
 import { INTERACTIVE_DESCENDANT_SELECTOR } from './handlers';
 import { describeElement } from '../utils/dom';
 import { scheduleOverlayUpdate } from '../utils/focus-helpers';
@@ -359,8 +360,11 @@ export function tryCloseOpenMenuToggle(options: {
         Boolean
     ) as Element[];
 
-    const submenuRect = menuState.submenu ? menuState.submenu.getBoundingClientRect() : null;
-    const toggleRect = actionElement.getBoundingClientRect();
+    // Safe rect reads (R17-05): throwing own getters here escaped the close
+    // path entirely — an unclosable menu trap. Zero rects degrade the
+    // outside-point geometry instead.
+    const submenuRect = menuState.submenu ? safeGetBoundingClientRect(menuState.submenu) : null;
+    const toggleRect = safeGetBoundingClientRect(actionElement);
     const outside = pickOutsidePoint({ toggleRect, submenuRect, exclusions });
 
     debugLog(log, `menu toggle OPEN (${menuState.reason}) — closing via hover-exit + outside click`, {
@@ -404,8 +408,8 @@ export function tryCloseOpenMenuToggle(options: {
         const stillOpen = detectMenuToggleState(actionElement, searchBudget, menuState.submenu);
         if (!stillOpen.isOpen) return;
 
-        const toggleRectNow = actionElement.getBoundingClientRect();
-        const submenuRectNow = stillOpen.submenu ? stillOpen.submenu.getBoundingClientRect() : submenuRect;
+        const toggleRectNow = safeGetBoundingClientRect(actionElement);
+        const submenuRectNow = stillOpen.submenu ? safeGetBoundingClientRect(stillOpen.submenu) : submenuRect;
         const outsideNow = pickOutsidePoint({
             toggleRect: toggleRectNow,
             submenuRect: submenuRectNow,

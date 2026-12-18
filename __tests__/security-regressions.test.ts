@@ -2259,10 +2259,15 @@ describe('round-17 remediations', () => {
             threw = true;
         }
         assert.equal(threw, false, 'classification must not throw');
+        // Strengthened semantics (R17-01): the intrinsic prototype read sees
+        // through own-getter tampering entirely — a throwing own tagName on a
+        // div no longer makes it unverifiable, because the intrinsic read
+        // still yields 'div'. Fail-closed now applies only to intrinsic-read
+        // failures, covered by the R17-01 tests.
         assert.equal(
             result,
-            true,
-            'security direction: unverifiable classification must fail CLOSED (frame-like), never open the cross-principal click gate'
+            false,
+            'intrinsic read sees through the own-getter throw: a real div is honestly non-frame'
         );
         delete (hostile as unknown as Record<string, unknown>).tagName;
     });
@@ -2315,5 +2320,180 @@ describe('round-17 remediations', () => {
             `re-evaluation must be throttled across flushes — saw ${modalProbes} probes (pre-fix: 2)`
         );
         delete (dialog as unknown as Record<string, unknown>).isConnected;
+    });
+
+    test('R17-01: lying tagName override cannot un-frame a real iframe (intrinsic read)', async () => {
+        const { isFrameLikeElement } = await import('../navigation/click_utils');
+        const iframe = attachElement(createElement({ tagName: 'iframe' }));
+        const div = attachElement(createElement({ tagName: 'div' }));
+        assert.equal(isFrameLikeElement(iframe), true, 'control: plain iframe must be frame-like');
+        assert.equal(isFrameLikeElement(div), false, 'control: plain div must not be frame-like');
+        // Attack: an own getter returning a plausible LIE — 'DIV' on a real
+        // cross-origin iframe. A face-value read un-frames it and opens the
+        // cross-principal click gate; the intrinsic prototype read is immune.
+        Object.defineProperty(iframe, 'tagName', {
+            get: () => 'DIV',
+            configurable: true,
+        });
+        assert.equal(
+            iframe.tagName,
+            'DIV',
+            'positive control: the lying override is observable on the own read'
+        );
+        assert.equal(
+            isFrameLikeElement(iframe),
+            true,
+            'intrinsic read must see through the lie — the iframe remains frame-like'
+        );
+        assert.equal(isFrameLikeElement(div), false, 'negative control: honest div unaffected');
+        delete (iframe as unknown as Record<string, unknown>).tagName;
+    });
+
+    test('R17-01b: post-capture prototype tampering cannot affect classification', async () => {
+        const { isFrameLikeElement } = await import('../navigation/click_utils');
+        const div = attachElement(createElement({ tagName: 'div' }));
+        const iframe = attachElement(createElement({ tagName: 'iframe' }));
+        // The getter is captured by reference at first use — replacing the
+        // prototype descriptor afterwards cannot reach the memoized original.
+        const original = Object.getOwnPropertyDescriptor(Element.prototype, 'tagName');
+        assert.ok(original?.get, 'happy-dom sanity: prototype descriptor must exist');
+        Object.defineProperty(Element.prototype, 'tagName', {
+            get: () => 'IFRAME', // hostile: everything lies frame-ward or div-ward
+            configurable: true,
+        });
+        let divResult: boolean | undefined;
+        let frameResult: boolean | undefined;
+        try {
+            divResult = isFrameLikeElement(div as unknown as Element);
+            frameResult = isFrameLikeElement(iframe as unknown as Element);
+        } finally {
+            Object.defineProperty(Element.prototype, 'tagName', original);
+        }
+        assert.equal(divResult, false, 'memoized intrinsic read immune — honest div stays non-frame');
+        assert.equal(frameResult, true, 'memoized intrinsic read immune — honest iframe stays frame');
+    });
+
+    test('R17-07: getActiveElement tolerates a throwing document.activeElement', async () => {
+        const { getActiveElement } = await import('../utils/dom');
+        const original = Object.getOwnPropertyDescriptor(document, 'activeElement');
+        let reads = 0;
+        Object.defineProperty(document, 'activeElement', {
+            get: () => {
+                reads++;
+                throw new Error('hostile');
+            },
+            configurable: true,
+        });
+        let result: unknown = 'unset';
+        let threw = false;
+        try {
+            result = getActiveElement();
+        } catch {
+            threw = true;
+        } finally {
+            if (original) Object.defineProperty(document, 'activeElement', original);
+            else delete (document as unknown as Record<string, unknown>).activeElement;
+        }
+        assert.equal(threw, false, 'must degrade, not throw');
+        assert.ok(reads > 0, 'positive control: hostile getter executed');
+        assert.equal(result, null, 'degrades to null active element');
+    });
+
+    test('R17-04: incremental insertEntry tolerates throwing group-container getAttribute', async () => {
+        const state = createTestState([], {}, {});
+        const container = attachElement(createElement({ tagName: 'div' }));
+        container.setAttribute('data-focus-group', 'g-inc');
+        const member = attachElement(createElement({ tagName: 'button', rect: { width: 40, height: 20 } }));
+        container.appendChild(member);
+        const { refreshFocusables, insertEntry } = await import('../utils/dom');
+        refreshFocusables(state);
+        assert.ok(state.focusGroups['g-inc'], 'control: group must exist after full scan');
+        // Discriminate by attribute name: happy-dom's own getComputedStyle
+        // consults getAttribute('style') internally, so a blanket override
+        // poisons harness internals rather than the insertEntry group path.
+        // Throwing only on the group-attribute read targets exactly the
+        // insertEntry guard under test (browsers never make this consultation).
+        const realGetAttr = container.getAttribute.bind(container);
+        let hostileReads = 0;
+        Object.defineProperty(container, 'getAttribute', {
+            value: (name: string) => {
+                if (name === 'data-focus-group') {
+                    hostileReads++;
+                    throw new Error('hostile');
+                }
+                return realGetAttr(name);
+            },
+            configurable: true,
+        });
+        const late = attachElement(createElement({ tagName: 'button', rect: { width: 40, height: 20 } }));
+        container.appendChild(late);
+        let threw = false;
+        try {
+            insertEntry(late as unknown as Element, state, null);
+        } catch {
+            threw = true;
+        }
+        assert.equal(threw, false, 'incremental insertion must not throw');
+        assert.ok(hostileReads > 0, 'positive control: the hostile read on the group path executed');
+        assert.ok(
+            state.focusables.some((f) => f.element === (late as unknown as Element)),
+            'the element still lands in focusables — degraded to ungrouped, not dropped'
+        );
+        const group = state.focusGroups['g-inc'];
+        assert.ok(group, 'group still exists');
+        assert.ok(
+            !group.members.some((m) => m.element === (late as unknown as Element)),
+            'the insertion degraded to ungrouped — the hostile container did not absorb it'
+        );
+        delete (container as unknown as Record<string, unknown>).getAttribute;
+    });
+
+    test('R17-06: scoring skips a candidate with a throwing rect-method getter', async () => {
+        // The rect read itself is already safe-routed inside updateEntryGeometry;
+        // the reachable vector is the typeof read on a throwing own GETTER for
+        // getBoundingClientRect — escaping pre-isolation, contained post-fix.
+        const { chooseBestCandidate } = await import('../core/scoring');
+        const state = createTestState([], {}, {});
+        const current = attachElement(
+            createElement({ tagName: 'button', rect: { x: 0, y: 0, width: 50, height: 20 } })
+        );
+        const bad = attachElement(
+            createElement({ tagName: 'button', rect: { x: 100, y: 0, width: 50, height: 20 } })
+        );
+        const good = attachElement(
+            createElement({ tagName: 'button', rect: { x: 200, y: 0, width: 50, height: 20 } })
+        );
+        const { refreshFocusables } = await import('../utils/dom');
+        refreshFocusables(state);
+        assert.ok(state.focusables.length >= 3, 'control: candidates scanned');
+        let hostileReads = 0;
+        Object.defineProperty(bad, 'getBoundingClientRect', {
+            get: () => {
+                hostileReads++;
+                throw new Error('hostile');
+            },
+            configurable: true,
+        });
+        const currentIndex = state.focusables.findIndex((f) => f.element === (current as unknown as Element));
+        assert.ok(currentIndex >= 0, 'control: current element indexed');
+        let result: unknown = 'unset';
+        let threw = false;
+        try {
+            result = chooseBestCandidate(
+                currentIndex,
+                { axis: 'x', sign: 1, name: 'right' },
+                {} as never,
+                state
+            );
+        } catch {
+            threw = true;
+        }
+        assert.equal(threw, false, 'scoring must not abort the batch');
+        assert.ok(hostileReads > 0, 'positive control: the hostile getter was read during scoring');
+        assert.ok(
+            result !== null && result !== 'unset',
+            'a good candidate is still selected despite the hostile neighbor'
+        );
+        delete (bad as unknown as Record<string, unknown>).getBoundingClientRect;
     });
 });

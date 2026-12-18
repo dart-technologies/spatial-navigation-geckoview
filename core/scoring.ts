@@ -243,7 +243,14 @@ export function chooseBestCandidate(
         const candidateEntry = state.focusables[i];
         if (!candidateEntry || !candidateEntry.element) continue;
 
-        updateEntryGeometry(candidateEntry, state);
+        // Per-candidate isolation (R17-06): updateEntryGeometry reads
+        // attacker-overridable rect accessors — one throwing candidate must
+        // degrade to skipped, not abort scoring for the whole batch.
+        try {
+            updateEntryGeometry(candidateEntry, state);
+        } catch {
+            continue;
+        }
 
         const minSize = config.minElementSize ?? 1;
         if (!candidateEntry.rect || candidateEntry.width < minSize || candidateEntry.height < minSize) {

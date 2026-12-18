@@ -32,18 +32,46 @@ export function clampToViewport(x: number, y: number): { x: number; y: number } 
  */
 const FRAME_LIKE_TAGS = new Set(['iframe', 'frame', 'object', 'embed', 'fencedframe', 'portal', 'webview']);
 
+/**
+ * The intrinsic tagName getter, captured at module load (R17-01). An own
+ * property override — even a non-throwing, plausible LYING string getter
+ * ('DIV' on a real cross-origin IFRAME) — cannot affect the prototype
+ * accessor invoked through .call(). This is the only tag read in the codebase
+ * that feeds a cross-principal security gate, so it is the one place identity
+ * must be intrinsic rather than merely throw-guarded.
+ */
+// Lazy-memoized rather than eager: module evaluation order in unusual
+// embeddings (test harnesses that import before DOM globals exist) must not
+// throw at module scope nor permanently latch the fail-closed-absent state.
+let intrinsicTagNameGet: ((this: Element) => string) | undefined | null = null;
+function resolveIntrinsicTagNameGet(): ((this: Element) => string) | undefined {
+    // `== null` covers both the unresolved null sentinel and a prior undefined
+    // resolution — an unavailable-at-first-use capture must NOT latch, since
+    // embeddings where the DOM arrives after module evaluation would otherwise
+    // fail closed forever.
+    if (intrinsicTagNameGet == null) {
+        intrinsicTagNameGet =
+            typeof Element !== 'undefined'
+                ? ((Object.getOwnPropertyDescriptor(Element.prototype, 'tagName')?.get as
+                      ((this: Element) => string) | undefined) ?? null)
+                : null;
+    }
+    return intrinsicTagNameGet ?? undefined;
+}
+
 export function isFrameLikeElement(el: Element | null | undefined): boolean {
     if (!el) return false;
     // Every consumer is a security gate (hit classification, trusted-click
     // eligibility), so unreadability must fail CLOSED: an own throwing
-    // tagName getter or non-string malicious return (R16-06) makes the
-    // element unverifiable-as-non-frame — treat it as frame-like rather than
-    // either propagating the throw (the DoS muse flagged) or defaulting to
-    // not-frame-like (which would open the cross-principal click gate for a
-    // tampered frame).
+    // tagName getter, non-string malicious return (R16-06), or plausible
+    // lying override (R17-01) makes the element unverifiable-as-non-frame —
+    // treat it as frame-like rather than either propagating the throw or
+    // opening the cross-principal click gate for a tampered frame.
+    const intrinsicGet = resolveIntrinsicTagNameGet();
+    if (typeof intrinsicGet !== 'function') return true;
     let tagName: unknown;
     try {
-        tagName = el.tagName;
+        tagName = intrinsicGet.call(el);
     } catch {
         return true;
     }

@@ -737,9 +737,12 @@ function applyFocus(element: Element, state: SpatialNavState): Element | null {
     }
 
     const htmlEl = element as HTMLElement;
-    const tagName = (htmlEl.tagName || '').toLowerCase();
-
+    // Read inside the guard (R17-03): tagName is attacker-overridable and this
+    // sat before the try, letting a throwing focus target escape applyFocus.
+    let tagName = '';
     try {
+        tagName = typeof htmlEl.tagName === 'string' ? htmlEl.tagName.toLowerCase() : '';
+
         // Handle IFrames separately
         if (tagName === 'iframe' && state.config?.iframeSupport?.enabled) {
             const iframeEl = htmlEl as HTMLIFrameElement;

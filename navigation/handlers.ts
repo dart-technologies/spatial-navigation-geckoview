@@ -21,7 +21,7 @@
 
 import { directionByKey, directionByName, type DirectionMap } from '../core/config';
 import { updatePreviewTargets } from '../core/preview';
-import { updateEntryGeometry } from '../core/geometry';
+import { updateEntryGeometry, safeGetBoundingClientRect } from '../core/geometry';
 import { moveInDirection, ensureValidFocus } from './movement';
 import { refreshFocusables, getActiveElement, describeElement } from '../utils/dom';
 import { findDirectionalCandidate, type NavigationCandidate } from '../core/scoring';
@@ -283,14 +283,21 @@ export function handleKeyDown(event: KeyboardEvent, state: SpatialNavState): voi
 // =============================================================================
 
 function isEditableElement(element: Element): boolean {
-    const tagName = element.tagName.toLowerCase();
-    const htmlElement = element as HTMLElement;
-    const inputElement = element as HTMLInputElement;
-    return (
-        htmlElement.isContentEditable ||
-        tagName === 'textarea' ||
-        (tagName === 'input' && !NON_EDITABLE_INPUT_TYPES.has(inputElement.type || ''))
-    );
+    // Fail-soft (R17-02): these reads are attacker-overridable — a throwing
+    // element degrades to non-editable (the activation path), never escaping
+    // the keydown handler.
+    try {
+        const tagName = typeof element.tagName === 'string' ? element.tagName.toLowerCase() : '';
+        const htmlElement = element as HTMLElement;
+        const inputElement = element as HTMLInputElement;
+        return (
+            htmlElement.isContentEditable ||
+            tagName === 'textarea' ||
+            (tagName === 'input' && !NON_EDITABLE_INPUT_TYPES.has(inputElement.type || ''))
+        );
+    } catch {
+        return false;
+    }
 }
 
 /**
@@ -356,7 +363,12 @@ function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handl
     const activeElement = getActiveElement();
     if (!activeElement) return;
 
-    const tagName = activeElement.tagName.toLowerCase();
+    let tagName = '';
+    try {
+        tagName = typeof activeElement.tagName === 'string' ? activeElement.tagName.toLowerCase() : '';
+    } catch {
+        return; // unreadable active element — no safe activation decision (R17-02)
+    }
     const htmlElement = activeElement as HTMLElement;
     const isEditable = isEditableElement(activeElement);
 
@@ -441,8 +453,11 @@ function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handl
         runtimeMode: state.runtime?.mode,
     });
 
-    // Pick a coordinate that hits the visible target.
-    const actionRect = actionElement.getBoundingClientRect();
+    // Pick a coordinate that hits the visible target. Routed through the safe
+    // helper (R17-02): an own throwing getBoundingClientRect here escaped the
+    // keydown listener entirely — even the untrusted JS-click fallback was
+    // lost. The zero-rect degradation flows into the untestable-click path.
+    const actionRect = safeGetBoundingClientRect(actionElement);
     const actionCenter = clampToViewport(
         actionRect.left + actionRect.width / 2,
         actionRect.top + actionRect.height / 2

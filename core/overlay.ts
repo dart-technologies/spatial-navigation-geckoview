@@ -267,16 +267,27 @@ function updateDebugHud(state: SpatialNavState): void {
     hud.style.display = 'block';
 }
 
+function safeAttrString(element: HTMLElement, name: string): string | null {
+    // getAttribute is attacker-overridable per element (R17-09): a throwing or
+    // non-string return degrades to absent rather than breaking .slice/.trim.
+    try {
+        const v: unknown = element.getAttribute(name);
+        return typeof v === 'string' ? v : null;
+    } catch {
+        return null;
+    }
+}
+
 function getElementLabelText(element: HTMLElement): string {
     // Every attribute source is capped BEFORE use, not just after: this debug
     // path still runs on low-power hardware, and multi-megabyte attribute
     // strings are attacker-controlled input.
     const ATTR_TEXT_MAX = 256;
 
-    const ariaLabel = element.getAttribute('aria-label')?.slice(0, ATTR_TEXT_MAX).trim();
+    const ariaLabel = safeAttrString(element, 'aria-label')?.slice(0, ATTR_TEXT_MAX).trim();
     if (ariaLabel) return ariaLabel;
 
-    const ariaLabelledBy = element.getAttribute('aria-labelledby')?.slice(0, 512).trim();
+    const ariaLabelledBy = safeAttrString(element, 'aria-labelledby')?.slice(0, 512).trim();
     if (ariaLabelledBy) {
         const ids = ariaLabelledBy.split(/\s+/).filter(Boolean).slice(0, 8);
         for (const id of ids) {
@@ -291,19 +302,23 @@ function getElementLabelText(element: HTMLElement): string {
         }
     }
 
-    const title = element.getAttribute('title')?.slice(0, ATTR_TEXT_MAX).trim();
+    const title = safeAttrString(element, 'title')?.slice(0, ATTR_TEXT_MAX).trim();
     if (title) return title;
 
-    const alt = element.getAttribute('alt')?.slice(0, ATTR_TEXT_MAX).trim();
+    const alt = safeAttrString(element, 'alt')?.slice(0, ATTR_TEXT_MAX).trim();
     if (alt) return alt;
 
     const text = getBoundedTextContent(element, 256, 64).replace(/\s+/g, ' ').trim();
     if (text) return text;
 
-    const role = element.getAttribute('role')?.slice(0, 64).trim();
+    const role = safeAttrString(element, 'role')?.slice(0, 64).trim();
     if (role) return role;
 
-    return element.tagName.toLowerCase();
+    try {
+        return typeof element.tagName === 'string' ? element.tagName.toLowerCase() : '';
+    } catch {
+        return '';
+    }
 }
 
 function truncateLabel(text: string, maxChars: number): string {

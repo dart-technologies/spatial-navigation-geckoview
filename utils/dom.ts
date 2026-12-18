@@ -607,7 +607,15 @@ function getAccessibleDescriptionInner(el: HTMLElement, config: Partial<SpatialN
  * @returns Active element or null
  */
 export function getActiveElement(): Element | null {
-    let active: Element | null = document.activeElement;
+    // Entry read inside a guard (R17-07): document.activeElement is itself an
+    // overridable accessor — a throwing document degrades to no-active-element
+    // rather than escaping every keydown/refresh caller.
+    let active: Element | null = null;
+    try {
+        active = document.activeElement;
+    } catch {
+        return null;
+    }
 
     // `document.activeElement` stops at an open shadow host. Spatial navigation
     // tracks focusables inside open shadow roots, so descend to the deepest
@@ -1455,8 +1463,17 @@ export function insertEntry(el: Element, state: SpatialNavState, modalDialog?: E
     const groupContainer =
         state.config.focusGroups?.enabled !== false ? findFocusGroupContainer(el as HTMLElement) : null;
     if (groupContainer) {
-        const attr = groupContainer.getAttribute('data-focus-group');
-        const parsed = parseFocusGroupAttribute(attr);
+        // Same guard as the full-scan discoverFocusGroup (R17-04): getAttribute
+        // is attacker-overridable — a throwing read or non-string malicious
+        // return must degrade this insertion to ungrouped, not escape the
+        // incremental path.
+        let attr: string | null = null;
+        try {
+            attr = groupContainer.getAttribute('data-focus-group');
+        } catch {
+            attr = null;
+        }
+        const parsed = typeof attr === 'string' ? parseFocusGroupAttribute(attr) : null;
         if (parsed && parsed.id) {
             const group = state.focusGroups[parsed.id];
             // Duplicate data-focus-group ids are fail-closed during full scans:

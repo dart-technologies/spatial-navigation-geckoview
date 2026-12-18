@@ -51,7 +51,14 @@ function createObserver(state: SpatialNavState): IntersectionObserver | null {
                 state.intersectionObserved?.delete(element);
                 return;
             }
-            updateEntryGeometry(focusEntry, state);
+            // Per-entry isolation (R17-08): the element may have been tampered
+            // after the scan — a throwing geometry read must not abort the
+            // observer callback batch for the remaining entries.
+            try {
+                updateEntryGeometry(focusEntry, state);
+            } catch {
+                // skip this entry's update
+            }
         });
     };
 

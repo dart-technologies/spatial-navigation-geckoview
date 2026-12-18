@@ -2114,15 +2114,26 @@ body *:focus, body *:focus-visible {
         hud.style.top = safe + 8 + 'px';
         hud.style.display = 'block';
     }
+    function safeAttrString(element, name) {
+        // getAttribute is attacker-overridable per element (R17-09): a throwing or
+        // non-string return degrades to absent rather than breaking .slice/.trim.
+        try {
+            const v = element.getAttribute(name);
+            return typeof v === 'string' ? v : null;
+        }
+        catch {
+            return null;
+        }
+    }
     function getElementLabelText(element) {
         // Every attribute source is capped BEFORE use, not just after: this debug
         // path still runs on low-power hardware, and multi-megabyte attribute
         // strings are attacker-controlled input.
         const ATTR_TEXT_MAX = 256;
-        const ariaLabel = element.getAttribute('aria-label')?.slice(0, ATTR_TEXT_MAX).trim();
+        const ariaLabel = safeAttrString(element, 'aria-label')?.slice(0, ATTR_TEXT_MAX).trim();
         if (ariaLabel)
             return ariaLabel;
-        const ariaLabelledBy = element.getAttribute('aria-labelledby')?.slice(0, 512).trim();
+        const ariaLabelledBy = safeAttrString(element, 'aria-labelledby')?.slice(0, 512).trim();
         if (ariaLabelledBy) {
             const ids = ariaLabelledBy.split(/\s+/).filter(Boolean).slice(0, 8);
             for (const id of ids) {
@@ -2138,19 +2149,24 @@ body *:focus, body *:focus-visible {
                     return text;
             }
         }
-        const title = element.getAttribute('title')?.slice(0, ATTR_TEXT_MAX).trim();
+        const title = safeAttrString(element, 'title')?.slice(0, ATTR_TEXT_MAX).trim();
         if (title)
             return title;
-        const alt = element.getAttribute('alt')?.slice(0, ATTR_TEXT_MAX).trim();
+        const alt = safeAttrString(element, 'alt')?.slice(0, ATTR_TEXT_MAX).trim();
         if (alt)
             return alt;
         const text = getBoundedTextContent(element, 256, 64).replace(/\s+/g, ' ').trim();
         if (text)
             return text;
-        const role = element.getAttribute('role')?.slice(0, 64).trim();
+        const role = safeAttrString(element, 'role')?.slice(0, 64).trim();
         if (role)
             return role;
-        return element.tagName.toLowerCase();
+        try {
+            return typeof element.tagName === 'string' ? element.tagName.toLowerCase() : '';
+        }
+        catch {
+            return '';
+        }
     }
     function truncateLabel(text, maxChars) {
         if (!text)
@@ -3803,7 +3819,15 @@ body *:focus, body *:focus-visible {
             const candidateEntry = state.focusables[i];
             if (!candidateEntry || !candidateEntry.element)
                 continue;
-            updateEntryGeometry(candidateEntry, state);
+            // Per-candidate isolation (R17-06): updateEntryGeometry reads
+            // attacker-overridable rect accessors — one throwing candidate must
+            // degrade to skipped, not abort scoring for the whole batch.
+            try {
+                updateEntryGeometry(candidateEntry, state);
+            }
+            catch {
+                continue;
+            }
             const minSize = config.minElementSize ?? 1;
             if (!candidateEntry.rect || candidateEntry.width < minSize || candidateEntry.height < minSize) {
                 continue;
@@ -4109,7 +4133,15 @@ body *:focus, body *:focus-visible {
                     state.intersectionObserved?.delete(element);
                     return;
                 }
-                updateEntryGeometry(focusEntry, state);
+                // Per-entry isolation (R17-08): the element may have been tampered
+                // after the scan — a throwing geometry read must not abort the
+                // observer callback batch for the remaining entries.
+                try {
+                    updateEntryGeometry(focusEntry, state);
+                }
+                catch {
+                    // skip this entry's update
+                }
             });
         };
         const configuredMargin = config.intersectionRootMargin || '200px';
@@ -4723,7 +4755,16 @@ body *:focus, body *:focus-visible {
      * @returns Active element or null
      */
     function getActiveElement() {
-        let active = document.activeElement;
+        // Entry read inside a guard (R17-07): document.activeElement is itself an
+        // overridable accessor — a throwing document degrades to no-active-element
+        // rather than escaping every keydown/refresh caller.
+        let active = null;
+        try {
+            active = document.activeElement;
+        }
+        catch {
+            return null;
+        }
         // `document.activeElement` stops at an open shadow host. Spatial navigation
         // tracks focusables inside open shadow roots, so descend to the deepest
         // active element with the same depth cap used for shadow traversal. Closed
@@ -5494,8 +5535,18 @@ body *:focus, body *:focus-visible {
         // Handle focus groups
         const groupContainer = state.config.focusGroups?.enabled !== false ? findFocusGroupContainer(el) : null;
         if (groupContainer) {
-            const attr = groupContainer.getAttribute('data-focus-group');
-            const parsed = parseFocusGroupAttribute(attr);
+            // Same guard as the full-scan discoverFocusGroup (R17-04): getAttribute
+            // is attacker-overridable — a throwing read or non-string malicious
+            // return must degrade this insertion to ungrouped, not escape the
+            // incremental path.
+            let attr = null;
+            try {
+                attr = groupContainer.getAttribute('data-focus-group');
+            }
+            catch {
+                attr = null;
+            }
+            const parsed = typeof attr === 'string' ? parseFocusGroupAttribute(attr) : null;
             if (parsed && parsed.id) {
                 const group = state.focusGroups[parsed.id];
                 // Duplicate data-focus-group ids are fail-closed during full scans:
@@ -7197,8 +7248,11 @@ body *:focus, body *:focus-visible {
             return null;
         }
         const htmlEl = element;
-        const tagName = (htmlEl.tagName || '').toLowerCase();
+        // Read inside the guard (R17-03): tagName is attacker-overridable and this
+        // sat before the try, letting a throwing focus target escape applyFocus.
+        let tagName = '';
         try {
+            tagName = typeof htmlEl.tagName === 'string' ? htmlEl.tagName.toLowerCase() : '';
             // Handle IFrames separately
             if (tagName === 'iframe' && state.config?.iframeSupport?.enabled) {
                 const iframeEl = htmlEl;
@@ -7317,19 +7371,46 @@ body *:focus, body *:focus-visible {
      * yet the gesture lands inside a principal the content script cannot inspect.
      */
     const FRAME_LIKE_TAGS = new Set(['iframe', 'frame', 'object', 'embed', 'fencedframe', 'portal', 'webview']);
+    /**
+     * The intrinsic tagName getter, captured at module load (R17-01). An own
+     * property override — even a non-throwing, plausible LYING string getter
+     * ('DIV' on a real cross-origin IFRAME) — cannot affect the prototype
+     * accessor invoked through .call(). This is the only tag read in the codebase
+     * that feeds a cross-principal security gate, so it is the one place identity
+     * must be intrinsic rather than merely throw-guarded.
+     */
+    // Lazy-memoized rather than eager: module evaluation order in unusual
+    // embeddings (test harnesses that import before DOM globals exist) must not
+    // throw at module scope nor permanently latch the fail-closed-absent state.
+    let intrinsicTagNameGet = null;
+    function resolveIntrinsicTagNameGet() {
+        // `== null` covers both the unresolved null sentinel and a prior undefined
+        // resolution — an unavailable-at-first-use capture must NOT latch, since
+        // embeddings where the DOM arrives after module evaluation would otherwise
+        // fail closed forever.
+        if (intrinsicTagNameGet == null) {
+            intrinsicTagNameGet =
+                typeof Element !== 'undefined'
+                    ? (Object.getOwnPropertyDescriptor(Element.prototype, 'tagName')?.get ?? null)
+                    : null;
+        }
+        return intrinsicTagNameGet ?? undefined;
+    }
     function isFrameLikeElement(el) {
         if (!el)
             return false;
         // Every consumer is a security gate (hit classification, trusted-click
         // eligibility), so unreadability must fail CLOSED: an own throwing
-        // tagName getter or non-string malicious return (R16-06) makes the
-        // element unverifiable-as-non-frame — treat it as frame-like rather than
-        // either propagating the throw (the DoS muse flagged) or defaulting to
-        // not-frame-like (which would open the cross-principal click gate for a
-        // tampered frame).
+        // tagName getter, non-string malicious return (R16-06), or plausible
+        // lying override (R17-01) makes the element unverifiable-as-non-frame —
+        // treat it as frame-like rather than either propagating the throw or
+        // opening the cross-principal click gate for a tampered frame.
+        const intrinsicGet = resolveIntrinsicTagNameGet();
+        if (typeof intrinsicGet !== 'function')
+            return true;
         let tagName;
         try {
-            tagName = el.tagName;
+            tagName = intrinsicGet.call(el);
         }
         catch {
             return true;
@@ -7768,8 +7849,11 @@ body *:focus, body *:focus-visible {
         const menuContainer = actionElement.closest?.('.folder-parent') || parentContainer || actionElement;
         const navRoot = findNavigationRoot(actionElement, searchBudget);
         const exclusions = [menuContainer, menuState.submenu, actionElement, navRoot].filter(Boolean);
-        const submenuRect = menuState.submenu ? menuState.submenu.getBoundingClientRect() : null;
-        const toggleRect = actionElement.getBoundingClientRect();
+        // Safe rect reads (R17-05): throwing own getters here escaped the close
+        // path entirely — an unclosable menu trap. Zero rects degrade the
+        // outside-point geometry instead.
+        const submenuRect = menuState.submenu ? safeGetBoundingClientRect(menuState.submenu) : null;
+        const toggleRect = safeGetBoundingClientRect(actionElement);
         const outside = pickOutsidePoint({ toggleRect, submenuRect, exclusions });
         debugLog(log$7, `menu toggle OPEN (${menuState.reason}) — closing via hover-exit + outside click`, {
             toggle: describeElement(actionElement),
@@ -7810,8 +7894,8 @@ body *:focus, body *:focus-visible {
             const stillOpen = detectMenuToggleState(actionElement, searchBudget, menuState.submenu);
             if (!stillOpen.isOpen)
                 return;
-            const toggleRectNow = actionElement.getBoundingClientRect();
-            const submenuRectNow = stillOpen.submenu ? stillOpen.submenu.getBoundingClientRect() : submenuRect;
+            const toggleRectNow = safeGetBoundingClientRect(actionElement);
+            const submenuRectNow = stillOpen.submenu ? safeGetBoundingClientRect(stillOpen.submenu) : submenuRect;
             const outsideNow = pickOutsidePoint({
                 toggleRect: toggleRectNow,
                 submenuRect: submenuRectNow,
@@ -8114,12 +8198,20 @@ body *:focus, body *:focus-visible {
     // Enter / Space activation
     // =============================================================================
     function isEditableElement(element) {
-        const tagName = element.tagName.toLowerCase();
-        const htmlElement = element;
-        const inputElement = element;
-        return (htmlElement.isContentEditable ||
-            tagName === 'textarea' ||
-            (tagName === 'input' && !NON_EDITABLE_INPUT_TYPES.has(inputElement.type || '')));
+        // Fail-soft (R17-02): these reads are attacker-overridable — a throwing
+        // element degrades to non-editable (the activation path), never escaping
+        // the keydown handler.
+        try {
+            const tagName = typeof element.tagName === 'string' ? element.tagName.toLowerCase() : '';
+            const htmlElement = element;
+            const inputElement = element;
+            return (htmlElement.isContentEditable ||
+                tagName === 'textarea' ||
+                (tagName === 'input' && !NON_EDITABLE_INPUT_TYPES.has(inputElement.type || '')));
+        }
+        catch {
+            return false;
+        }
     }
     /**
      * Independently-interactive elements that must not exist inside a menu toggle
@@ -8183,7 +8275,13 @@ body *:focus, body *:focus-visible {
         const activeElement = getActiveElement();
         if (!activeElement)
             return;
-        const tagName = activeElement.tagName.toLowerCase();
+        let tagName = '';
+        try {
+            tagName = typeof activeElement.tagName === 'string' ? activeElement.tagName.toLowerCase() : '';
+        }
+        catch {
+            return; // unreadable active element — no safe activation decision (R17-02)
+        }
         const htmlElement = activeElement;
         const isEditable = isEditableElement(activeElement);
         if (isEditable)
@@ -8256,8 +8354,11 @@ body *:focus, body *:focus-visible {
             isMenuToggle,
             runtimeMode: state.runtime?.mode,
         });
-        // Pick a coordinate that hits the visible target.
-        const actionRect = actionElement.getBoundingClientRect();
+        // Pick a coordinate that hits the visible target. Routed through the safe
+        // helper (R17-02): an own throwing getBoundingClientRect here escaped the
+        // keydown listener entirely — even the untrusted JS-click fallback was
+        // lost. The zero-rect degradation flows into the untestable-click path.
+        const actionRect = safeGetBoundingClientRect(actionElement);
         const actionCenter = clampToViewport(actionRect.left + actionRect.width / 2, actionRect.top + actionRect.height / 2);
         const initialHit = document.elementFromPoint(actionCenter.x, actionCenter.y) || actionElement;
         // If the center hit-test is an occluder rather than the focused target or
