@@ -382,7 +382,15 @@ export function attachVirtualScrollSentinels(state: SpatialNavState): void {
 
     // Observe sentinel elements (first and last visible children)
     for (const container of containers) {
-        const children = container.children;
+        // Per-container isolation (R15-05): children is an attacker-overridable
+        // accessor — a throwing container must not abort sentinel setup (which
+        // runs before key handler attachment during init) nor config updates.
+        let children: HTMLCollection;
+        try {
+            children = container.children;
+        } catch {
+            continue;
+        }
         if (children.length > 2) {
             // Observe elements near the boundaries
             const sentinelIndexes = [1, Math.floor(children.length / 2), children.length - 2];
@@ -1052,7 +1060,15 @@ export function refreshFocusables(state: SpatialNavState): void {
 
     let instantiatedGroups = 0;
     const discoverFocusGroup = (groupContainer: HTMLElement): FocusGroup | null => {
-        const attr = groupContainer.getAttribute('data-focus-group');
+        // getAttribute is attacker-overridable per element (R15-03): a throwing
+        // container is skipped — its members degrade to ungrouped rather than
+        // aborting the refresh mid-scan.
+        let attr: string | null = null;
+        try {
+            attr = groupContainer.getAttribute('data-focus-group');
+        } catch {
+            return null;
+        }
         const parsed = parseFocusGroupAttribute(attr);
         if (!parsed || !parsed.id) {
             return null;
@@ -1131,7 +1147,16 @@ export function refreshFocusables(state: SpatialNavState): void {
     for (let i = 0; i < nodes.length; i++) {
         const el = nodes[i];
         if (!el) continue;
-        const entry = buildEligibleFocusableEntry(el, state, scanModalDialog);
+        // Per-candidate isolation (R15-02): buildEligibleFocusableEntry reads
+        // attacker-overridable properties (disabled, getAttribute, ancestor
+        // traversal) — one throwing element must not abort the batch midway
+        // through state reassignment, desynchronizing groups and candidates.
+        let entry: FocusableEntry | null = null;
+        try {
+            entry = buildEligibleFocusableEntry(el, state, scanModalDialog);
+        } catch {
+            continue;
+        }
         if (!entry) {
             continue;
         }
@@ -1144,9 +1169,13 @@ export function refreshFocusables(state: SpatialNavState): void {
         // Focus Group Logic — membership was resolved exactly during the scan
         // (any depth, no walk-up cap). Elements the scan never visited cannot
         // appear in `nodes`, so a missing entry means ungrouped.
-        const groupContainer = membership ? (membership.get(el) ?? null) : null;
-        if (groupContainer) {
-            discoverFocusGroup(groupContainer)?.addMember(entry);
+        try {
+            const groupContainer = membership ? (membership.get(el) ?? null) : null;
+            if (groupContainer) {
+                discoverFocusGroup(groupContainer)?.addMember(entry);
+            }
+        } catch {
+            // ungrouped membership is the fail-safe for a throwing container
         }
 
         results.push(entry);
@@ -1451,29 +1480,38 @@ export function refreshAttributes(state: SpatialNavState, mutationList: Mutation
     const flushModalDialog = resolveFlushModalDialog(state);
     for (const mutation of mutationList) {
         if (mutation.type === 'attributes') {
-            const el = mutation.target as Element;
-            const idx = state.focusableElements.indexOf(el as HTMLElement);
+            // Per-record isolation (R15-04): matches/eligibility/insertion all
+            // read attacker-overridable element properties. One throwing
+            // mutation target must not abort the rest of the batch nor escape
+            // into the observer callback as an unthrottled warn per flush —
+            // the record degrades to a no-op.
+            try {
+                const el = mutation.target as Element;
+                const idx = state.focusableElements.indexOf(el as HTMLElement);
 
-            // FIX (MEDIUM): Check both selector AND visibility/disabled state
-            const matchesSelector = el.matches && el.matches(focusableSelector);
-            let isFocusableNow = false;
+                // FIX (MEDIUM): Check both selector AND visibility/disabled state
+                const matchesSelector = el.matches && el.matches(focusableSelector);
+                let isFocusableNow = false;
 
-            if (matchesSelector) {
-                // Reuse the exact full-scan visibility/disabled/geometry logic,
-                // including inherited aria-hidden and minElementSize.
-                isFocusableNow = buildEligibleFocusableEntry(el, state, flushModalDialog) !== null;
-            }
+                if (matchesSelector) {
+                    // Reuse the exact full-scan visibility/disabled/geometry logic,
+                    // including inherited aria-hidden and minElementSize.
+                    isFocusableNow = buildEligibleFocusableEntry(el, state, flushModalDialog) !== null;
+                }
 
-            if (idx === -1 && isFocusableNow) {
-                // Element became focusable
-                insertEntry(el, state, flushModalDialog);
-            } else if (idx !== -1 && !isFocusableNow) {
-                // Element no longer focusable (hidden, disabled, or removed from DOM)
-                removeEntry(idx, state);
-            } else if (idx !== -1) {
-                // Element still focusable, update geometry
-                const entry = state.focusables[idx];
-                if (entry) updateEntryGeometry(entry, state);
+                if (idx === -1 && isFocusableNow) {
+                    // Element became focusable
+                    insertEntry(el, state, flushModalDialog);
+                } else if (idx !== -1 && !isFocusableNow) {
+                    // Element no longer focusable (hidden, disabled, or removed from DOM)
+                    removeEntry(idx, state);
+                } else if (idx !== -1) {
+                    // Element still focusable, update geometry
+                    const entry = state.focusables[idx];
+                    if (entry) updateEntryGeometry(entry, state);
+                }
+            } catch {
+                continue;
             }
         }
     }

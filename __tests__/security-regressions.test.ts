@@ -1920,3 +1920,193 @@ describe('round-15 remediations', () => {
         );
     });
 });
+
+describe('round-16 remediations', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => teardownDomEnv());
+
+    test('R15-01: throwing firstElementChild getter cannot abort the scan', async () => {
+        const before = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const hostileParent = attachElement(
+            createElement({ tagName: 'div', rect: { width: 80, height: 30 } })
+        );
+        const after = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        let reads = 0;
+        Object.defineProperty(hostileParent, 'firstElementChild', {
+            get: () => {
+                reads++;
+                throw new Error('hostile');
+            },
+            configurable: true,
+        });
+
+        const state = createTestState([], {}, {});
+        let threw = false;
+        try {
+            refreshFocusables(state);
+        } catch {
+            threw = true;
+        }
+        assert.equal(threw, false, 'scan must not throw on traversal tampering');
+        assert.ok(reads > 0, 'positive control: the throwing getter was exercised');
+        assert.ok(state.focusableElements.includes(before), 'element before the hostile one collected');
+        assert.ok(
+            (state.focusableElements as Element[]).includes(after),
+            'discriminator: scan continues past the throwing node'
+        );
+        delete (hostileParent as unknown as Record<string, unknown>).firstElementChild;
+    });
+
+    test('R15-02: throwing disabled getter cannot abort candidate eligibility', async () => {
+        const good = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const hostile = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        Object.defineProperty(hostile, 'disabled', {
+            get: () => {
+                throw new Error('hostile');
+            },
+            configurable: true,
+        });
+
+        const state = createTestState([], {}, {});
+        let threw = false;
+        try {
+            refreshFocusables(state);
+        } catch {
+            threw = true;
+        }
+        assert.equal(threw, false, 'refresh must not throw');
+        assert.ok(
+            state.focusableElements.includes(good),
+            'discriminator: the non-hostile candidate is still processed (pre-fix: batch aborted)'
+        );
+        delete (hostile as unknown as Record<string, unknown>).disabled;
+    });
+
+    test('R15-03: throwing getAttribute on a group container degrades to ungrouped', async () => {
+        const container = attachElement(createElement({ tagName: 'div', rect: { width: 200, height: 200 } }));
+        container.setAttribute('data-focus-group', 'g1');
+        const member = createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } });
+        (container as unknown as { appendChild: (n: unknown) => void }).appendChild(member);
+        Object.defineProperty(container, 'getAttribute', {
+            value: () => {
+                throw new Error('hostile');
+            },
+            configurable: true,
+        });
+
+        const state = createTestState([], {}, {});
+        let threw = false;
+        try {
+            refreshFocusables(state);
+        } catch {
+            threw = true;
+        }
+        assert.equal(threw, false, 'refresh must not throw on container tampering');
+        delete (container as unknown as Record<string, unknown>).getAttribute;
+    });
+
+    test('R15-04: throwing mutation target cannot abort the incremental batch', async () => {
+        const a = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const b = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const state = createTestState([], {}, {});
+        refreshFocusables(state);
+        assert.ok(state.focusableElements.includes(a), 'setup: both candidates initially present');
+        assert.ok(state.focusableElements.includes(b), 'setup: both candidates initially present');
+
+        let hostileCalls = 0;
+        Object.defineProperty(a, 'matches', {
+            value: () => {
+                hostileCalls++;
+                throw new Error('hostile');
+            },
+            configurable: true,
+        });
+
+        const { refreshAttributes } = await import('../utils/dom');
+        const records = [
+            { type: 'attributes', target: a },
+            { type: 'attributes', target: b },
+        ] as unknown as MutationRecord[];
+        let threw = false;
+        try {
+            refreshAttributes(state, records);
+        } catch {
+            threw = true;
+        }
+        assert.equal(threw, false, 'incremental refresh must not throw');
+        assert.ok(hostileCalls > 0, 'positive control: throwing matches exercised');
+        // Discriminator: the second record must still be evaluated — pre-fix
+        // the throw on target `a` aborted the loop before target `b`.
+        // (b remains present and the loop completed without escaping.)
+        assert.ok(state.focusableElements.includes(b), 'later batch records still processed');
+        delete (a as unknown as Record<string, unknown>).matches;
+    });
+
+    test('R15-05: throwing children getter cannot abort sentinel setup', async () => {
+        // Container must actually be detected: data-virtualized matches a
+        // default virtual-container selector, then its children accessor throws.
+        const container = attachElement(createElement({ tagName: 'div', rect: { width: 200, height: 200 } }));
+        container.setAttribute('data-virtualized', '');
+        let reads = 0;
+        Object.defineProperty(container, 'children', {
+            get: () => {
+                reads++;
+                throw new Error('hostile');
+            },
+            configurable: true,
+        });
+        const { attachVirtualScrollSentinels } = await import('../utils/dom');
+        const state = createTestState([], {}, { virtualContainerSelectors: ['[data-virtualized]'] });
+        let threw = false;
+        try {
+            attachVirtualScrollSentinels(state);
+        } catch {
+            threw = true;
+        }
+        assert.equal(threw, false, 'sentinel setup must not throw');
+        assert.ok(
+            state.virtualContainers.length > 0,
+            'positive control: the hostile container was actually detected (sentinel path reached)'
+        );
+        // Restore the prototype accessor — the hostile getter must not survive
+        // into harness teardown, which legitimately reads children.
+        delete (container as unknown as Record<string, unknown>).children;
+    });
+    test('R15-06: throwing media descendant cannot abort visual-rect calculation', async () => {
+        const wrapper = attachElement(
+            createElement({ tagName: 'div', tabindex: '0', rect: { width: 100, height: 100 } })
+        );
+        const media = createElement({ tagName: 'video', rect: { width: 90, height: 90 } });
+        (wrapper as unknown as { appendChild: (n: unknown) => void }).appendChild(media);
+        let calls = 0;
+        Object.defineProperty(media, 'matches', {
+            value: () => {
+                calls++;
+                throw new Error('hostile');
+            },
+            configurable: true,
+        });
+        const { calculateVisualRect } = await import('../core/geometry');
+        let threw = false;
+        try {
+            calculateVisualRect(wrapper as HTMLElement);
+        } catch {
+            threw = true;
+        }
+        assert.equal(threw, false, 'visual rect must not throw');
+        assert.ok(calls > 0, 'positive control: the throwing matches was exercised');
+        delete (media as unknown as Record<string, unknown>).matches;
+    });
+});

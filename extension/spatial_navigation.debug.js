@@ -1089,6 +1089,29 @@ var SpatialNavigation = (function (exports) {
      */
     const MAX_SCAN_NODES = 100000;
     /**
+     * Traversal accessors guarded against per-element tampering (R15-01): a
+     * hostile page can define own throwing `firstElementChild`/`nextElementSibling`
+     * getters, which otherwise abort the walk itself — outside the reach of any
+     * visitor-level isolation. A throwing node is treated as a leaf / end of
+     * siblings; it can only degrade its own page.
+     */
+    function safeFirstChild(node) {
+        try {
+            return node.firstElementChild;
+        }
+        catch {
+            return null;
+        }
+    }
+    function safeNextSibling(node) {
+        try {
+            return node.nextElementSibling;
+        }
+        catch {
+            return null;
+        }
+    }
+    /**
      * Walk elements under `root` in document (pre-order) order via
      * firstElementChild/nextElementSibling, invoking `visit` for each, until the
      * shared `budget` is exhausted (then truncate with a warning). A lazy, bounded
@@ -1104,7 +1127,7 @@ var SpatialNavigation = (function (exports) {
         // that resolve ancestor-dependent state (e.g. focus-group membership)
         // need exact depth to know which enclosing scopes close at each step.
         const pendingDepths = [];
-        let node = root.firstElementChild;
+        let node = safeFirstChild(root);
         let depth = 1;
         while (node) {
             if (budget.nodes <= 0) {
@@ -1116,12 +1139,14 @@ var SpatialNavigation = (function (exports) {
             // other value (including undefined) preserves the historical walk.
             if (visit(node, depth) === false)
                 break;
-            if (node.nextElementSibling) {
-                pending.push(node.nextElementSibling);
+            const sibling = safeNextSibling(node);
+            if (sibling) {
+                pending.push(sibling);
                 pendingDepths.push(depth);
             }
-            if (node.firstElementChild) {
-                node = node.firstElementChild;
+            const child = safeFirstChild(node);
+            if (child) {
+                node = child;
                 depth++;
             }
             else {
@@ -1143,15 +1168,16 @@ var SpatialNavigation = (function (exports) {
      * (custom elements) as disqualifying on their own.
      */
     function walkComposedElementsBounded(root, budget, visit) {
-        const frames = [{ nextChild: root.firstElementChild }];
+        const frames = [{ nextChild: safeFirstChild(root) }];
         // The root's own shadow tree is part of what a click on it can hit —
         // seed it alongside the light children. (For descendant-only proofs the
         // root element itself is never visited, so without this its shadow
         // content would be invisible to the walk.)
         try {
             const rootShadow = root.shadowRoot;
-            if (rootShadow && rootShadow.firstElementChild) {
-                frames.push({ nextChild: rootShadow.firstElementChild });
+            const shadowChild = rootShadow ? safeFirstChild(rootShadow) : null;
+            if (shadowChild) {
+                frames.push({ nextChild: shadowChild });
             }
         }
         catch {
@@ -1170,7 +1196,7 @@ var SpatialNavigation = (function (exports) {
                 frames.pop();
                 continue;
             }
-            frame.nextChild = node.nextElementSibling;
+            frame.nextChild = safeNextSibling(node);
             budget.nodes--;
             // Depth is the frame count: shadow frames are always fully popped
             // before light processing resumes at a level, so for light-DOM
@@ -1179,13 +1205,15 @@ var SpatialNavigation = (function (exports) {
             // A visitor may stop the entire walk by returning exactly false.
             if (visit(node, frames.length) === false)
                 return;
-            if (node.firstElementChild) {
-                frames.push({ nextChild: node.firstElementChild });
+            const lightChild = safeFirstChild(node);
+            if (lightChild) {
+                frames.push({ nextChild: lightChild });
             }
             try {
                 const shadow = node.shadowRoot;
-                if (shadow && shadow.firstElementChild) {
-                    frames.push({ nextChild: shadow.firstElementChild });
+                const shadowChild = shadow ? safeFirstChild(shadow) : null;
+                if (shadowChild) {
+                    frames.push({ nextChild: shadowChild });
                 }
             }
             catch {
@@ -1207,22 +1235,36 @@ var SpatialNavigation = (function (exports) {
             const frame = stack[stack.length - 1];
             if (!frame)
                 break;
-            const children = frame.node.childNodes;
-            if (frame.nextChild >= children.length) {
+            let child;
+            try {
+                const children = frame.node.childNodes;
+                if (frame.nextChild >= children.length) {
+                    stack.pop();
+                    continue;
+                }
+                child = children[frame.nextChild];
+                frame.nextChild++;
+            }
+            catch {
+                // Own throwing childNodes accessors (R15-01 class): a tampered
+                // node contributes no text rather than aborting the extraction.
                 stack.pop();
                 continue;
             }
-            const child = children[frame.nextChild];
-            frame.nextChild++;
             if (!child)
                 continue;
             visited++;
-            if (child.nodeType === 3) {
-                text += (child.nodeValue || '').slice(0, maxChars - text.length);
-                continue;
+            try {
+                if (child.nodeType === 3) {
+                    text += (child.nodeValue || '').slice(0, maxChars - text.length);
+                    continue;
+                }
+                if (child.childNodes.length > 0) {
+                    stack.push({ node: child, nextChild: 0 });
+                }
             }
-            if (child.childNodes.length > 0) {
-                stack.push({ node: child, nextChild: 0 });
+            catch {
+                // treat as leaf — see above
             }
         }
         return text;
@@ -1516,38 +1558,46 @@ var SpatialNavigation = (function (exports) {
         walkElementsBounded(element, { nodes: MAX_MEDIA_SCAN_NODES }, (node) => {
             if (mediaScanDone)
                 return false;
-            if (!node.matches(mediaSelector))
-                return;
-            const child = node;
-            const isFirstMedia = firstMediaChild === null;
-            firstMediaChild ?? (firstMediaChild = child);
-            examinedMedia += 1;
-            if (examinedMedia >= MAX_MEDIA_CANDIDATES)
-                mediaScanDone = true;
-            // Skip explicitly-hidden children.
-            if (child.getAttribute('aria-hidden') === 'true')
-                return mediaScanDone ? false : undefined;
-            const childRect = safeGetBoundingClientRect(child);
-            if (isFirstMedia)
-                firstMediaRect = childRect;
-            if (childRect.width <= 0 || childRect.height <= 0)
-                return mediaScanDone ? false : undefined;
-            // Skip children whose computed display/visibility hides them.
-            // (Robolectric/jsdom test envs always return 'block', so this
-            // is a no-op there but matters in production.)
+            // Per-node isolation (R15-06): matches/getAttribute are attacker-
+            // overridable — one throwing descendant must not abort visual-rect
+            // calculation for the focused element. A throwing node is non-media.
             try {
-                const cs = (element.ownerDocument?.defaultView ?? window).getComputedStyle(child);
-                if (cs.display === 'none' || cs.visibility === 'hidden') {
+                if (!node.matches(mediaSelector))
+                    return;
+                const child = node;
+                const isFirstMedia = firstMediaChild === null;
+                firstMediaChild ?? (firstMediaChild = child);
+                examinedMedia += 1;
+                if (examinedMedia >= MAX_MEDIA_CANDIDATES)
+                    mediaScanDone = true;
+                // Skip explicitly-hidden children.
+                if (child.getAttribute('aria-hidden') === 'true')
                     return mediaScanDone ? false : undefined;
+                const childRect = safeGetBoundingClientRect(child);
+                if (isFirstMedia)
+                    firstMediaRect = childRect;
+                if (childRect.width <= 0 || childRect.height <= 0)
+                    return mediaScanDone ? false : undefined;
+                // Skip children whose computed display/visibility hides them.
+                // (Robolectric/jsdom test envs always return 'block', so this
+                // is a no-op there but matters in production.)
+                try {
+                    const cs = (element.ownerDocument?.defaultView ?? window).getComputedStyle(child);
+                    if (cs.display === 'none' || cs.visibility === 'hidden') {
+                        return mediaScanDone ? false : undefined;
+                    }
                 }
+                catch {
+                    // No window / non-browser env — accept the child.
+                }
+                visibleMedia.push(child);
+                if (visibleMedia.length > 1)
+                    mediaScanDone = true;
+                return mediaScanDone ? false : undefined;
             }
             catch {
-                // No window / non-browser env — accept the child.
+                return undefined;
             }
-            visibleMedia.push(child);
-            if (visibleMedia.length > 1)
-                mediaScanDone = true;
-            return mediaScanDone ? false : undefined;
         });
         const onlyVisibleMedia = visibleMedia.length === 1 ? visibleMedia[0] : undefined;
         if (onlyVisibleMedia) {
@@ -4453,7 +4503,16 @@ body *:focus, body *:focus-visible {
         });
         // Observe sentinel elements (first and last visible children)
         for (const container of containers) {
-            const children = container.children;
+            // Per-container isolation (R15-05): children is an attacker-overridable
+            // accessor — a throwing container must not abort sentinel setup (which
+            // runs before key handler attachment during init) nor config updates.
+            let children;
+            try {
+                children = container.children;
+            }
+            catch {
+                continue;
+            }
             if (children.length > 2) {
                 // Observe elements near the boundaries
                 const sentinelIndexes = [1, Math.floor(children.length / 2), children.length - 2];
@@ -5073,7 +5132,16 @@ body *:focus, body *:focus-visible {
         state.focusGroups = Object.create(null);
         let instantiatedGroups = 0;
         const discoverFocusGroup = (groupContainer) => {
-            const attr = groupContainer.getAttribute('data-focus-group');
+            // getAttribute is attacker-overridable per element (R15-03): a throwing
+            // container is skipped — its members degrade to ungrouped rather than
+            // aborting the refresh mid-scan.
+            let attr = null;
+            try {
+                attr = groupContainer.getAttribute('data-focus-group');
+            }
+            catch {
+                return null;
+            }
             const parsed = parseFocusGroupAttribute(attr);
             if (!parsed || !parsed.id) {
                 return null;
@@ -5143,7 +5211,17 @@ body *:focus, body *:focus-visible {
             const el = nodes[i];
             if (!el)
                 continue;
-            const entry = buildEligibleFocusableEntry(el, state, scanModalDialog);
+            // Per-candidate isolation (R15-02): buildEligibleFocusableEntry reads
+            // attacker-overridable properties (disabled, getAttribute, ancestor
+            // traversal) — one throwing element must not abort the batch midway
+            // through state reassignment, desynchronizing groups and candidates.
+            let entry = null;
+            try {
+                entry = buildEligibleFocusableEntry(el, state, scanModalDialog);
+            }
+            catch {
+                continue;
+            }
             if (!entry) {
                 continue;
             }
@@ -5154,9 +5232,14 @@ body *:focus, body *:focus-visible {
             // Focus Group Logic — membership was resolved exactly during the scan
             // (any depth, no walk-up cap). Elements the scan never visited cannot
             // appear in `nodes`, so a missing entry means ungrouped.
-            const groupContainer = membership ? (membership.get(el) ?? null) : null;
-            if (groupContainer) {
-                discoverFocusGroup(groupContainer)?.addMember(entry);
+            try {
+                const groupContainer = membership ? (membership.get(el) ?? null) : null;
+                if (groupContainer) {
+                    discoverFocusGroup(groupContainer)?.addMember(entry);
+                }
+            }
+            catch {
+                // ungrouped membership is the fail-safe for a throwing container
             }
             results.push(entry);
         }
@@ -5417,29 +5500,39 @@ body *:focus, body *:focus-visible {
         const flushModalDialog = resolveFlushModalDialog(state);
         for (const mutation of mutationList) {
             if (mutation.type === 'attributes') {
-                const el = mutation.target;
-                const idx = state.focusableElements.indexOf(el);
-                // FIX (MEDIUM): Check both selector AND visibility/disabled state
-                const matchesSelector = el.matches && el.matches(focusableSelector);
-                let isFocusableNow = false;
-                if (matchesSelector) {
-                    // Reuse the exact full-scan visibility/disabled/geometry logic,
-                    // including inherited aria-hidden and minElementSize.
-                    isFocusableNow = buildEligibleFocusableEntry(el, state, flushModalDialog) !== null;
+                // Per-record isolation (R15-04): matches/eligibility/insertion all
+                // read attacker-overridable element properties. One throwing
+                // mutation target must not abort the rest of the batch nor escape
+                // into the observer callback as an unthrottled warn per flush —
+                // the record degrades to a no-op.
+                try {
+                    const el = mutation.target;
+                    const idx = state.focusableElements.indexOf(el);
+                    // FIX (MEDIUM): Check both selector AND visibility/disabled state
+                    const matchesSelector = el.matches && el.matches(focusableSelector);
+                    let isFocusableNow = false;
+                    if (matchesSelector) {
+                        // Reuse the exact full-scan visibility/disabled/geometry logic,
+                        // including inherited aria-hidden and minElementSize.
+                        isFocusableNow = buildEligibleFocusableEntry(el, state, flushModalDialog) !== null;
+                    }
+                    if (idx === -1 && isFocusableNow) {
+                        // Element became focusable
+                        insertEntry(el, state, flushModalDialog);
+                    }
+                    else if (idx !== -1 && !isFocusableNow) {
+                        // Element no longer focusable (hidden, disabled, or removed from DOM)
+                        removeEntry(idx, state);
+                    }
+                    else if (idx !== -1) {
+                        // Element still focusable, update geometry
+                        const entry = state.focusables[idx];
+                        if (entry)
+                            updateEntryGeometry(entry, state);
+                    }
                 }
-                if (idx === -1 && isFocusableNow) {
-                    // Element became focusable
-                    insertEntry(el, state, flushModalDialog);
-                }
-                else if (idx !== -1 && !isFocusableNow) {
-                    // Element no longer focusable (hidden, disabled, or removed from DOM)
-                    removeEntry(idx, state);
-                }
-                else if (idx !== -1) {
-                    // Element still focusable, update geometry
-                    const entry = state.focusables[idx];
-                    if (entry)
-                        updateEntryGeometry(entry, state);
+                catch {
+                    continue;
                 }
             }
         }

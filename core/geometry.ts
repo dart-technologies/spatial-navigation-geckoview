@@ -264,31 +264,38 @@ export function calculateVisualRect(element: HTMLElement): DOMRect {
     let mediaScanDone = false;
     walkElementsBounded(element, { nodes: MAX_MEDIA_SCAN_NODES }, (node) => {
         if (mediaScanDone) return false;
-        if (!node.matches(mediaSelector)) return;
-        const child = node as HTMLElement;
-        const isFirstMedia = firstMediaChild === null;
-        firstMediaChild ??= child;
-        examinedMedia += 1;
-        if (examinedMedia >= MAX_MEDIA_CANDIDATES) mediaScanDone = true;
-        // Skip explicitly-hidden children.
-        if (child.getAttribute('aria-hidden') === 'true') return mediaScanDone ? false : undefined;
-        const childRect = safeGetBoundingClientRect(child);
-        if (isFirstMedia) firstMediaRect = childRect;
-        if (childRect.width <= 0 || childRect.height <= 0) return mediaScanDone ? false : undefined;
-        // Skip children whose computed display/visibility hides them.
-        // (Robolectric/jsdom test envs always return 'block', so this
-        // is a no-op there but matters in production.)
+        // Per-node isolation (R15-06): matches/getAttribute are attacker-
+        // overridable — one throwing descendant must not abort visual-rect
+        // calculation for the focused element. A throwing node is non-media.
         try {
-            const cs = (element.ownerDocument?.defaultView ?? window).getComputedStyle(child);
-            if (cs.display === 'none' || cs.visibility === 'hidden') {
-                return mediaScanDone ? false : undefined;
+            if (!node.matches(mediaSelector)) return;
+            const child = node as HTMLElement;
+            const isFirstMedia = firstMediaChild === null;
+            firstMediaChild ??= child;
+            examinedMedia += 1;
+            if (examinedMedia >= MAX_MEDIA_CANDIDATES) mediaScanDone = true;
+            // Skip explicitly-hidden children.
+            if (child.getAttribute('aria-hidden') === 'true') return mediaScanDone ? false : undefined;
+            const childRect = safeGetBoundingClientRect(child);
+            if (isFirstMedia) firstMediaRect = childRect;
+            if (childRect.width <= 0 || childRect.height <= 0) return mediaScanDone ? false : undefined;
+            // Skip children whose computed display/visibility hides them.
+            // (Robolectric/jsdom test envs always return 'block', so this
+            // is a no-op there but matters in production.)
+            try {
+                const cs = (element.ownerDocument?.defaultView ?? window).getComputedStyle(child);
+                if (cs.display === 'none' || cs.visibility === 'hidden') {
+                    return mediaScanDone ? false : undefined;
+                }
+            } catch {
+                // No window / non-browser env — accept the child.
             }
+            visibleMedia.push(child);
+            if (visibleMedia.length > 1) mediaScanDone = true;
+            return mediaScanDone ? false : undefined;
         } catch {
-            // No window / non-browser env — accept the child.
+            return undefined;
         }
-        visibleMedia.push(child);
-        if (visibleMedia.length > 1) mediaScanDone = true;
-        return mediaScanDone ? false : undefined;
     });
     const onlyVisibleMedia = visibleMedia.length === 1 ? visibleMedia[0] : undefined;
     if (onlyVisibleMedia) {

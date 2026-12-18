@@ -21,6 +21,29 @@ const log = createLogger('DOM');
 export const MAX_SCAN_NODES = 100_000;
 
 /**
+ * Traversal accessors guarded against per-element tampering (R15-01): a
+ * hostile page can define own throwing `firstElementChild`/`nextElementSibling`
+ * getters, which otherwise abort the walk itself — outside the reach of any
+ * visitor-level isolation. A throwing node is treated as a leaf / end of
+ * siblings; it can only degrade its own page.
+ */
+function safeFirstChild(node: ParentNode): Element | null {
+    try {
+        return node.firstElementChild;
+    } catch {
+        return null;
+    }
+}
+
+function safeNextSibling(node: Element): Element | null {
+    try {
+        return node.nextElementSibling;
+    } catch {
+        return null;
+    }
+}
+
+/**
  * Walk elements under `root` in document (pre-order) order via
  * firstElementChild/nextElementSibling, invoking `visit` for each, until the
  * shared `budget` is exhausted (then truncate with a warning). A lazy, bounded
@@ -40,7 +63,7 @@ export function walkElementsBounded(
     // that resolve ancestor-dependent state (e.g. focus-group membership)
     // need exact depth to know which enclosing scopes close at each step.
     const pendingDepths: number[] = [];
-    let node: Element | null = root.firstElementChild;
+    let node: Element | null = safeFirstChild(root);
     let depth = 1;
     while (node) {
         if (budget.nodes <= 0) {
@@ -51,12 +74,14 @@ export function walkElementsBounded(
         // A visitor may stop the entire scan by returning exactly false. Any
         // other value (including undefined) preserves the historical walk.
         if (visit(node, depth) === false) break;
-        if (node.nextElementSibling) {
-            pending.push(node.nextElementSibling);
+        const sibling = safeNextSibling(node);
+        if (sibling) {
+            pending.push(sibling);
             pendingDepths.push(depth);
         }
-        if (node.firstElementChild) {
-            node = node.firstElementChild;
+        const child = safeFirstChild(node);
+        if (child) {
+            node = child;
             depth++;
         } else {
             node = pending.pop() ?? null;
@@ -85,15 +110,16 @@ export function walkComposedElementsBounded(
     interface Frame {
         nextChild: Element | null;
     }
-    const frames: Frame[] = [{ nextChild: root.firstElementChild }];
+    const frames: Frame[] = [{ nextChild: safeFirstChild(root) }];
     // The root's own shadow tree is part of what a click on it can hit —
     // seed it alongside the light children. (For descendant-only proofs the
     // root element itself is never visited, so without this its shadow
     // content would be invisible to the walk.)
     try {
         const rootShadow = (root as HTMLElement).shadowRoot;
-        if (rootShadow && rootShadow.firstElementChild) {
-            frames.push({ nextChild: rootShadow.firstElementChild });
+        const shadowChild = rootShadow ? safeFirstChild(rootShadow) : null;
+        if (shadowChild) {
+            frames.push({ nextChild: shadowChild });
         }
     } catch {
         // Non-element roots (document fragments etc.) have no shadowRoot.
@@ -110,7 +136,7 @@ export function walkComposedElementsBounded(
             frames.pop();
             continue;
         }
-        frame.nextChild = node.nextElementSibling;
+        frame.nextChild = safeNextSibling(node);
         budget.nodes--;
         // Depth is the frame count: shadow frames are always fully popped
         // before light processing resumes at a level, so for light-DOM
@@ -118,13 +144,15 @@ export function walkComposedElementsBounded(
         // depth-aware scan trackers rely on.
         // A visitor may stop the entire walk by returning exactly false.
         if (visit(node, frames.length) === false) return;
-        if (node.firstElementChild) {
-            frames.push({ nextChild: node.firstElementChild });
+        const lightChild = safeFirstChild(node);
+        if (lightChild) {
+            frames.push({ nextChild: lightChild });
         }
         try {
             const shadow = (node as HTMLElement).shadowRoot;
-            if (shadow && shadow.firstElementChild) {
-                frames.push({ nextChild: shadow.firstElementChild });
+            const shadowChild = shadow ? safeFirstChild(shadow) : null;
+            if (shadowChild) {
+                frames.push({ nextChild: shadowChild });
             }
         } catch {
             // Detached/mock nodes may throw on shadowRoot access; skip.
@@ -146,21 +174,33 @@ export function getBoundedTextContent(root: Node, maxChars = 256, maxNodes = 100
     while (stack.length > 0 && visited < maxNodes && text.length < maxChars) {
         const frame = stack[stack.length - 1];
         if (!frame) break;
-        const children = frame.node.childNodes;
-        if (frame.nextChild >= children.length) {
+        let child: Node | undefined;
+        try {
+            const children = frame.node.childNodes;
+            if (frame.nextChild >= children.length) {
+                stack.pop();
+                continue;
+            }
+            child = children[frame.nextChild];
+            frame.nextChild++;
+        } catch {
+            // Own throwing childNodes accessors (R15-01 class): a tampered
+            // node contributes no text rather than aborting the extraction.
             stack.pop();
             continue;
         }
-        const child = children[frame.nextChild];
-        frame.nextChild++;
         if (!child) continue;
         visited++;
-        if (child.nodeType === 3) {
-            text += (child.nodeValue || '').slice(0, maxChars - text.length);
-            continue;
-        }
-        if (child.childNodes.length > 0) {
-            stack.push({ node: child, nextChild: 0 });
+        try {
+            if (child.nodeType === 3) {
+                text += (child.nodeValue || '').slice(0, maxChars - text.length);
+                continue;
+            }
+            if (child.childNodes.length > 0) {
+                stack.push({ node: child, nextChild: 0 });
+            }
+        } catch {
+            // treat as leaf — see above
         }
     }
 
