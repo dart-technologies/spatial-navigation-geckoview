@@ -657,6 +657,24 @@ function boundedConfigValue(value: unknown, depth: number, seen: Set<unknown>): 
  * object would land verbatim in `state.config`. The shallow object-shape
  * check in OBJECT_KEYS handling is not enough.
  */
+/**
+ * Relational/structural pseudo-classes turn per-element matches() into
+ * subtree evaluation: a selector like `*:has(>*)` makes a 100k-node scan
+ * effectively superlinear at every refresh (R11-04). Length caps alone do
+ * not price this — reject the complexity outright. `:has(` is the
+ * superlinear one; `:is/:where/:not` with comma or combinator arguments
+ * multiply cost similarly, so those are restricted to simple arguments by
+ * rejecting any use with whitespace/combinators inside the parens (kept
+ * conservative-simple: reject nested functional pseudos wholesale instead).
+ */
+function hasHighComplexitySelector(selector: string): boolean {
+    if (/:has\s*\(/i.test(selector)) return true;
+    if (/:is\s*\([^)]*[\s>+~][^)]*\)/i.test(selector)) return true;
+    if (/:not\s*\([^)]*[\s>+~][^)]*\)/i.test(selector)) return true;
+    if (/:where\s*\([^)]*[\s>+~][^)]*\)/i.test(selector)) return true;
+    return false;
+}
+
 const NESTED_VALIDATORS: Record<string, (raw: Record<string, unknown>) => Record<string, unknown>> =
     Object.assign(Object.create(null) as Record<string, never>, {
         iframeSupport: (raw: Record<string, unknown>) => {
@@ -666,7 +684,8 @@ const NESTED_VALIDATORS: Record<string, (raw: Record<string, unknown>) => Record
             if (
                 typeof raw.selector === 'string' &&
                 raw.selector.length <= ARRAY_ITEM_MAX_LENGTH &&
-                !hasConfigControlCharacters(raw.selector)
+                !hasConfigControlCharacters(raw.selector) &&
+                !hasHighComplexitySelector(raw.selector)
             ) {
                 cleaned.selector = raw.selector;
             }
@@ -815,7 +834,7 @@ export function validateUserConfig(input: unknown): PartialSpatialNavConfig {
                 // / complex-selector perf attacks via querySelectorAll.
                 const capped = (value as string[])
                     .slice(0, ARRAY_MAX_ITEMS)
-                    .filter((s) => s.length <= ARRAY_ITEM_MAX_LENGTH);
+                    .filter((s) => s.length <= ARRAY_ITEM_MAX_LENGTH && !hasHighComplexitySelector(s));
                 if (capped.length !== value.length) {
                     log.warn(
                         `config.${logKey}: truncated from ${value.length} to ${capped.length} items (caps: ${ARRAY_MAX_ITEMS} items, ${ARRAY_ITEM_MAX_LENGTH} chars each)`

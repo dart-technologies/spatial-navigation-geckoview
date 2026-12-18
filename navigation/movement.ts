@@ -49,7 +49,7 @@ interface FocusTrapInfo {
  * @param config - Configuration object
  * @returns Trap info or null
  */
-function detectFocusTrap(element: Element, config: Partial<SpatialNavConfig>): FocusTrapInfo | null {
+export function detectFocusTrap(element: Element, config: Partial<SpatialNavConfig>): FocusTrapInfo | null {
     if (!config || !config.focusTrapDetection) {
         return null;
     }
@@ -92,13 +92,16 @@ function detectFocusTrap(element: Element, config: Partial<SpatialNavConfig>): F
                     return undefined;
                 });
 
-                const escapeKey = (trap as HTMLElement).dataset.escapeKey || 'Escape';
+                // Attacker-controlled strings interpolated into ARIA
+                // announcements on every boundary hit — bound at the source
+                // (R11-02), consistent with the label/class/id caps elsewhere.
+                const escapeKey = ((trap as HTMLElement).dataset.escapeKey || 'Escape').slice(0, 64);
 
                 return {
                     trap,
                     escapeKey,
                     closeButton,
-                    trapId: trap.id || trap.getAttribute('aria-labelledby') || 'dialog',
+                    trapId: (trap.id || trap.getAttribute('aria-labelledby') || 'dialog').slice(0, 128),
                 };
             }
         } catch {

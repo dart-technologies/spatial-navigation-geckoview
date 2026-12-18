@@ -302,7 +302,7 @@ function isEditableElement(element: Element): boolean {
  * escalation is refused and the click simply bubbles to the toggle's own
  * handlers from the focused element.
  */
-const INTERACTIVE_DESCENDANT_SELECTOR =
+export const INTERACTIVE_DESCENDANT_SELECTOR =
     'a[href], button, input, select, textarea, summary, label, iframe, frame, object, embed, fencedframe, portal, webview, video[controls], audio[controls], [contenteditable], [tabindex], [role="button"], [role="link"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="tab"], [role="option"], [role="switch"], [role="checkbox"], [role="radio"], [role="treeitem"], [role="combobox"], [role="listbox"], [role="textbox"], [role="searchbox"], [role="slider"], [role="spinbutton"]';
 
 /**

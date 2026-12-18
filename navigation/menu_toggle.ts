@@ -9,6 +9,7 @@
  */
 
 import { safeGetAttr } from '../utils/json';
+import { INTERACTIVE_DESCENDANT_SELECTOR } from './handlers';
 import { describeElement } from '../utils/dom';
 import { scheduleOverlayUpdate } from '../utils/focus-helpers';
 import { clampToViewport } from './click_utils';
@@ -104,8 +105,11 @@ function findNavigationRoot(start: Element, budget: { nodes: number }): Element 
         const role = safeGetAttr(current, 'role');
         if (role === 'navigation') return current;
 
+        // Length-gate BEFORE the regex (R11-03): the unguarded test scanned
+        // the full attacker-controlled id on every menu-close before the
+        // 48-char bound could reject it — the guard never bounded anything.
         const id = safeGetAttr(current, 'id') || '';
-        if (id && /nav/i.test(id) && id.length <= 48) {
+        if (id && id.length <= 48 && /nav/i.test(id)) {
             if (hasInteractiveDescendant(current, 'a, [role="menuitem"], [role="link"]', budget)) {
                 return current;
             }
@@ -205,26 +209,17 @@ function isWithinAny(hit: Element | null, roots: Array<Element | null | undefine
 function looksInteractive(el: Element | null): boolean {
     if (!el) return false;
     try {
-        const tagName = el.tagName?.toLowerCase();
-        if (!tagName) return false;
-
-        if (tagName === 'a') return safeGetAttr(el, 'href') !== null;
-        if (tagName === 'button' || tagName === 'input' || tagName === 'select' || tagName === 'textarea')
-            return true;
-
-        const role = safeGetAttr(el, 'role');
-        if (role === 'button' || role === 'menuitem' || role === 'link') return true;
-
-        const tabIndex = safeGetAttr(el, 'tabindex');
-        if (tabIndex !== null && tabIndex !== '-1') return true;
-
+        // One shared definition of interactivity (R11-01): the outside-click
+        // fallback used to apply a materially narrower list than activation
+        // escalation, so hits on <summary>, <label>, contenteditable, media
+        // with controls, or most ARIA widgets were misclassified as neutral
+        // background and RECEIVED the fallback click.
+        if (el.matches?.(INTERACTIVE_DESCENDANT_SELECTOR)) return true;
         // Activation behavior and delegated click handlers often live on an
         // interactive ancestor even when elementFromPoint returns a passive
         // child (for example a span inside a link). Treat those hits as
         // interactive too; the outside-click fallback must not activate them.
-        return !!el.closest(
-            'a[href], button, input, select, textarea, [role="button"], [role="menuitem"], [role="link"], [tabindex]:not([tabindex="-1"])'
-        );
+        return !!el.closest(INTERACTIVE_DESCENDANT_SELECTOR);
     } catch {
         return false;
     }

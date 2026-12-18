@@ -597,6 +597,27 @@ var SpatialNavigation = (function (exports) {
      * object would land verbatim in `state.config`. The shallow object-shape
      * check in OBJECT_KEYS handling is not enough.
      */
+    /**
+     * Relational/structural pseudo-classes turn per-element matches() into
+     * subtree evaluation: a selector like `*:has(>*)` makes a 100k-node scan
+     * effectively superlinear at every refresh (R11-04). Length caps alone do
+     * not price this — reject the complexity outright. `:has(` is the
+     * superlinear one; `:is/:where/:not` with comma or combinator arguments
+     * multiply cost similarly, so those are restricted to simple arguments by
+     * rejecting any use with whitespace/combinators inside the parens (kept
+     * conservative-simple: reject nested functional pseudos wholesale instead).
+     */
+    function hasHighComplexitySelector(selector) {
+        if (/:has\s*\(/i.test(selector))
+            return true;
+        if (/:is\s*\([^)]*[\s>+~][^)]*\)/i.test(selector))
+            return true;
+        if (/:not\s*\([^)]*[\s>+~][^)]*\)/i.test(selector))
+            return true;
+        if (/:where\s*\([^)]*[\s>+~][^)]*\)/i.test(selector))
+            return true;
+        return false;
+    }
     const NESTED_VALIDATORS = Object.assign(Object.create(null), {
         iframeSupport: (raw) => {
             const allowedFocusMethods = new Set(['element', 'contentWindow']);
@@ -605,7 +626,8 @@ var SpatialNavigation = (function (exports) {
                 cleaned.enabled = raw.enabled;
             if (typeof raw.selector === 'string' &&
                 raw.selector.length <= ARRAY_ITEM_MAX_LENGTH &&
-                !hasConfigControlCharacters(raw.selector)) {
+                !hasConfigControlCharacters(raw.selector) &&
+                !hasHighComplexitySelector(raw.selector)) {
                 cleaned.selector = raw.selector;
             }
             if (typeof raw.focusMethod === 'string' && allowedFocusMethods.has(raw.focusMethod)) {
@@ -741,7 +763,7 @@ var SpatialNavigation = (function (exports) {
                     // / complex-selector perf attacks via querySelectorAll.
                     const capped = value
                         .slice(0, ARRAY_MAX_ITEMS)
-                        .filter((s) => s.length <= ARRAY_ITEM_MAX_LENGTH);
+                        .filter((s) => s.length <= ARRAY_ITEM_MAX_LENGTH && !hasHighComplexitySelector(s));
                     if (capped.length !== value.length) {
                         log$h.warn(`config.${logKey}: truncated from ${value.length} to ${capped.length} items (caps: ${ARRAY_MAX_ITEMS} items, ${ARRAY_ITEM_MAX_LENGTH} chars each)`);
                     }
@@ -6339,12 +6361,15 @@ body *:focus, body *:focus-visible {
                         }
                         return undefined;
                     });
-                    const escapeKey = trap.dataset.escapeKey || 'Escape';
+                    // Attacker-controlled strings interpolated into ARIA
+                    // announcements on every boundary hit — bound at the source
+                    // (R11-02), consistent with the label/class/id caps elsewhere.
+                    const escapeKey = (trap.dataset.escapeKey || 'Escape').slice(0, 64);
                     return {
                         trap,
                         escapeKey,
                         closeButton,
-                        trapId: trap.id || trap.getAttribute('aria-labelledby') || 'dialog',
+                        trapId: (trap.id || trap.getAttribute('aria-labelledby') || 'dialog').slice(0, 128),
                     };
                 }
             }
@@ -7199,8 +7224,11 @@ body *:focus, body *:focus-visible {
             const role = safeGetAttr(current, 'role');
             if (role === 'navigation')
                 return current;
+            // Length-gate BEFORE the regex (R11-03): the unguarded test scanned
+            // the full attacker-controlled id on every menu-close before the
+            // 48-char bound could reject it — the guard never bounded anything.
             const id = safeGetAttr(current, 'id') || '';
-            if (id && /nav/i.test(id) && id.length <= 48) {
+            if (id && id.length <= 48 && /nav/i.test(id)) {
                 if (hasInteractiveDescendant(current, 'a, [role="menuitem"], [role="link"]', budget)) {
                     return current;
                 }
@@ -7288,24 +7316,18 @@ body *:focus, body *:focus-visible {
         if (!el)
             return false;
         try {
-            const tagName = el.tagName?.toLowerCase();
-            if (!tagName)
-                return false;
-            if (tagName === 'a')
-                return safeGetAttr(el, 'href') !== null;
-            if (tagName === 'button' || tagName === 'input' || tagName === 'select' || tagName === 'textarea')
-                return true;
-            const role = safeGetAttr(el, 'role');
-            if (role === 'button' || role === 'menuitem' || role === 'link')
-                return true;
-            const tabIndex = safeGetAttr(el, 'tabindex');
-            if (tabIndex !== null && tabIndex !== '-1')
+            // One shared definition of interactivity (R11-01): the outside-click
+            // fallback used to apply a materially narrower list than activation
+            // escalation, so hits on <summary>, <label>, contenteditable, media
+            // with controls, or most ARIA widgets were misclassified as neutral
+            // background and RECEIVED the fallback click.
+            if (el.matches?.(INTERACTIVE_DESCENDANT_SELECTOR))
                 return true;
             // Activation behavior and delegated click handlers often live on an
             // interactive ancestor even when elementFromPoint returns a passive
             // child (for example a span inside a link). Treat those hits as
             // interactive too; the outside-click fallback must not activate them.
-            return !!el.closest('a[href], button, input, select, textarea, [role="button"], [role="menuitem"], [role="link"], [tabindex]:not([tabindex="-1"])');
+            return !!el.closest(INTERACTIVE_DESCENDANT_SELECTOR);
         }
         catch {
             return false;
