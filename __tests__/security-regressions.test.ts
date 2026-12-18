@@ -1538,3 +1538,47 @@ describe('incremental-insert-currentindex-desync (round 8)', () => {
         assert.equal(state.currentIndex, 0);
     });
 });
+
+describe('slice-before-trim amplification caps (round 10)', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => teardownDomEnv());
+
+    test('R9-6: describeElement bounds whitespace-heavy classes at the source', async () => {
+        const { describeElement } = await import('../utils/dom');
+        const btn = createElement({
+            tagName: 'button',
+            tabindex: '0',
+            rect: { width: 80, height: 30 },
+        });
+        // 2KB of leading whitespace then a token: trim-first semantics would
+        // recover 'x'; slice-first caps at 128 raw chars (all whitespace) and
+        // correctly yields no class component — precision-only tradeoff.
+        (btn as HTMLElement).className = ' '.repeat(2048) + 'x';
+        const desc = describeElement(btn as HTMLElement);
+        assert.ok(desc.length < 80, `descriptor must be bounded, got length ${desc.length}`);
+        assert.ok(!desc.includes('.x'), 'whitespace-consumed prefix must not leak unbounded tokens');
+    });
+
+    test('R9-1: scroll keys never scan the full unbounded class attribute', async () => {
+        // Discriminating pin: a whitespace-heavy multi-KB class on a scroll
+        // container. Trim-first semantics would recover 'scroller' past the
+        // whitespace; slice-first caps at 256 raw chars (all whitespace) and
+        // correctly yields the tag-only key — precision-only tradeoff, and
+        // the unbounded trim multiplication is gone.
+        const { updateEntryGeometry } = await import('../core/geometry');
+        const container = attachElement(createElement({ tagName: 'div' }));
+        (container as HTMLElement).style.overflow = 'auto';
+        (container as HTMLElement).className = ' '.repeat(4096) + 'scroller';
+        const btn = createElement({
+            tagName: 'button',
+            tabindex: '0',
+            rect: { width: 80, height: 30 },
+        });
+        (container as unknown as { appendChild: (n: unknown) => void }).appendChild(btn);
+        const state = createTestState([], {}, {});
+        const entry = { element: btn as HTMLElement, index: 0 } as never;
+        updateEntryGeometry(entry, state);
+        const key = state.scrollCache?.get(btn as HTMLElement);
+        assert.equal(key, 'div', 'whitespace-consumed prefix must yield the tag-only key');
+    });
+});

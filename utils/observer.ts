@@ -5,12 +5,13 @@
  * Features framework-aware refresh scheduling for React/Vue/Angular.
  */
 
-import { refreshFocusables, refreshAttributes, getActiveElement } from './dom';
+import { refreshFocusables, refreshAttributes, getActiveElement, focusableSelector } from './dom';
 import { scheduleOverlayUpdate, storePositionHint } from './focus-helpers';
 import { hideOverlay } from '../core/overlay';
 import { createLogger, debugLog } from './logger';
 import type { SpatialNavState } from '../core/state';
 import { isCurrentInstall } from './installation';
+import { walkComposedElementsBounded } from './dom-walk';
 
 const log = createLogger('Observer');
 
@@ -382,32 +383,37 @@ function flushMutations(state: SpatialNavState): void {
 
 const MAX_OWNED_CHILDLIST_NODES = 8;
 
-function isWithinExtensionOwnedNode(node: Node, state: SpatialNavState): boolean {
-    let current: Node | null = node;
-    for (let depth = 0; current && depth < 16; depth++) {
-        if (current === state.overlayHost || current === state.announcer) return true;
-        current = current.parentNode;
+function childListInvolvesElementNodes(nodeList: NodeList): boolean {
+    const length = Math.min(nodeList.length, MAX_OWNED_CHILDLIST_NODES);
+    for (let i = 0; i < length; i++) {
+        if (nodeList[i]?.nodeType === 1) return true;
     }
     return false;
 }
 
-function childNodesAreExtensionOwned(nodeList: NodeList, state: SpatialNavState): boolean {
-    const length = Math.min(nodeList.length, MAX_OWNED_CHILDLIST_NODES);
-    for (let i = 0; i < length; i++) {
-        const node = nodeList[i];
-        if (node && !isWithinExtensionOwnedNode(node, state)) return false;
-    }
-    return nodeList.length <= MAX_OWNED_CHILDLIST_NODES;
-}
-
 function isExtensionOwnedMutation(mutation: MutationRecord, state: SpatialNavState): boolean {
-    if (isWithinExtensionOwnedNode(mutation.target, state)) return true;
-    if (mutation.type !== 'childList') return false;
-    if (mutation.addedNodes.length + mutation.removedNodes.length > MAX_OWNED_CHILDLIST_NODES) return false;
-    return (
-        childNodesAreExtensionOwned(mutation.addedNodes, state) &&
-        childNodesAreExtensionOwned(mutation.removedNodes, state)
-    );
+    // Structural ownership (R9-3): the exemption must cover exactly what the
+    // extension itself mutates, nothing more. Everything the overlay renders
+    // lives in the host's SHADOW tree — invisible to this document-level
+    // observer — so any light-DOM node inside the host is foreign by
+    // construction, and a page planting a <dialog> (or anything else) there
+    // can no longer launder its mutations through the exemption.
+    const target = mutation.target;
+    if (target === state.overlayHost) {
+        // The extension writes host attributes (z-index, theme). It never
+        // inserts light children — a childList record on the host is foreign.
+        return mutation.type === 'attributes';
+    }
+    if (target === state.announcer) {
+        // The announcer is leaf text: the extension replaces its textContent
+        // per navigation. Element insertions inside it are foreign-planted.
+        if (mutation.type !== 'childList') return false;
+        return (
+            !childListInvolvesElementNodes(mutation.addedNodes) &&
+            !childListInvolvesElementNodes(mutation.removedNodes)
+        );
+    }
+    return false;
 }
 
 const internalAttributeMutationUntil = new WeakMap<Element, Map<string, number>>();
@@ -463,16 +469,29 @@ function staleObserverDisconnect(state: SpatialNavState, observer: MutationObser
 }
 
 /**
- * Does `target` contain any currently-tracked focusable candidate? Bounded by
- * the scan's focusable cap; containment is a native composed-ancestry walk.
- * Only evaluated for internal-marked records, which the extension itself
- * rate-limits to a few per user action.
+ * Does `target` contain any focusable-matching descendant — tracked or not?
+ * (R9-4: the tracked-only check missed the exact exploit — a page class/style
+ * change on the marked container that REVEALS a previously hidden, therefore
+ * untracked, focusable descendant.) Composed-aware so shadow-internal
+ * descendants count too. Early-terminating bounded walk; only evaluated for
+ * internal-marked records, which the extension itself rate-limits to a few
+ * per user action.
  */
-function internalTargetContainsFocusable(target: Element, state: SpatialNavState): boolean {
-    for (const el of state.focusableElements) {
-        if (el !== target && target.contains(el)) return true;
+function internalTargetContainsFocusable(target: Element, _state: SpatialNavState): boolean {
+    let found = false;
+    try {
+        walkComposedElementsBounded(target, { nodes: 2000 }, (el) => {
+            if (el.matches(focusableSelector)) {
+                found = true;
+                return false; // stop the walk
+            }
+            return undefined;
+        });
+    } catch {
+        // Matcher/walker failures fail open toward escalation — the safe side.
+        return true;
     }
-    return false;
+    return found;
 }
 
 /**
@@ -495,6 +514,15 @@ export function attachMutationObserver(state: SpatialNavState): void {
             .filter((mutation) => {
                 if (isExtensionOwnedMutation(mutation, state)) return false;
                 if (mutation.type === 'childList') {
+                    // Head tree churn (title/meta/script insertions) is
+                    // visibility-irrelevant to focusable scanning and was never
+                    // covered when the observer was body-rooted. Modal state
+                    // does not depend on childList insertion — only showModal()
+                    // creates modal-ness, and that 'open' attribute record is
+                    // observed regardless of where the dialog sits — so this
+                    // filter cannot launder modal transitions.
+                    const t = mutation.target as Element;
+                    if (t && typeof t.closest === 'function' && t.closest('head')) return false;
                     return mutation.addedNodes.length > 0 || mutation.removedNodes.length > 0;
                 }
                 if (mutation.type === 'attributes') {
@@ -532,7 +560,13 @@ export function attachMutationObserver(state: SpatialNavState): void {
         }
     });
 
-    observer.observe(document.body, {
+    // Rooted at documentElement, not body (R9-2): a dialog appended to <html>
+    // or <head> is connected and showModal()-capable, and a body-only observer
+    // never sees its 'open' transition — silently breaking the scan-cache
+    // invariant that modal state changes force full scans. documentElement
+    // covers <head>, <body>, and direct html children; the head-childList
+    // filter below preserves the historical non-coverage of head tree churn.
+    observer.observe(document.documentElement, {
         childList: true,
         subtree: true,
         attributes: true,

@@ -1253,19 +1253,19 @@ var SpatialNavigation = (function (exports) {
                 // collisions only degrade scroll-group precision, they do not
                 // affect correctness of candidate selection.
                 const boundedKeyPart = (value) => value.slice(0, 128);
+                // Slice the attacker-controlled class attribute BEFORE any trim or
+                // split touches it: this path runs per focusable per scan, so an
+                // unbounded whitespace-heavy class multiplied a full-string trim
+                // by the candidate count into a multi-second main-thread stall.
+                // (Key collisions only degrade scroll-group precision, never
+                // correctness — documented above.)
+                const boundedClass = node.className ? node.className.toString().slice(0, 256) : '';
                 const key = node.id && node.id.length
                     ? '#' + boundedKeyPart(node.id)
-                    : node.className && node.className.toString().trim().length
+                    : boundedClass.trim().length
                         ? node.tagName.toLowerCase() +
                             '.' +
-                            node.className
-                                .toString()
-                                .trim()
-                                .slice(0, 256)
-                                .split(/\s+/)
-                                .slice(0, 2)
-                                .map(boundedKeyPart)
-                                .join('.')
+                            boundedClass.trim().split(/\s+/).slice(0, 2).map(boundedKeyPart).join('.')
                         : node.tagName.toLowerCase();
                 state.scrollCache.set(element, key);
                 return key;
@@ -4561,12 +4561,15 @@ body *:focus, body *:focus-visible {
         // attribute cannot amplify routine navigation into large string copies.
         const id = el.id ? '#' + el.id.substring(0, 64) : '';
         let classes = '';
-        if (typeof el.className === 'string' && el.className.trim().length > 0) {
+        // Slice before trim — the focus-recovery scan evaluates this once per
+        // entry, so an unbounded whitespace-heavy class multiplied a full-string
+        // trim by the candidate count (measured ~3.6ms per element pre-fix).
+        const boundedClassName = typeof el.className === 'string' ? el.className.slice(0, 128) : '';
+        if (boundedClassName.trim().length > 0) {
             classes =
                 '.' +
-                    el.className
+                    boundedClassName
                         .trim()
-                        .slice(0, 128)
                         .split(/\s+/)
                         .slice(0, 2)
                         .map((cls) => cls.substring(0, 32))
@@ -4858,41 +4861,38 @@ body *:focus, body *:focus-visible {
         let nodes;
         const groupContainers = [];
         const scanModals = [];
+        let scanHasDialogOrShadow = true; // deep-scan mode collects modals regardless
         const membership = focusGroupsEnabled ? new Map() : null;
         if (config.traverseShadowDom) {
             nodes = findFocusablesDeep(document, config, groupContainers, undefined, undefined, undefined, 0, membership, undefined, scanModals);
             debugLog(log$c, `shadow DOM traversal found ${nodes.length} focusables`);
         }
         else {
-            // ONE composed walk serves both purposes (R8-2/R8-6 fusion): modal
-            // dialogs are collected everywhere — inertness scoping is orthogonal
-            // to focusable traversal policy because the browser inerts the light
-            // document for a shadow-hosted modal regardless — while focusable
-            // candidates are still collected from the light tree only. The
-            // alternative (light walk + separate modal-only composed pass) paid
-            // two full-tree walks per scan on every modal-free page.
+            // Lazy, budget-bounded light scan (rather than querySelectorAll, which
+            // materializes the full match list) so a hostile page cannot force a
+            // complete DOM enumeration before the cap below. Light-only by design
+            // (R9-5): shadow content cannot consume this budget and starve light
+            // candidates — modal discovery runs as a separate pass with its own
+            // budget below.
             const collected = [];
             const tracker = membership ? new GroupScanTracker(null, membership, groupContainers) : null;
-            // Rooted at `document` (not documentElement) so depth values exactly
-            // match the light walk's convention the scan tracker was built for.
-            walkComposedElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el, depth) => {
-                if (isModalDialog(el))
-                    scanModals.push(el);
-                let light = true;
-                try {
-                    light = el.getRootNode() instanceof Document;
-                }
-                catch {
-                    light = true; // detached mock nodes behave as light
-                }
-                if (!light)
-                    return;
+            let sawDialog = false;
+            let sawShadowHost = false;
+            walkElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el, depth) => {
+                // Cheap one-read-per-element signals that gate the modal pass
+                // below: without any dialog or shadow host in the light tree the
+                // composed pass provably finds nothing, and most pages skip it.
+                if (!sawDialog && el.tagName === 'DIALOG')
+                    sawDialog = true;
+                if (!sawShadowHost && el.shadowRoot)
+                    sawShadowHost = true;
                 const innermost = tracker ? tracker.visit(el, depth) : null;
                 if (el.matches(focusableSelector)) {
                     collected.push(el);
                     tracker?.record(el, innermost);
                 }
             });
+            scanHasDialogOrShadow = sawDialog || sawShadowHost;
             nodes = collected;
         }
         debugLog(log$c, `candidate nodes found: ${nodes.length}`);
@@ -4975,6 +4975,24 @@ body *:focus, body *:focus-visible {
         if (focusGroupsEnabled) {
             for (const el of new Set(groupContainers)) {
                 discoverFocusGroup(el);
+            }
+        }
+        // Modal discovery in light-scan mode: inertness scoping is orthogonal to
+        // focusable traversal policy (the browser inerts the light document for a
+        // shadow-hosted modal regardless of host config), so a bounded modal-only
+        // composed pass completes discovery. It runs under its OWN budget (R9-5):
+        // sharing the candidate budget would let a large shadow tree starve light
+        // focusable coverage. In deep-scan mode the deep walker already collected
+        // modals across the shadow tree for free.
+        if (!config.traverseShadowDom && scanHasDialogOrShadow) {
+            try {
+                walkComposedElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el) => {
+                    if (isModalDialog(el))
+                        scanModals.push(el);
+                });
+            }
+            catch {
+                // walker failure degrades to light-only modal filtering
             }
         }
         const scanModalDialog = topmostModal(scanModals);
@@ -5957,7 +5975,7 @@ body *:focus, body *:focus-visible {
                             // mark is indistinguishable from a page class/style
                             // change affecting those descendants — a per-target
                             // recheck would leave them stale (R8-3). Escalate.
-                            if (m.target && internalTargetContainsFocusable(m.target, state)) {
+                            if (m.target && internalTargetContainsFocusable(m.target)) {
                                 return true;
                             }
                             return false;
@@ -6039,33 +6057,36 @@ body *:focus, body *:focus-visible {
         }, debounce);
     }
     const MAX_OWNED_CHILDLIST_NODES = 8;
-    function isWithinExtensionOwnedNode(node, state) {
-        let current = node;
-        for (let depth = 0; current && depth < 16; depth++) {
-            if (current === state.overlayHost || current === state.announcer)
+    function childListInvolvesElementNodes(nodeList) {
+        const length = Math.min(nodeList.length, MAX_OWNED_CHILDLIST_NODES);
+        for (let i = 0; i < length; i++) {
+            if (nodeList[i]?.nodeType === 1)
                 return true;
-            current = current.parentNode;
         }
         return false;
     }
-    function childNodesAreExtensionOwned(nodeList, state) {
-        const length = Math.min(nodeList.length, MAX_OWNED_CHILDLIST_NODES);
-        for (let i = 0; i < length; i++) {
-            const node = nodeList[i];
-            if (node && !isWithinExtensionOwnedNode(node, state))
-                return false;
-        }
-        return nodeList.length <= MAX_OWNED_CHILDLIST_NODES;
-    }
     function isExtensionOwnedMutation(mutation, state) {
-        if (isWithinExtensionOwnedNode(mutation.target, state))
-            return true;
-        if (mutation.type !== 'childList')
-            return false;
-        if (mutation.addedNodes.length + mutation.removedNodes.length > MAX_OWNED_CHILDLIST_NODES)
-            return false;
-        return (childNodesAreExtensionOwned(mutation.addedNodes, state) &&
-            childNodesAreExtensionOwned(mutation.removedNodes, state));
+        // Structural ownership (R9-3): the exemption must cover exactly what the
+        // extension itself mutates, nothing more. Everything the overlay renders
+        // lives in the host's SHADOW tree — invisible to this document-level
+        // observer — so any light-DOM node inside the host is foreign by
+        // construction, and a page planting a <dialog> (or anything else) there
+        // can no longer launder its mutations through the exemption.
+        const target = mutation.target;
+        if (target === state.overlayHost) {
+            // The extension writes host attributes (z-index, theme). It never
+            // inserts light children — a childList record on the host is foreign.
+            return mutation.type === 'attributes';
+        }
+        if (target === state.announcer) {
+            // The announcer is leaf text: the extension replaces its textContent
+            // per navigation. Element insertions inside it are foreign-planted.
+            if (mutation.type !== 'childList')
+                return false;
+            return (!childListInvolvesElementNodes(mutation.addedNodes) &&
+                !childListInvolvesElementNodes(mutation.removedNodes));
+        }
+        return false;
     }
     const internalAttributeMutationUntil = new WeakMap();
     /**
@@ -6119,17 +6140,30 @@ body *:focus, body *:focus-visible {
         return true;
     }
     /**
-     * Does `target` contain any currently-tracked focusable candidate? Bounded by
-     * the scan's focusable cap; containment is a native composed-ancestry walk.
-     * Only evaluated for internal-marked records, which the extension itself
-     * rate-limits to a few per user action.
+     * Does `target` contain any focusable-matching descendant — tracked or not?
+     * (R9-4: the tracked-only check missed the exact exploit — a page class/style
+     * change on the marked container that REVEALS a previously hidden, therefore
+     * untracked, focusable descendant.) Composed-aware so shadow-internal
+     * descendants count too. Early-terminating bounded walk; only evaluated for
+     * internal-marked records, which the extension itself rate-limits to a few
+     * per user action.
      */
-    function internalTargetContainsFocusable(target, state) {
-        for (const el of state.focusableElements) {
-            if (el !== target && target.contains(el))
-                return true;
+    function internalTargetContainsFocusable(target, _state) {
+        let found = false;
+        try {
+            walkComposedElementsBounded(target, { nodes: 2000 }, (el) => {
+                if (el.matches(focusableSelector)) {
+                    found = true;
+                    return false; // stop the walk
+                }
+                return undefined;
+            });
         }
-        return false;
+        catch {
+            // Matcher/walker failures fail open toward escalation — the safe side.
+            return true;
+        }
+        return found;
     }
     /**
      * Attach MutationObserver with buffered architecture.
@@ -6152,6 +6186,16 @@ body *:focus, body *:focus-visible {
                 if (isExtensionOwnedMutation(mutation, state))
                     return false;
                 if (mutation.type === 'childList') {
+                    // Head tree churn (title/meta/script insertions) is
+                    // visibility-irrelevant to focusable scanning and was never
+                    // covered when the observer was body-rooted. Modal state
+                    // does not depend on childList insertion — only showModal()
+                    // creates modal-ness, and that 'open' attribute record is
+                    // observed regardless of where the dialog sits — so this
+                    // filter cannot launder modal transitions.
+                    const t = mutation.target;
+                    if (t && typeof t.closest === 'function' && t.closest('head'))
+                        return false;
                     return mutation.addedNodes.length > 0 || mutation.removedNodes.length > 0;
                 }
                 if (mutation.type === 'attributes') {
@@ -6184,7 +6228,13 @@ body *:focus, body *:focus-visible {
                 flushMutations(state);
             }
         });
-        observer.observe(document.body, {
+        // Rooted at documentElement, not body (R9-2): a dialog appended to <html>
+        // or <head> is connected and showModal()-capable, and a body-only observer
+        // never sees its 'open' transition — silently breaking the scan-cache
+        // invariant that modal state changes force full scans. documentElement
+        // covers <head>, <body>, and direct html children; the head-childList
+        // filter below preserves the historical non-coverage of head tree churn.
+        observer.observe(document.documentElement, {
             childList: true,
             subtree: true,
             attributes: true,

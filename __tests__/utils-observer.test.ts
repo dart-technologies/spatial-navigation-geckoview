@@ -568,6 +568,127 @@ describe('inert attribute observation (round 7)', () => {
     });
 });
 
+describe('observation root + ownership structure (round 10)', () => {
+    let mo: ReturnType<typeof installRecordingMutationObserver>;
+
+    beforeEach(() => {
+        setupDomEnv();
+        mo = installRecordingMutationObserver();
+    });
+    afterEach(() => {
+        mo.restore();
+        teardownDomEnv();
+    });
+
+    test('observer roots at documentElement, not body (R9-2)', () => {
+        const state = createTestState([], {}, { observeMutations: true });
+        attachMutationObserver(state);
+        const obs = lastRecorder!;
+        assert.equal(
+            obs.observed[0]?.target,
+            document.documentElement,
+            'dialogs outside <body> must not escape open-transition observation'
+        );
+    });
+
+    test('head-internal childList churn is filtered, attributes still observed (R9-2)', async () => {
+        const a = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const newcomer = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const state = createTestState([a], {}, { observeMutations: true, mutationDebounce: 5 });
+        attachMutationObserver(state);
+        const obs = lastRecorder!;
+
+        // childList inside <head> — filtered (no scan)
+        obs.callback(
+            [
+                {
+                    type: 'childList',
+                    target: document.head,
+                    addedNodes: [document.createElement('meta')],
+                    removedNodes: [],
+                },
+            ] as unknown as MutationRecord[],
+            obs as unknown as MutationObserver
+        );
+        await new Promise((r) => setTimeout(r, 25));
+        assert.ok(!state.focusableElements.includes(newcomer), 'head childList must not trigger scans');
+
+        // attribute record inside head — still relevant (dialog open coverage)
+        const headDialog = document.createElement('dialog');
+        document.head.appendChild(headDialog);
+        obs.callback(
+            [
+                { type: 'attributes', target: headDialog, attributeName: 'open' },
+            ] as unknown as MutationRecord[],
+            obs as unknown as MutationObserver
+        );
+        await new Promise((r) => setTimeout(r, 25));
+        assert.ok(
+            state.focusableElements.includes(newcomer),
+            'open attribute in head must force a full scan'
+        );
+        headDialog.remove();
+    });
+
+    test('page-planted dialog inside the overlay host is NOT filtered as extension-owned (R9-3)', async () => {
+        const host = attachElement(createElement({ tagName: 'div' }));
+        (host as HTMLElement).id = 'spatnav-focus-host';
+        const a = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const newcomer = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const state = createTestState([a], {}, { observeMutations: true, mutationDebounce: 5 });
+        state.overlayHost = host as HTMLElement;
+        attachMutationObserver(state);
+        const obs = lastRecorder!;
+
+        // foreign attribute mutation targeting an element INSIDE the host —
+        // under the old containment filter this was dropped as extension-owned
+        const planted = document.createElement('dialog');
+        host.appendChild(planted);
+        obs.callback(
+            [{ type: 'attributes', target: planted, attributeName: 'open' }] as unknown as MutationRecord[],
+            obs as unknown as MutationObserver
+        );
+        await new Promise((r) => setTimeout(r, 25));
+        assert.ok(
+            state.focusableElements.includes(newcomer),
+            'planted content inside the overlay host must not launder mutations (full scan expected)'
+        );
+    });
+
+    test('announcer text updates remain exempt (control)', async () => {
+        const announcer = attachElement(createElement({ tagName: 'div' }));
+        (announcer as HTMLElement).id = 'spatnav-announcer';
+        const a = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const newcomer = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const state = createTestState([a], {}, { observeMutations: true, mutationDebounce: 5 });
+        state.announcer = announcer as HTMLElement;
+        attachMutationObserver(state);
+        const obs = lastRecorder!;
+
+        const textNode = document.createTextNode('navigated');
+        obs.callback(
+            [
+                { type: 'childList', target: announcer, addedNodes: [textNode], removedNodes: [] },
+            ] as unknown as MutationRecord[],
+            obs as unknown as MutationObserver
+        );
+        await new Promise((r) => setTimeout(r, 25));
+        assert.ok(!state.focusableElements.includes(newcomer), 'announcer text writes must stay exempt');
+    });
+});
+
 describe('internal-mark container escalation (round 9)', () => {
     let mo: ReturnType<typeof installRecordingMutationObserver>;
 
@@ -613,6 +734,41 @@ describe('internal-mark container escalation (round 9)', () => {
         assert.ok(
             state.focusableElements.includes(newcomer),
             'container-level internal mark must escalate to a full scan (newcomer discovered)'
+        );
+    });
+
+    test('internal mark on a container with UNTRACKED focusable descendants escalates (R9-4)', async () => {
+        // The round-9 tracked-only escalation missed this: the descendant is
+        // display-none at scan time (never tracked), then a page class change
+        // in the mark window reveals it. The broadened selector-match check
+        // escalates regardless of tracked state.
+        const container = attachElement(createElement({ tagName: 'div' }));
+        const hidden = createElement({
+            tagName: 'button',
+            tabindex: '0',
+            rect: { width: 80, height: 30 },
+        });
+        (hidden as HTMLElement).style.display = 'none';
+        (container as unknown as { appendChild: (n: unknown) => void }).appendChild(hidden);
+        const newcomer = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        // note: hidden is NOT in the tracked list — only the empty state
+        const state = createTestState([], {}, { observeMutations: true, mutationDebounce: 5 });
+        attachMutationObserver(state);
+
+        markInternalAttributeMutation(container, 'class');
+        const obs = lastRecorder!;
+        obs.callback(
+            [
+                { type: 'attributes', target: container, attributeName: 'class' },
+            ] as unknown as MutationRecord[],
+            obs as unknown as MutationObserver
+        );
+        await new Promise((r) => setTimeout(r, 30));
+        assert.ok(
+            state.focusableElements.includes(newcomer),
+            'untracked-descendant containers must escalate to a full scan'
         );
     });
 

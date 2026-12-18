@@ -30,7 +30,7 @@ const log = createLogger('DOM');
 /** Threshold above which a focusable refresh is logged as slow (ms). */
 const SLOW_REFRESH_THRESHOLD_MS = 50;
 
-const focusableSelector =
+export const focusableSelector =
     'a[href], a[aria-haspopup], [role="link"], button:not([disabled]), [role="button"], [aria-haspopup="true"], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"]), [contenteditable="true"]';
 
 // ===== Shadow DOM Traversal =====
@@ -591,12 +591,15 @@ export function describeElement(el: Element | null): string {
     // attribute cannot amplify routine navigation into large string copies.
     const id = el.id ? '#' + el.id.substring(0, 64) : '';
     let classes = '';
-    if (typeof el.className === 'string' && el.className.trim().length > 0) {
+    // Slice before trim — the focus-recovery scan evaluates this once per
+    // entry, so an unbounded whitespace-heavy class multiplied a full-string
+    // trim by the candidate count (measured ~3.6ms per element pre-fix).
+    const boundedClassName = typeof el.className === 'string' ? el.className.slice(0, 128) : '';
+    if (boundedClassName.trim().length > 0) {
         classes =
             '.' +
-            el.className
+            boundedClassName
                 .trim()
-                .slice(0, 128)
                 .split(/\s+/)
                 .slice(0, 2)
                 .map((cls) => cls.substring(0, 32))
@@ -905,6 +908,7 @@ export function refreshFocusables(state: SpatialNavState): void {
     let nodes: HTMLElement[];
     const groupContainers: HTMLElement[] = [];
     const scanModals: Element[] = [];
+    let scanHasDialogOrShadow = true; // deep-scan mode collects modals regardless
     const membership: Map<Element, HTMLElement | null> | null = focusGroupsEnabled ? new Map() : null;
     if (config.traverseShadowDom) {
         nodes = findFocusablesDeep(
@@ -921,32 +925,29 @@ export function refreshFocusables(state: SpatialNavState): void {
         );
         debugLog(log, `shadow DOM traversal found ${nodes.length} focusables`);
     } else {
-        // ONE composed walk serves both purposes (R8-2/R8-6 fusion): modal
-        // dialogs are collected everywhere — inertness scoping is orthogonal
-        // to focusable traversal policy because the browser inerts the light
-        // document for a shadow-hosted modal regardless — while focusable
-        // candidates are still collected from the light tree only. The
-        // alternative (light walk + separate modal-only composed pass) paid
-        // two full-tree walks per scan on every modal-free page.
+        // Lazy, budget-bounded light scan (rather than querySelectorAll, which
+        // materializes the full match list) so a hostile page cannot force a
+        // complete DOM enumeration before the cap below. Light-only by design
+        // (R9-5): shadow content cannot consume this budget and starve light
+        // candidates — modal discovery runs as a separate pass with its own
+        // budget below.
         const collected: HTMLElement[] = [];
         const tracker = membership ? new GroupScanTracker(null, membership, groupContainers) : null;
-        // Rooted at `document` (not documentElement) so depth values exactly
-        // match the light walk's convention the scan tracker was built for.
-        walkComposedElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el, depth) => {
-            if (isModalDialog(el)) scanModals.push(el);
-            let light = true;
-            try {
-                light = el.getRootNode() instanceof Document;
-            } catch {
-                light = true; // detached mock nodes behave as light
-            }
-            if (!light) return;
+        let sawDialog = false;
+        let sawShadowHost = false;
+        walkElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el, depth) => {
+            // Cheap one-read-per-element signals that gate the modal pass
+            // below: without any dialog or shadow host in the light tree the
+            // composed pass provably finds nothing, and most pages skip it.
+            if (!sawDialog && el.tagName === 'DIALOG') sawDialog = true;
+            if (!sawShadowHost && (el as HTMLElement).shadowRoot) sawShadowHost = true;
             const innermost = tracker ? tracker.visit(el as HTMLElement, depth) : null;
             if (el.matches(focusableSelector)) {
                 collected.push(el as HTMLElement);
                 tracker?.record(el, innermost);
             }
         });
+        scanHasDialogOrShadow = sawDialog || sawShadowHost;
         nodes = collected;
     }
 
@@ -1048,6 +1049,22 @@ export function refreshFocusables(state: SpatialNavState): void {
         }
     }
 
+    // Modal discovery in light-scan mode: inertness scoping is orthogonal to
+    // focusable traversal policy (the browser inerts the light document for a
+    // shadow-hosted modal regardless of host config), so a bounded modal-only
+    // composed pass completes discovery. It runs under its OWN budget (R9-5):
+    // sharing the candidate budget would let a large shadow tree starve light
+    // focusable coverage. In deep-scan mode the deep walker already collected
+    // modals across the shadow tree for free.
+    if (!config.traverseShadowDom && scanHasDialogOrShadow) {
+        try {
+            walkComposedElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el) => {
+                if (isModalDialog(el)) scanModals.push(el);
+            });
+        } catch {
+            // walker failure degrades to light-only modal filtering
+        }
+    }
     const scanModalDialog = topmostModal(scanModals);
     // Cache for O(1) incremental-flush reuse: modal state changes only through
     // paths that force this scan to re-run (open is full-refresh-classified),

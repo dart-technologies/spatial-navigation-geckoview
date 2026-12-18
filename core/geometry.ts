@@ -72,20 +72,20 @@ export function resolveScrollKey(element: HTMLElement, state: SpatialNavState): 
             // collisions only degrade scroll-group precision, they do not
             // affect correctness of candidate selection.
             const boundedKeyPart = (value: string): string => value.slice(0, 128);
+            // Slice the attacker-controlled class attribute BEFORE any trim or
+            // split touches it: this path runs per focusable per scan, so an
+            // unbounded whitespace-heavy class multiplied a full-string trim
+            // by the candidate count into a multi-second main-thread stall.
+            // (Key collisions only degrade scroll-group precision, never
+            // correctness — documented above.)
+            const boundedClass = node.className ? node.className.toString().slice(0, 256) : '';
             const key =
                 node.id && node.id.length
                     ? '#' + boundedKeyPart(node.id)
-                    : node.className && node.className.toString().trim().length
+                    : boundedClass.trim().length
                       ? node.tagName.toLowerCase() +
                         '.' +
-                        node.className
-                            .toString()
-                            .trim()
-                            .slice(0, 256)
-                            .split(/\s+/)
-                            .slice(0, 2)
-                            .map(boundedKeyPart)
-                            .join('.')
+                        boundedClass.trim().split(/\s+/).slice(0, 2).map(boundedKeyPart).join('.')
                       : node.tagName.toLowerCase();
             state.scrollCache.set(element, key);
             return key;
