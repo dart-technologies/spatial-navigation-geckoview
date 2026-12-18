@@ -568,6 +568,78 @@ describe('inert attribute observation (round 7)', () => {
     });
 });
 
+describe('internal-mark container escalation (round 9)', () => {
+    let mo: ReturnType<typeof installRecordingMutationObserver>;
+
+    beforeEach(() => {
+        setupDomEnv();
+        mo = installRecordingMutationObserver();
+    });
+    afterEach(() => {
+        mo.restore();
+        teardownDomEnv();
+    });
+
+    test('internal mark on a container of focusable descendants escalates to full refresh', async () => {
+        // R8-3: the extension marks leaf-ish elements for feedback, but a mark
+        // on a CONTAINER is indistinguishable from a page change affecting the
+        // descendants — the per-target recheck cannot see them, so escalate.
+        const container = attachElement(createElement({ tagName: 'div' }));
+        const nested = createElement({
+            tagName: 'button',
+            tabindex: '0',
+            rect: { width: 80, height: 30 },
+        });
+        (container as unknown as { appendChild: (n: unknown) => void }).appendChild(nested);
+        const newcomer = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const state = createTestState(
+            [nested as unknown as HTMLElement],
+            {},
+            { observeMutations: true, mutationDebounce: 5 }
+        );
+        attachMutationObserver(state);
+
+        markInternalAttributeMutation(container, 'class');
+        const obs = lastRecorder!;
+        obs.callback(
+            [
+                { type: 'attributes', target: container, attributeName: 'class' },
+            ] as unknown as MutationRecord[],
+            obs as unknown as MutationObserver
+        );
+        await new Promise((r) => setTimeout(r, 30));
+        assert.ok(
+            state.focusableElements.includes(newcomer),
+            'container-level internal mark must escalate to a full scan (newcomer discovered)'
+        );
+    });
+
+    test('internal mark on a leaf stays incremental-only (negative control)', async () => {
+        const leaf = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const newcomer = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const state = createTestState([leaf], {}, { observeMutations: true, mutationDebounce: 5 });
+        attachMutationObserver(state);
+
+        markInternalAttributeMutation(leaf, 'class');
+        const obs = lastRecorder!;
+        obs.callback(
+            [{ type: 'attributes', target: leaf, attributeName: 'class' }] as unknown as MutationRecord[],
+            obs as unknown as MutationObserver
+        );
+        await new Promise((r) => setTimeout(r, 30));
+        assert.ok(
+            !state.focusableElements.includes(newcomer),
+            'leaf-level internal mark must NOT force a full scan — cost protection preserved'
+        );
+    });
+});
+
 describe('fieldset dynamic disabled toggle (round 8)', () => {
     let mo: ReturnType<typeof installRecordingMutationObserver>;
 

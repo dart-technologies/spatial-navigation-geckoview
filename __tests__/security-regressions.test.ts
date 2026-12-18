@@ -1376,6 +1376,113 @@ describe('focus-group-addmember-quadratic (round 7)', () => {
     });
 });
 
+describe('modal scan-cache architecture (round 9)', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => teardownDomEnv());
+
+    function makeModal(dialog: HTMLElement): void {
+        const origMatches = dialog.matches.bind(dialog);
+        dialog.matches = ((selector: string) => {
+            if (selector === ':modal') return true;
+            return origMatches(selector);
+        }) as typeof dialog.matches;
+    }
+
+    test('R8-2: shadow-hosted modal inerts the background even with traverseShadowDom disabled', () => {
+        // Inertness scoping is orthogonal to focusable traversal policy: the
+        // browser inerts the light document regardless of host config.
+        const host = attachElement(
+            createElement({ tagName: 'div', rect: { x: 0, y: 0, width: 400, height: 400 } })
+        );
+        const shadow = host.attachShadow({ mode: 'open' });
+        const dialog = document.createElement('dialog');
+        shadow.appendChild(dialog);
+        makeModal(dialog as unknown as HTMLElement);
+        const outsideBtn = attachElement(
+            createElement({
+                tagName: 'button',
+                tabindex: '0',
+                rect: { x: 10, y: 300, width: 80, height: 30 },
+            })
+        );
+
+        const state = createTestState([], {}, { traverseShadowDom: false });
+        refreshFocusables(state);
+        assert.ok(
+            !state.focusableElements.includes(outsideBtn),
+            'shadow modal must inert the light background even in light-scan mode'
+        );
+    });
+
+    test('R8-2 control: without the shadow modal the background stays eligible in light-scan mode', () => {
+        const host = attachElement(
+            createElement({ tagName: 'div', rect: { x: 0, y: 0, width: 400, height: 400 } })
+        );
+        host.attachShadow({ mode: 'open' });
+        const outsideBtn = attachElement(
+            createElement({
+                tagName: 'button',
+                tabindex: '0',
+                rect: { x: 10, y: 300, width: 80, height: 30 },
+            })
+        );
+        const state = createTestState([], {}, { traverseShadowDom: false });
+        refreshFocusables(state);
+        assert.ok(state.focusableElements.includes(outsideBtn), 'positive control — no modal, no inertness');
+    });
+
+    test('R8-6/R8-1: scan caches the modal; detached cache re-evaluates once', async () => {
+        const { refreshAttributes } = await import('../utils/dom');
+        const dialog = attachElement(
+            createElement({ tagName: 'dialog', rect: { x: 0, y: 0, width: 300, height: 200 } })
+        );
+        const insideBtn = createElement({
+            tagName: 'button',
+            tabindex: '0',
+            rect: { x: 10, y: 10, width: 80, height: 30 },
+        });
+        dialog.appendChild(insideBtn);
+        makeModal(dialog);
+
+        const state = createTestState([], {}, {});
+        refreshFocusables(state);
+        assert.equal(state.scanModalDialog, dialog, 'scan must cache the discovered modal');
+
+        // Incremental flush reuses the cache: a rechecked outside element stays excluded.
+        const outsideBtn = attachElement(
+            createElement({
+                tagName: 'button',
+                tabindex: '0',
+                rect: { x: 10, y: 300, width: 80, height: 30 },
+            })
+        );
+        refreshAttributes(state, [
+            {
+                type: 'attributes',
+                target: outsideBtn,
+                attributeName: 'tabindex',
+            } as unknown as MutationRecord,
+        ]);
+        assert.ok(!state.focusableElements.includes(outsideBtn), 'cache reuse must keep background excluded');
+
+        // Detach the modal — the one incremental-visible transition. The next
+        // flush must re-evaluate instead of filtering against a dead dialog.
+        dialog.remove();
+        const outside2 = attachElement(
+            createElement({
+                tagName: 'button',
+                tabindex: '0',
+                rect: { x: 10, y: 320, width: 80, height: 30 },
+            })
+        );
+        refreshAttributes(state, [
+            { type: 'attributes', target: outside2, attributeName: 'tabindex' } as unknown as MutationRecord,
+        ]);
+        assert.equal(state.scanModalDialog, null, 'detached modal must re-evaluate to null');
+        assert.ok(state.focusableElements.includes(outside2), 'post-detach background becomes eligible');
+    });
+});
+
 describe('incremental-insert-currentindex-desync (round 8)', () => {
     beforeEach(() => setupDomEnv());
     afterEach(() => teardownDomEnv());

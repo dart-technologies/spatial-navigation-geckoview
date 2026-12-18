@@ -286,7 +286,18 @@ function flushMutations(state: SpatialNavState): void {
             bufferedMutations.some((m) => {
                 if (m.type === 'childList') return true;
                 if (m.type === 'attributes') {
-                    if (m.internal) return false;
+                    if (m.internal) {
+                        // Internal marks exist for leaf-ish feedback writes
+                        // (spatnav-pressed, scroll-margin). When the marked
+                        // target is a CONTAINER of tracked candidates, the
+                        // mark is indistinguishable from a page class/style
+                        // change affecting those descendants — a per-target
+                        // recheck would leave them stale (R8-3). Escalate.
+                        if (m.target && internalTargetContainsFocusable(m.target as Element, state)) {
+                            return true;
+                        }
+                        return false;
+                    }
                     return (
                         m.attributeName === 'aria-hidden' ||
                         m.attributeName === 'inert' ||
@@ -449,6 +460,19 @@ function staleObserverDisconnect(state: SpatialNavState, observer: MutationObser
         mutationTimer = null;
     }
     return true;
+}
+
+/**
+ * Does `target` contain any currently-tracked focusable candidate? Bounded by
+ * the scan's focusable cap; containment is a native composed-ancestry walk.
+ * Only evaluated for internal-marked records, which the extension itself
+ * rate-limits to a few per user action.
+ */
+function internalTargetContainsFocusable(target: Element, state: SpatialNavState): boolean {
+    for (const el of state.focusableElements) {
+        if (el !== target && target.contains(el)) return true;
+    }
+    return false;
 }
 
 /**

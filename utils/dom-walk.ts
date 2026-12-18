@@ -80,7 +80,7 @@ export function walkElementsBounded(
 export function walkComposedElementsBounded(
     root: ParentNode,
     budget: { nodes: number },
-    visit: (el: Element) => unknown
+    visit: (el: Element, depth: number) => unknown
 ): void {
     interface Frame {
         nextChild: Element | null;
@@ -112,8 +112,12 @@ export function walkComposedElementsBounded(
         }
         frame.nextChild = node.nextElementSibling;
         budget.nodes--;
+        // Depth is the frame count: shadow frames are always fully popped
+        // before light processing resumes at a level, so for light-DOM
+        // elements this equals exact light-ancestry depth — the semantics
+        // depth-aware scan trackers rely on.
         // A visitor may stop the entire walk by returning exactly false.
-        if (visit(node) === false) return;
+        if (visit(node, frames.length) === false) return;
         if (node.firstElementChild) {
             frames.push({ nextChild: node.firstElementChild });
         }

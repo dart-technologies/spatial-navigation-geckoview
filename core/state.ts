@@ -133,6 +133,15 @@ export interface SpatialNavState {
      * identity comparisons.
      */
     focusableEntryByElement: WeakMap<Element, FocusableEntry>;
+    /**
+     * Topmost modal dialog as of the last full scan (or last invalidation
+     * re-evaluation). Modal state only changes through paths that force a full
+     * scan — showModal()/close() toggle the observed 'open' attribute, which is
+     * full-refresh-classified — so incremental flushes can reuse this in O(1)
+     * instead of re-walking the composed tree per flush. A cached value that
+     * is disconnected or no longer :modal is re-evaluated once and re-cached.
+     */
+    scanModalDialog: Element | null;
     focusGroups: Record<string, FocusGroup>;
     lastRefreshTime: number;
     focusableCount: number;
@@ -296,6 +305,7 @@ export function getState(config: SpatialNavConfig): SpatialNavState {
 
     // Observers
     state.intersectionObserver = state.intersectionObserver || null;
+    state.scanModalDialog = state.scanModalDialog || null;
     state.intersectionObserved = state.intersectionObserved || new Set();
     state.mutationObserver = state.mutationObserver || null;
 

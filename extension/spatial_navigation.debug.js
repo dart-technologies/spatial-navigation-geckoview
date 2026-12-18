@@ -951,6 +951,7 @@ var SpatialNavigation = (function (exports) {
         state.scrollListenerAttached = !!state.scrollListenerAttached;
         // Observers
         state.intersectionObserver = state.intersectionObserver || null;
+        state.scanModalDialog = state.scanModalDialog || null;
         state.intersectionObserved = state.intersectionObserved || new Set();
         state.mutationObserver = state.mutationObserver || null;
         // Debugging/instrumentation
@@ -1097,8 +1098,12 @@ var SpatialNavigation = (function (exports) {
             }
             frame.nextChild = node.nextElementSibling;
             budget.nodes--;
+            // Depth is the frame count: shadow frames are always fully popped
+            // before light processing resumes at a level, so for light-DOM
+            // elements this equals exact light-ancestry depth — the semantics
+            // depth-aware scan trackers rely on.
             // A visitor may stop the entire walk by returning exactly false.
-            if (visit(node) === false)
+            if (visit(node, frames.length) === false)
                 return;
             if (node.firstElementChild) {
                 frames.push({ nextChild: node.firstElementChild });
@@ -1982,9 +1987,9 @@ body *:focus, body *:focus-visible {
         const ariaLabel = element.getAttribute('aria-label')?.slice(0, ATTR_TEXT_MAX).trim();
         if (ariaLabel)
             return ariaLabel;
-        const ariaLabelledBy = element.getAttribute('aria-labelledby')?.trim();
+        const ariaLabelledBy = element.getAttribute('aria-labelledby')?.slice(0, 512).trim();
         if (ariaLabelledBy) {
-            const ids = ariaLabelledBy.slice(0, 512).split(/\s+/).filter(Boolean).slice(0, 8);
+            const ids = ariaLabelledBy.split(/\s+/).filter(Boolean).slice(0, 8);
             for (const id of ids) {
                 const labelEl = document.getElementById(id);
                 // Bounded extraction even though this path is debug-gated: debug
@@ -4457,20 +4462,19 @@ body *:focus, body *:focus-visible {
             return '';
         }
         const parts = [];
-        // Get accessible name (aria-label > aria-labelledby > innerText > title)
-        const ariaLabel = el.getAttribute('aria-label');
-        const ariaLabelledBy = el.getAttribute('aria-labelledby');
-        const title = el.getAttribute('title');
         // Accessibility text is attacker-controlled and is copied into a live
-        // region on every navigation. Cap each source so a huge label/title cannot
-        // amplify a keypress into a large DOM write.
+        // region on every navigation. Cap each source AT THE ATTRIBUTE — before any
+        // trim/split/compare touches it — so a huge label/title cannot amplify a
+        // keypress into a large transient copy.
         const ACCESSIBLE_TEXT_MAX = 256;
+        const ariaLabel = el.getAttribute('aria-label')?.slice(0, ACCESSIBLE_TEXT_MAX);
+        const ariaLabelledBy = el.getAttribute('aria-labelledby')?.slice(0, 512);
+        const title = el.getAttribute('title')?.slice(0, ACCESSIBLE_TEXT_MAX);
         if (ariaLabel) {
             parts.push(ariaLabel.trim().substring(0, ACCESSIBLE_TEXT_MAX));
         }
         else if (ariaLabelledBy) {
             const labelledText = ariaLabelledBy
-                .slice(0, 512)
                 .split(/\s+/)
                 .slice(0, 8)
                 .map((id) => {
@@ -4676,16 +4680,15 @@ body *:focus, body *:focus-visible {
      * behavior (candidates remain) — never to wrongful exclusion.
      */
     function findOpenModalDialog(doc) {
+        // Uniform composed-order discovery — no light fast path: a light hit that
+        // short-circuits shadow discovery picks the wrong modal whenever a light
+        // dialog and a later shadow dialog are stacked (R8-1). Engines without
+        // :modal support degrade to no filtering, exactly as before.
         try {
-            // Fast path: light-DOM-only documents pay two cheap selector passes
-            // (querySelectorAll on a pseudo the engine answers natively).
-            const light = doc.querySelectorAll('dialog:modal');
-            if (light.length > 0) {
-                return light[light.length - 1];
-            }
+            doc.querySelector('dialog:modal');
         }
         catch {
-            return null; // no :modal support — no filtering anywhere
+            return null;
         }
         const modals = [];
         try {
@@ -4698,6 +4701,42 @@ body *:focus, body *:focus-visible {
             // walker failures degrade to no filtering
         }
         return topmostModal(modals);
+    }
+    /**
+     * O(1) modal resolution for incremental flushes (R8-6). The scan-cached value
+     * is authoritative because every observable modal-state transition forces the
+     * scan to re-run: showModal()/close() toggle the mutation-observed 'open'
+     * attribute, which is full-refresh-classified. The only incremental-visible
+     * transition is DETACHMENT (childList removal), caught by isConnected — a
+     * disconnected or no-longer-modal cache entry triggers exactly one bounded
+     * re-evaluation, amortizing the walk to genuine modal churn rather than every
+     * flush. Shadow-internal showModal is invisible to document-level observers
+     * platform-wide; that gap predates this design and bounds any implementation.
+     */
+    function resolveFlushModalDialog(state) {
+        const cached = state.scanModalDialog;
+        if (cached === null) {
+            // Authoritative negative: a modal can only appear through a transition
+            // that forces a full scan (open is full-refresh-classified), which
+            // re-populates this cache. Re-walking here would recreate the per-flush
+            // full-tree amplification this design exists to remove.
+            return null;
+        }
+        let valid = false;
+        try {
+            valid = cached.isConnected && isModalDialog(cached);
+        }
+        catch {
+            valid = false;
+        }
+        if (valid)
+            return cached;
+        // The cached modal vanished through the one incremental-visible transition
+        // (detachment) or closed without a scan in between. Re-evaluate once and
+        // re-cache — the walk is amortized to genuine modal churn, not per-flush.
+        const reevaluated = findOpenModalDialog(document);
+        state.scanModalDialog = reevaluated;
+        return reevaluated;
     }
     /**
      * Bounded composed containment: is `el` within `root`'s composed subtree?
@@ -4825,14 +4864,29 @@ body *:focus, body *:focus-visible {
             debugLog(log$c, `shadow DOM traversal found ${nodes.length} focusables`);
         }
         else {
-            // Lazy, budget-bounded scan (rather than querySelectorAll, which
-            // materializes the full match list) so a hostile page cannot force a
-            // complete DOM enumeration before the cap below.
+            // ONE composed walk serves both purposes (R8-2/R8-6 fusion): modal
+            // dialogs are collected everywhere — inertness scoping is orthogonal
+            // to focusable traversal policy because the browser inerts the light
+            // document for a shadow-hosted modal regardless — while focusable
+            // candidates are still collected from the light tree only. The
+            // alternative (light walk + separate modal-only composed pass) paid
+            // two full-tree walks per scan on every modal-free page.
             const collected = [];
             const tracker = membership ? new GroupScanTracker(null, membership, groupContainers) : null;
-            walkElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el, depth) => {
+            // Rooted at `document` (not documentElement) so depth values exactly
+            // match the light walk's convention the scan tracker was built for.
+            walkComposedElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el, depth) => {
                 if (isModalDialog(el))
                     scanModals.push(el);
+                let light = true;
+                try {
+                    light = el.getRootNode() instanceof Document;
+                }
+                catch {
+                    light = true; // detached mock nodes behave as light
+                }
+                if (!light)
+                    return;
                 const innermost = tracker ? tracker.visit(el, depth) : null;
                 if (el.matches(focusableSelector)) {
                     collected.push(el);
@@ -4923,10 +4977,11 @@ body *:focus, body *:focus-visible {
                 discoverFocusGroup(el);
             }
         }
-        // Modal discovery rode the scan walk itself (visitor-collected): zero
-        // extra DOM cost and exactly the scan's shadow-traversal policy. The
-        // eligibility loop must see the complete modal set, resolved here.
         const scanModalDialog = topmostModal(scanModals);
+        // Cache for O(1) incremental-flush reuse: modal state changes only through
+        // paths that force this scan to re-run (open is full-refresh-classified),
+        // so the cached value stays authoritative between scans. See R8-6.
+        state.scanModalDialog = scanModalDialog;
         for (let i = 0; i < nodes.length; i++) {
             const el = nodes[i];
             if (!el)
@@ -5087,7 +5142,9 @@ body *:focus, body *:focus-visible {
         }
         // undefined = caller did not batch-hoist discovery (direct external callers);
         // null is a meaningful batch result (no modal open) and must NOT recompute.
-        const entry = buildEligibleFocusableEntry(el, state, modalDialog === undefined ? findOpenModalDialog(document) : modalDialog);
+        // The lazy path resolves through the same scan cache as flush batching so
+        // direct callers cannot bypass the per-flush cost discipline.
+        const entry = buildEligibleFocusableEntry(el, state, modalDialog === undefined ? resolveFlushModalDialog(state) : modalDialog);
         if (!entry) {
             return;
         }
@@ -5197,10 +5254,10 @@ body *:focus, body *:focus-visible {
             // membership, directional caches keyed to the prior entries are not.
             invalidatePrecomputedTargets(state);
         }
-        // Modal discovery is batch-hoisted: per-mutation re-evaluation multiplied
-        // the bounded shadow-piercing search by the mutation count — an aggregate
-        // amplification the shared-budget rules exist to prevent.
-        const flushModalDialog = findOpenModalDialog(document);
+        // Batch-hoisted AND scan-cached: the cached scan value is authoritative
+        // between full scans (see resolveFlushModalDialog), so a modal-free page
+        // pays nothing per flush instead of a full composed walk at debounce cadence.
+        const flushModalDialog = resolveFlushModalDialog(state);
         for (const mutation of mutationList) {
             if (mutation.type === 'attributes') {
                 const el = mutation.target;
@@ -5211,8 +5268,7 @@ body *:focus, body *:focus-visible {
                 if (matchesSelector) {
                     // Reuse the exact full-scan visibility/disabled/geometry logic,
                     // including inherited aria-hidden and minElementSize.
-                    isFocusableNow =
-                        buildEligibleFocusableEntry(el, state, flushModalDialog) !== null;
+                    isFocusableNow = buildEligibleFocusableEntry(el, state, flushModalDialog) !== null;
                 }
                 if (idx === -1 && isFocusableNow) {
                     // Element became focusable
@@ -5894,8 +5950,18 @@ body *:focus, body *:focus-visible {
                     if (m.type === 'childList')
                         return true;
                     if (m.type === 'attributes') {
-                        if (m.internal)
+                        if (m.internal) {
+                            // Internal marks exist for leaf-ish feedback writes
+                            // (spatnav-pressed, scroll-margin). When the marked
+                            // target is a CONTAINER of tracked candidates, the
+                            // mark is indistinguishable from a page class/style
+                            // change affecting those descendants — a per-target
+                            // recheck would leave them stale (R8-3). Escalate.
+                            if (m.target && internalTargetContainsFocusable(m.target, state)) {
+                                return true;
+                            }
                             return false;
+                        }
                         return (m.attributeName === 'aria-hidden' ||
                             m.attributeName === 'inert' ||
                             m.attributeName === 'open' ||
@@ -6051,6 +6117,19 @@ body *:focus, body *:focus-visible {
             mutationTimer = null;
         }
         return true;
+    }
+    /**
+     * Does `target` contain any currently-tracked focusable candidate? Bounded by
+     * the scan's focusable cap; containment is a native composed-ancestry walk.
+     * Only evaluated for internal-marked records, which the extension itself
+     * rate-limits to a few per user action.
+     */
+    function internalTargetContainsFocusable(target, state) {
+        for (const el of state.focusableElements) {
+            if (el !== target && target.contains(el))
+                return true;
+        }
+        return false;
     }
     /**
      * Attach MutationObserver with buffered architecture.

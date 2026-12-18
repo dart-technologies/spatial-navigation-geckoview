@@ -276,9 +276,9 @@ function getElementLabelText(element: HTMLElement): string {
     const ariaLabel = element.getAttribute('aria-label')?.slice(0, ATTR_TEXT_MAX).trim();
     if (ariaLabel) return ariaLabel;
 
-    const ariaLabelledBy = element.getAttribute('aria-labelledby')?.trim();
+    const ariaLabelledBy = element.getAttribute('aria-labelledby')?.slice(0, 512).trim();
     if (ariaLabelledBy) {
-        const ids = ariaLabelledBy.slice(0, 512).split(/\s+/).filter(Boolean).slice(0, 8);
+        const ids = ariaLabelledBy.split(/\s+/).filter(Boolean).slice(0, 8);
         for (const id of ids) {
             const labelEl = document.getElementById(id);
             // Bounded extraction even though this path is debug-gated: debug
