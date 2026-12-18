@@ -177,8 +177,18 @@ function findAssociatedSubmenu(
     } catch {
         nextSibling = null;
     }
-    if (nextSibling && nextSibling.nodeType === 1 && looksLikeSubmenu(nextSibling as HTMLElement, budget)) {
-        return nextSibling as HTMLElement;
+    if (nextSibling) {
+        // nodeType sits inside its own guard too (R22-05) — a throwing own
+        // getter on the sibling escaped even the guarded sibling read.
+        let isElementSibling = false;
+        try {
+            isElementSibling = nextSibling.nodeType === 1;
+        } catch {
+            isElementSibling = false;
+        }
+        if (isElementSibling && looksLikeSubmenu(nextSibling as HTMLElement, budget)) {
+            return nextSibling as HTMLElement;
+        }
     }
 
     // Common wrappers for drop-down menus. The child scan shares ONE node

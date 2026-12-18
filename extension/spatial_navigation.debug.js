@@ -1140,12 +1140,220 @@ var SpatialNavigation = (function (exports) {
     }
 
     /**
+     * Intrinsic platform accessor captures (R17-01/R18-01/R18-06/R19-*).
+     *
+     * In the shared-realm threat model the page can override own properties and
+     * even prototype descriptors AFTER the bundle evaluates — but it cannot reach
+     * references captured before its tampering began. Capturing eagerly at module
+     * load is therefore the strongest available position: production evaluation
+     * always has the DOM constructors defined, so the captures below are the
+     * genuine platform getters in every real deployment. The lazy fallback in
+     * each resolver exists only for non-DOM-at-load embeddings (test harnesses
+     * that import modules before installing DOM globals).
+     *
+     * Use intrinsic reads where a security gate or cost-defense invariant depends
+     * on ground truth — elsewhere fail-soft type checks are sufficient and
+     * simpler.
+     */
+    const captureAtLoad = (ctor, proto_key) => {
+        if (typeof ctor !== 'function')
+            return undefined;
+        try {
+            return Object.getOwnPropertyDescriptor(ctor.prototype, proto_key)?.get;
+        }
+        catch {
+            return undefined;
+        }
+    };
+    const moduleLoadTagNameGet = typeof Element !== 'undefined' ? captureAtLoad(Element, 'tagName') : undefined;
+    const moduleLoadIsConnectedGet = typeof Node !== 'undefined' ? captureAtLoad(Node, 'isConnected') : undefined;
+    const moduleLoadShadowRootGet = typeof Element !== 'undefined' ? captureAtLoad(Element, 'shadowRoot') : undefined;
+    // elementFromPoint lives on the DocumentOrShadowRoot mixin — on
+    // ShadowRoot.prototype in browsers. Captured as an own/prototype method
+    // rather than an accessor.
+    const captureMethodAtLoad = (ctor, key) => {
+        if (typeof ctor !== 'function')
+            return undefined;
+        try {
+            const v = ctor.prototype[key];
+            return typeof v === 'function' ? v : undefined;
+        }
+        catch {
+            return undefined;
+        }
+    };
+    const moduleLoadShadowHitTest = typeof ShadowRoot !== 'undefined'
+        ? captureMethodAtLoad(ShadowRoot, 'elementFromPoint')
+        : undefined;
+    const moduleLoadDocumentHitTest = typeof Document !== 'undefined'
+        ? captureMethodAtLoad(Document, 'elementFromPoint')
+        : undefined;
+    const moduleLoadNodeContains = typeof Node !== 'undefined' ? captureMethodAtLoad(Node, 'contains') : undefined;
+    const moduleLoadShadowActiveGet = typeof ShadowRoot !== 'undefined'
+        ? Object.getOwnPropertyDescriptor(ShadowRoot.prototype, 'activeElement')?.get
+        : undefined;
+    const moduleLoadElementMatches = typeof Element !== 'undefined' ? captureMethodAtLoad(Element, 'matches') : undefined;
+    let lazyTagNameGet = null;
+    let lazyIsConnectedGet = null;
+    let lazyShadowRootGet = null;
+    let lazyShadowHitTest = null;
+    let lazyDocumentHitTest = null;
+    let lazyNodeContains = null;
+    let lazyShadowActiveGet = null;
+    let lazyElementMatches = null;
+    /** Intrinsic tagName getter — see module comment for the capture ordering. */
+    function intrinsicTagNameGet() {
+        if (moduleLoadTagNameGet)
+            return moduleLoadTagNameGet;
+        if (lazyTagNameGet == null) {
+            lazyTagNameGet =
+                typeof Element !== 'undefined' ? (captureAtLoad(Element, 'tagName') ?? null) : null;
+        }
+        return lazyTagNameGet ?? undefined;
+    }
+    /** Intrinsic isConnected getter — see module comment for the capture ordering. */
+    function intrinsicIsConnectedGet() {
+        if (moduleLoadIsConnectedGet)
+            return moduleLoadIsConnectedGet;
+        if (lazyIsConnectedGet == null) {
+            lazyIsConnectedGet =
+                typeof Node !== 'undefined' ? (captureAtLoad(Node, 'isConnected') ?? null) : null;
+        }
+        return lazyIsConnectedGet ?? undefined;
+    }
+    /**
+     * Intrinsic connection read with availability signaling: true/false ground
+     * truth, or null when the intrinsic getter is unavailable or itself throws.
+     * Own overrides — throwing or lying — never participate.
+     */
+    function intrinsicIsConnected(el) {
+        const get = intrinsicIsConnectedGet();
+        if (typeof get !== 'function')
+            return null;
+        try {
+            return get.call(el);
+        }
+        catch {
+            return null;
+        }
+    }
+    /** Intrinsic shadowRoot getter — see module comment for the capture ordering. */
+    function intrinsicShadowRootGet() {
+        if (moduleLoadShadowRootGet)
+            return moduleLoadShadowRootGet;
+        if (lazyShadowRootGet == null) {
+            lazyShadowRootGet =
+                typeof Element !== 'undefined'
+                    ? (captureAtLoad(Element, 'shadowRoot') ?? null)
+                    : null;
+        }
+        return lazyShadowRootGet ?? undefined;
+    }
+    /** Intrinsic ShadowRoot.elementFromPoint — see module comment for the capture ordering. */
+    function intrinsicShadowHitTest() {
+        if (moduleLoadShadowHitTest)
+            return moduleLoadShadowHitTest;
+        if (lazyShadowHitTest == null) {
+            lazyShadowHitTest =
+                typeof ShadowRoot !== 'undefined'
+                    ? (captureMethodAtLoad(ShadowRoot, 'elementFromPoint') ?? null)
+                    : null;
+        }
+        return lazyShadowHitTest ?? undefined;
+    }
+    /** Intrinsic Document.elementFromPoint — see module comment for the capture ordering. */
+    function intrinsicDocumentHitTest() {
+        if (moduleLoadDocumentHitTest)
+            return moduleLoadDocumentHitTest;
+        if (lazyDocumentHitTest == null) {
+            lazyDocumentHitTest =
+                typeof Document !== 'undefined'
+                    ? (captureMethodAtLoad(Document, 'elementFromPoint') ?? null)
+                    : null;
+        }
+        return lazyDocumentHitTest ?? undefined;
+    }
+    /** Intrinsic Node.prototype.contains — see module comment for the capture ordering. */
+    function intrinsicNodeContains() {
+        if (moduleLoadNodeContains)
+            return moduleLoadNodeContains;
+        if (lazyNodeContains == null) {
+            lazyNodeContains =
+                typeof Node !== 'undefined'
+                    ? (captureMethodAtLoad(Node, 'contains') ?? null)
+                    : null;
+        }
+        return lazyNodeContains ?? undefined;
+    }
+    /** Intrinsic ShadowRoot.activeElement getter — see module comment for the capture ordering. */
+    function intrinsicShadowActiveGet() {
+        if (moduleLoadShadowActiveGet)
+            return moduleLoadShadowActiveGet;
+        if (lazyShadowActiveGet == null) {
+            lazyShadowActiveGet =
+                typeof ShadowRoot !== 'undefined'
+                    ? (Object.getOwnPropertyDescriptor(ShadowRoot.prototype, 'activeElement')?.get ?? null)
+                    : null;
+        }
+        return lazyShadowActiveGet ?? undefined;
+    }
+    /** Intrinsic Element.prototype.matches — see module comment for the capture ordering. */
+    function intrinsicElementMatches() {
+        if (moduleLoadElementMatches)
+            return moduleLoadElementMatches;
+        if (lazyElementMatches == null) {
+            lazyElementMatches =
+                typeof Element !== 'undefined'
+                    ? (captureMethodAtLoad(Element, 'matches') ?? null)
+                    : null;
+        }
+        return lazyElementMatches ?? undefined;
+    }
+    /**
+     * Intrinsic matches invocation for SECURITY-GATE classification (menu-toggle
+     * escalation, scan eligibility proofs). Returns tri-state: true/false ground
+     * truth, or null when unverifiable — callers decide the fail direction for
+     * their gate. Falls back to the own read only when no intrinsic exists.
+     */
+    function intrinsicMatches(el, selector) {
+        const intrinsic = intrinsicElementMatches();
+        try {
+            if (typeof intrinsic === 'function') {
+                return intrinsic.call(el, selector) === true;
+            }
+            return el.matches(selector) === true;
+        }
+        catch {
+            return null;
+        }
+    }
+    /**
+     * Best-effort connection check for AVAILABILITY paths (as opposed to the
+     * security/cost-invariant callers that need the raw intrinsic signal).
+     * Intrinsic truth when available; guarded own-read fallback otherwise;
+     * false when nothing can be verified — the conservative answer for
+     * remembered-element validity, since callers fall back to freshly scanned
+     * members.
+     */
+    function safeIsConnected(el) {
+        const intrinsic = intrinsicIsConnected(el);
+        if (intrinsic !== null)
+            return intrinsic;
+        try {
+            return el.isConnected === true;
+        }
+        catch {
+            return false;
+        }
+    }
+
+    /**
      * Bounded DOM-walk primitive.
      *
      * Factored out of `utils/dom` so low-level modules (e.g. `core/geometry`) can
      * reuse the lazy, budget-bounded walk without creating an import cycle:
      * `utils/dom` imports from `core/geometry`, so `core/geometry` must not import
-     * from `utils/dom`. This module imports only the logger, so it stays a leaf and
+     * from `utils/dom`. This module imports only the logger and the leaf intrinsic captures, so it stays a leaf and
      * is safe to depend on from anywhere.
      */
     const log$g = createLogger('DOM');
@@ -1241,8 +1449,14 @@ var SpatialNavigation = (function (exports) {
         // seed it alongside the light children. (For descendant-only proofs the
         // root element itself is never visited, so without this its shadow
         // content would be invisible to the walk.)
+        // Intrinsic shadow reads throughout (R22-01): a lying own shadowRoot
+        // getter returning null would hide shadow subtrees from security-proof
+        // consumers of this walk (menu-toggle escalation scanning for interactive
+        // descendants). The intrinsic read is immune — the true shadow structure
+        // is always descended in production embeddings.
         try {
-            const rootShadow = root.shadowRoot;
+            const get = intrinsicShadowRootGet();
+            const rootShadow = typeof get === 'function' ? get.call(root) : root.shadowRoot;
             const shadowChild = rootShadow ? safeFirstChild(rootShadow) : null;
             if (shadowChild) {
                 frames.push({ nextChild: shadowChild });
@@ -1278,7 +1492,8 @@ var SpatialNavigation = (function (exports) {
                 frames.push({ nextChild: lightChild });
             }
             try {
-                const shadow = node.shadowRoot;
+                const get = intrinsicShadowRootGet();
+                const shadow = typeof get === 'function' ? get.call(node) : node.shadowRoot;
                 const shadowChild = shadow ? safeFirstChild(shadow) : null;
                 if (shadowChild) {
                     frames.push({ nextChild: shadowChild });
@@ -3094,166 +3309,6 @@ body *:focus, body *:focus-visible {
     }
 
     /**
-     * Intrinsic platform accessor captures (R17-01/R18-01/R18-06/R19-*).
-     *
-     * In the shared-realm threat model the page can override own properties and
-     * even prototype descriptors AFTER the bundle evaluates — but it cannot reach
-     * references captured before its tampering began. Capturing eagerly at module
-     * load is therefore the strongest available position: production evaluation
-     * always has the DOM constructors defined, so the captures below are the
-     * genuine platform getters in every real deployment. The lazy fallback in
-     * each resolver exists only for non-DOM-at-load embeddings (test harnesses
-     * that import modules before installing DOM globals).
-     *
-     * Use intrinsic reads where a security gate or cost-defense invariant depends
-     * on ground truth — elsewhere fail-soft type checks are sufficient and
-     * simpler.
-     */
-    const captureAtLoad = (ctor, proto_key) => {
-        if (typeof ctor !== 'function')
-            return undefined;
-        try {
-            return Object.getOwnPropertyDescriptor(ctor.prototype, proto_key)?.get;
-        }
-        catch {
-            return undefined;
-        }
-    };
-    const moduleLoadTagNameGet = typeof Element !== 'undefined' ? captureAtLoad(Element, 'tagName') : undefined;
-    const moduleLoadIsConnectedGet = typeof Node !== 'undefined' ? captureAtLoad(Node, 'isConnected') : undefined;
-    const moduleLoadShadowRootGet = typeof Element !== 'undefined' ? captureAtLoad(Element, 'shadowRoot') : undefined;
-    // elementFromPoint lives on the DocumentOrShadowRoot mixin — on
-    // ShadowRoot.prototype in browsers. Captured as an own/prototype method
-    // rather than an accessor.
-    const captureMethodAtLoad = (ctor, key) => {
-        if (typeof ctor !== 'function')
-            return undefined;
-        try {
-            const v = ctor.prototype[key];
-            return typeof v === 'function' ? v : undefined;
-        }
-        catch {
-            return undefined;
-        }
-    };
-    const moduleLoadShadowHitTest = typeof ShadowRoot !== 'undefined'
-        ? captureMethodAtLoad(ShadowRoot, 'elementFromPoint')
-        : undefined;
-    const moduleLoadDocumentHitTest = typeof Document !== 'undefined'
-        ? captureMethodAtLoad(Document, 'elementFromPoint')
-        : undefined;
-    const moduleLoadNodeContains = typeof Node !== 'undefined' ? captureMethodAtLoad(Node, 'contains') : undefined;
-    let lazyTagNameGet = null;
-    let lazyIsConnectedGet = null;
-    let lazyShadowRootGet = null;
-    let lazyShadowHitTest = null;
-    let lazyDocumentHitTest = null;
-    let lazyNodeContains = null;
-    /** Intrinsic tagName getter — see module comment for the capture ordering. */
-    function intrinsicTagNameGet() {
-        if (moduleLoadTagNameGet)
-            return moduleLoadTagNameGet;
-        if (lazyTagNameGet == null) {
-            lazyTagNameGet =
-                typeof Element !== 'undefined' ? (captureAtLoad(Element, 'tagName') ?? null) : null;
-        }
-        return lazyTagNameGet ?? undefined;
-    }
-    /** Intrinsic isConnected getter — see module comment for the capture ordering. */
-    function intrinsicIsConnectedGet() {
-        if (moduleLoadIsConnectedGet)
-            return moduleLoadIsConnectedGet;
-        if (lazyIsConnectedGet == null) {
-            lazyIsConnectedGet =
-                typeof Node !== 'undefined' ? (captureAtLoad(Node, 'isConnected') ?? null) : null;
-        }
-        return lazyIsConnectedGet ?? undefined;
-    }
-    /**
-     * Intrinsic connection read with availability signaling: true/false ground
-     * truth, or null when the intrinsic getter is unavailable or itself throws.
-     * Own overrides — throwing or lying — never participate.
-     */
-    function intrinsicIsConnected(el) {
-        const get = intrinsicIsConnectedGet();
-        if (typeof get !== 'function')
-            return null;
-        try {
-            return get.call(el);
-        }
-        catch {
-            return null;
-        }
-    }
-    /** Intrinsic shadowRoot getter — see module comment for the capture ordering. */
-    function intrinsicShadowRootGet() {
-        if (moduleLoadShadowRootGet)
-            return moduleLoadShadowRootGet;
-        if (lazyShadowRootGet == null) {
-            lazyShadowRootGet =
-                typeof Element !== 'undefined'
-                    ? (captureAtLoad(Element, 'shadowRoot') ?? null)
-                    : null;
-        }
-        return lazyShadowRootGet ?? undefined;
-    }
-    /** Intrinsic ShadowRoot.elementFromPoint — see module comment for the capture ordering. */
-    function intrinsicShadowHitTest() {
-        if (moduleLoadShadowHitTest)
-            return moduleLoadShadowHitTest;
-        if (lazyShadowHitTest == null) {
-            lazyShadowHitTest =
-                typeof ShadowRoot !== 'undefined'
-                    ? (captureMethodAtLoad(ShadowRoot, 'elementFromPoint') ?? null)
-                    : null;
-        }
-        return lazyShadowHitTest ?? undefined;
-    }
-    /** Intrinsic Document.elementFromPoint — see module comment for the capture ordering. */
-    function intrinsicDocumentHitTest() {
-        if (moduleLoadDocumentHitTest)
-            return moduleLoadDocumentHitTest;
-        if (lazyDocumentHitTest == null) {
-            lazyDocumentHitTest =
-                typeof Document !== 'undefined'
-                    ? (captureMethodAtLoad(Document, 'elementFromPoint') ?? null)
-                    : null;
-        }
-        return lazyDocumentHitTest ?? undefined;
-    }
-    /** Intrinsic Node.prototype.contains — see module comment for the capture ordering. */
-    function intrinsicNodeContains() {
-        if (moduleLoadNodeContains)
-            return moduleLoadNodeContains;
-        if (lazyNodeContains == null) {
-            lazyNodeContains =
-                typeof Node !== 'undefined'
-                    ? (captureMethodAtLoad(Node, 'contains') ?? null)
-                    : null;
-        }
-        return lazyNodeContains ?? undefined;
-    }
-    /**
-     * Best-effort connection check for AVAILABILITY paths (as opposed to the
-     * security/cost-invariant callers that need the raw intrinsic signal).
-     * Intrinsic truth when available; guarded own-read fallback otherwise;
-     * false when nothing can be verified — the conservative answer for
-     * remembered-element validity, since callers fall back to freshly scanned
-     * members.
-     */
-    function safeIsConnected(el) {
-        const intrinsic = intrinsicIsConnected(el);
-        if (intrinsic !== null)
-            return intrinsic;
-        try {
-            return el.isConnected === true;
-        }
-        catch {
-            return false;
-        }
-    }
-
-    /**
      * Focus Group logic for GeckoView Spatial Navigation System
      *
      * Manages navigation regions (Focus Groups) defined by data-focus-group attributes.
@@ -5029,18 +5084,47 @@ body *:focus, body *:focus-visible {
         // active element with the same depth cap used for shadow traversal. Closed
         // roots intentionally remain opaque at their host.
         for (let depth = 0; active && depth < MAX_SHADOW_DEPTH; depth++) {
-            // Per-step isolation (R16-01): optional chaining does not contain an
-            // own throwing shadowRoot/activeElement getter, and this helper runs
-            // on every keydown/refresh. A throwing step resolves to the last
-            // reachable element — matching the R14 shadow-isolation policy.
-            let shadowActive = null;
+            // R22-03: this descent decides which element activation treats as
+            // user-focused — own shadowRoot/activeElement reads let a lying getter
+            // NOMINATE an arbitrary element as the activation target. Descend
+            // intrinsically and verify each nominated active element is genuinely
+            // contained in that shadow tree; any unverifiable or foreign step
+            // stops at the last verified host rather than accepting the
+            // nomination. Per-step isolation from R16-01 is subsumed.
+            let shadow = null;
+            const shadowGet = intrinsicShadowRootGet();
             try {
-                shadowActive = active.shadowRoot?.activeElement ?? null;
+                shadow =
+                    typeof shadowGet === 'function'
+                        ? (shadowGet.call(active) ?? null)
+                        : (active.shadowRoot ?? null);
+            }
+            catch {
+                break;
+            }
+            if (!shadow)
+                break;
+            let shadowActive = null;
+            const activeGet = intrinsicShadowActiveGet();
+            try {
+                shadowActive =
+                    typeof activeGet === 'function' ? activeGet.call(shadow) : (shadow.activeElement ?? null);
             }
             catch {
                 break;
             }
             if (!shadowActive || shadowActive === active)
+                break;
+            // Membership proof: the nominated element must belong to this shadow
+            // tree — a lying activeElement nomination outside it is rejected.
+            let member = false;
+            try {
+                member = shadow.contains(shadowActive);
+            }
+            catch {
+                member = false;
+            }
+            if (!member)
                 break;
             active = shadowActive;
         }
@@ -5335,12 +5419,29 @@ body *:focus, body *:focus-visible {
     function isComposedlyWithin(el, root) {
         if (root === el)
             return true;
-        try {
-            if (root.contains(el))
-                return true;
+        // R22-04: this proof decides modal implicit-inert admission — an own
+        // contains=()=>true on the modal fail-OPENS it (background candidates
+        // admitted despite browser inertness). Intrinsic containment is immune;
+        // unverifiable falls through to the bounded composed walk, which reads
+        // structure directly.
+        const intrinsic = intrinsicNodeContains();
+        if (typeof intrinsic === 'function') {
+            try {
+                if (intrinsic.call(root, el))
+                    return true;
+            }
+            catch {
+                // fall through to the composed walk
+            }
         }
-        catch {
-            // fall through to the composed walk
+        else {
+            try {
+                if (root.contains(el))
+                    return true;
+            }
+            catch {
+                // fall through to the composed walk
+            }
         }
         let current = el;
         for (let depth = 0; current && depth < 128; depth++) {
@@ -8030,8 +8131,19 @@ body *:focus, body *:focus-visible {
         catch {
             nextSibling = null;
         }
-        if (nextSibling && nextSibling.nodeType === 1 && looksLikeSubmenu(nextSibling, budget)) {
-            return nextSibling;
+        if (nextSibling) {
+            // nodeType sits inside its own guard too (R22-05) — a throwing own
+            // getter on the sibling escaped even the guarded sibling read.
+            let isElementSibling = false;
+            try {
+                isElementSibling = nextSibling.nodeType === 1;
+            }
+            catch {
+                isElementSibling = false;
+            }
+            if (isElementSibling && looksLikeSubmenu(nextSibling, budget)) {
+                return nextSibling;
+            }
         }
         // Common wrappers for drop-down menus. The child scan shares ONE node
         // budget with every other walk in this activation: per-walk caps alone
@@ -8676,14 +8788,32 @@ body *:focus, body *:focus-visible {
         walkComposedElementsBounded(toggle, budget, (el) => {
             if (el === focused)
                 return undefined;
-            const tagName = el.tagName?.toLowerCase?.() ?? '';
+            // Intrinsic identity/classification reads (R22-01): a lying tagName
+            // hides custom-element status and a lying matches hides interactive
+            // descendants — either reopens the redirection this scan exists to
+            // prevent. Unverifiable reads disqualify (fail closed).
+            let tagName = '';
+            try {
+                tagName = typeof el.tagName === 'string' ? el.tagName.toLowerCase() : '';
+            }
+            catch {
+                safe = false;
+                return false;
+            }
+            if (tagName === '') {
+                // Non-string malicious tagName — unverifiable — disqualify.
+                safe = false;
+                return false;
+            }
             // Custom elements can host CLOSED shadow roots whose contents no
             // inspection can verify — disqualify unconditionally.
             if (tagName.includes('-')) {
                 safe = false;
                 return false;
             }
-            if (el.matches?.(INTERACTIVE_DESCENDANT_SELECTOR)) {
+            if (intrinsicMatches(el, INTERACTIVE_DESCENDANT_SELECTOR) !== false) {
+                // true = interactive descendant proven; null = unverifiable —
+                // both disqualify.
                 safe = false;
                 return false;
             }
@@ -8737,10 +8867,32 @@ body *:focus, body *:focus-visible {
         let actionElement = activeElement;
         try {
             const menuToggle = activeElement.closest?.('[aria-haspopup], [aria-expanded]');
-            if (menuToggle &&
-                menuToggle.matches?.(INTERACTIVE_TOGGLE_SELECTOR) &&
-                (menuToggle === activeElement || isSafeToggleEscalation(menuToggle, activeElement))) {
-                actionElement = menuToggle;
+            if (menuToggle) {
+                // R22-01: every link in this escalation proof is verified
+                // intrinsically because the DOM lies. (a) closest() can nominate a
+                // non-ancestor — the toggle must genuinely contain the focused
+                // element. (b) matches() can lie about interactive classification —
+                // read intrinsically, unverifiable fails closed (no escalation).
+                // (c) the subtree scan is hardened inside isSafeToggleEscalation.
+                let ancestryVerified = menuToggle === activeElement;
+                if (!ancestryVerified) {
+                    const contains = intrinsicNodeContains();
+                    try {
+                        ancestryVerified =
+                            typeof contains === 'function'
+                                ? contains.call(menuToggle, activeElement) === true
+                                : menuToggle.contains(activeElement);
+                    }
+                    catch {
+                        ancestryVerified = false;
+                    }
+                }
+                const toggleIsInteractive = intrinsicMatches(menuToggle, INTERACTIVE_TOGGLE_SELECTOR);
+                if (ancestryVerified &&
+                    toggleIsInteractive === true &&
+                    (menuToggle === activeElement || isSafeToggleEscalation(menuToggle, activeElement))) {
+                    actionElement = menuToggle;
+                }
             }
         }
         catch {
@@ -8771,12 +8923,21 @@ body *:focus, body *:focus-visible {
         const runtimeApi = g.browser?.runtime ?? g.chrome?.runtime;
         const canRequestNativeClick = !!runtimeApi && typeof runtimeApi.sendMessage === 'function';
         if (isMenuToggle) {
-            const didClose = tryCloseOpenMenuToggle({
-                actionElement,
-                state,
-                event,
-                handlerId,
-            });
+            // Call-site containment (R22-05): a close-path failure must not kill
+            // the whole activation — the untrusted JS-click fallback is the
+            // ordinary outcome for elements without an open menu.
+            let didClose = false;
+            try {
+                didClose = tryCloseOpenMenuToggle({
+                    actionElement,
+                    state,
+                    event,
+                    handlerId,
+                });
+            }
+            catch {
+                didClose = false;
+            }
             if (didClose)
                 return;
         }
@@ -8850,6 +9011,21 @@ body *:focus, body *:focus-visible {
             log$6.warn('native click suppressed: target point is occluded or untestable; using untrusted JS click');
         }
         let primeRevalidated = true;
+        // R22-02: devicePixelRatio is a page-controllable accessor in shared-realm
+        // deployments — reading it AFTER revalidation reopens the synchronous
+        // TOCTOU window the revalidation design exists to close (the getter can
+        // synchronously rearrange layout post-proof). Read and sanitize it before
+        // the prime sequence so nothing page-visible runs after the last proof.
+        let cachedDpr = 1.0;
+        if (canUseTrustedNativeClick) {
+            try {
+                const rawDpr = window.devicePixelRatio || 1.0;
+                cachedDpr = Number.isFinite(rawDpr) && rawDpr > 0 && rawDpr <= 10 ? rawDpr : 1.0;
+            }
+            catch {
+                cachedDpr = 1.0;
+            }
+        }
         if (canUseTrustedNativeClick) {
             dispatchHoverPrime(clickTarget, commonOptions);
             if (typeof htmlElement.focus === 'function')
@@ -8897,11 +9073,10 @@ body *:focus, body *:focus-visible {
         }
         if (canUseTrustedNativeClick && primeRevalidated) {
             debugLog(log$6, 'requesting native MotionEvent injection');
-            // Convert CSS px → physical px for Android MotionEvent. Treat an
-            // implausible/override-corrupted DPR as 1 rather than letting it push
-            // the trusted coordinate outside the schema bounds.
-            const rawDpr = window.devicePixelRatio || 1.0;
-            const dpr = Number.isFinite(rawDpr) && rawDpr > 0 && rawDpr <= 10 ? rawDpr : 1.0;
+            // Convert CSS px → physical px for Android MotionEvent. Uses the
+            // pre-prime cached value (R22-02) — no page-visible reads after
+            // revalidation.
+            const dpr = cachedDpr;
             const finalX = x * dpr;
             const finalY = y * dpr;
             debugLog(log$6, 'native injection request', {

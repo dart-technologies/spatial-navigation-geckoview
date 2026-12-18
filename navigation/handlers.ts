@@ -37,7 +37,7 @@ import {
     pickClickPoint,
     resolveComposedHit,
 } from './click_utils';
-import { intrinsicDocumentHitTest } from '../utils/intrinsic';
+import { intrinsicDocumentHitTest, intrinsicNodeContains, intrinsicMatches } from '../utils/intrinsic';
 import { walkComposedElementsBounded } from '../utils/dom-walk';
 import { isMenuToggleElement, tryCloseOpenMenuToggle } from './menu_toggle';
 import type { BrowserRuntime } from '../globals';
@@ -350,14 +350,31 @@ function isSafeToggleEscalation(toggle: Element, focused: Element): boolean {
     const budget = { nodes: 1000 };
     walkComposedElementsBounded(toggle, budget, (el) => {
         if (el === focused) return undefined;
-        const tagName = el.tagName?.toLowerCase?.() ?? '';
+        // Intrinsic identity/classification reads (R22-01): a lying tagName
+        // hides custom-element status and a lying matches hides interactive
+        // descendants — either reopens the redirection this scan exists to
+        // prevent. Unverifiable reads disqualify (fail closed).
+        let tagName = '';
+        try {
+            tagName = typeof el.tagName === 'string' ? el.tagName.toLowerCase() : '';
+        } catch {
+            safe = false;
+            return false;
+        }
+        if (tagName === '') {
+            // Non-string malicious tagName — unverifiable — disqualify.
+            safe = false;
+            return false;
+        }
         // Custom elements can host CLOSED shadow roots whose contents no
         // inspection can verify — disqualify unconditionally.
         if (tagName.includes('-')) {
             safe = false;
             return false;
         }
-        if (el.matches?.(INTERACTIVE_DESCENDANT_SELECTOR)) {
+        if (intrinsicMatches(el, INTERACTIVE_DESCENDANT_SELECTOR) !== false) {
+            // true = interactive descendant proven; null = unverifiable —
+            // both disqualify.
             safe = false;
             return false;
         }
@@ -414,12 +431,33 @@ function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handl
     let actionElement: Element = activeElement;
     try {
         const menuToggle = (activeElement as HTMLElement).closest?.('[aria-haspopup], [aria-expanded]');
-        if (
-            menuToggle &&
-            menuToggle.matches?.(INTERACTIVE_TOGGLE_SELECTOR) &&
-            (menuToggle === activeElement || isSafeToggleEscalation(menuToggle, activeElement))
-        ) {
-            actionElement = menuToggle;
+        if (menuToggle) {
+            // R22-01: every link in this escalation proof is verified
+            // intrinsically because the DOM lies. (a) closest() can nominate a
+            // non-ancestor — the toggle must genuinely contain the focused
+            // element. (b) matches() can lie about interactive classification —
+            // read intrinsically, unverifiable fails closed (no escalation).
+            // (c) the subtree scan is hardened inside isSafeToggleEscalation.
+            let ancestryVerified = menuToggle === activeElement;
+            if (!ancestryVerified) {
+                const contains = intrinsicNodeContains();
+                try {
+                    ancestryVerified =
+                        typeof contains === 'function'
+                            ? contains.call(menuToggle, activeElement) === true
+                            : menuToggle.contains(activeElement);
+                } catch {
+                    ancestryVerified = false;
+                }
+            }
+            const toggleIsInteractive = intrinsicMatches(menuToggle, INTERACTIVE_TOGGLE_SELECTOR);
+            if (
+                ancestryVerified &&
+                toggleIsInteractive === true &&
+                (menuToggle === activeElement || isSafeToggleEscalation(menuToggle, activeElement))
+            ) {
+                actionElement = menuToggle;
+            }
         }
     } catch {
         // ignore
@@ -453,12 +491,20 @@ function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handl
     const canRequestNativeClick = !!runtimeApi && typeof runtimeApi.sendMessage === 'function';
 
     if (isMenuToggle) {
-        const didClose = tryCloseOpenMenuToggle({
-            actionElement,
-            state,
-            event,
-            handlerId,
-        });
+        // Call-site containment (R22-05): a close-path failure must not kill
+        // the whole activation — the untrusted JS-click fallback is the
+        // ordinary outcome for elements without an open menu.
+        let didClose = false;
+        try {
+            didClose = tryCloseOpenMenuToggle({
+                actionElement,
+                state,
+                event,
+                handlerId,
+            });
+        } catch {
+            didClose = false;
+        }
         if (didClose) return;
     }
 
@@ -544,6 +590,20 @@ function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handl
     }
 
     let primeRevalidated = true;
+    // R22-02: devicePixelRatio is a page-controllable accessor in shared-realm
+    // deployments — reading it AFTER revalidation reopens the synchronous
+    // TOCTOU window the revalidation design exists to close (the getter can
+    // synchronously rearrange layout post-proof). Read and sanitize it before
+    // the prime sequence so nothing page-visible runs after the last proof.
+    let cachedDpr = 1.0;
+    if (canUseTrustedNativeClick) {
+        try {
+            const rawDpr = window.devicePixelRatio || 1.0;
+            cachedDpr = Number.isFinite(rawDpr) && rawDpr > 0 && rawDpr <= 10 ? rawDpr : 1.0;
+        } catch {
+            cachedDpr = 1.0;
+        }
+    }
     if (canUseTrustedNativeClick) {
         dispatchHoverPrime(clickTarget, commonOptions);
         if (typeof htmlElement.focus === 'function') htmlElement.focus();
@@ -595,11 +655,10 @@ function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handl
     if (canUseTrustedNativeClick && primeRevalidated) {
         debugLog(log, 'requesting native MotionEvent injection');
 
-        // Convert CSS px → physical px for Android MotionEvent. Treat an
-        // implausible/override-corrupted DPR as 1 rather than letting it push
-        // the trusted coordinate outside the schema bounds.
-        const rawDpr = window.devicePixelRatio || 1.0;
-        const dpr = Number.isFinite(rawDpr) && rawDpr > 0 && rawDpr <= 10 ? rawDpr : 1.0;
+        // Convert CSS px → physical px for Android MotionEvent. Uses the
+        // pre-prime cached value (R22-02) — no page-visible reads after
+        // revalidation.
+        const dpr = cachedDpr;
         const finalX = x * dpr;
         const finalY = y * dpr;
         debugLog(log, 'native injection request', {

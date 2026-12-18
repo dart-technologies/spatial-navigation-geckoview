@@ -6,7 +6,12 @@
  */
 
 import { updateEntryGeometry } from '../core/geometry';
-import { intrinsicIsConnected } from './intrinsic';
+import {
+    intrinsicIsConnected,
+    intrinsicShadowRootGet,
+    intrinsicShadowActiveGet,
+    intrinsicNodeContains,
+} from './intrinsic';
 import {
     FocusGroup,
     parseFocusGroupAttribute,
@@ -623,17 +628,42 @@ export function getActiveElement(): Element | null {
     // active element with the same depth cap used for shadow traversal. Closed
     // roots intentionally remain opaque at their host.
     for (let depth = 0; active && depth < MAX_SHADOW_DEPTH; depth++) {
-        // Per-step isolation (R16-01): optional chaining does not contain an
-        // own throwing shadowRoot/activeElement getter, and this helper runs
-        // on every keydown/refresh. A throwing step resolves to the last
-        // reachable element — matching the R14 shadow-isolation policy.
-        let shadowActive: Element | null = null;
+        // R22-03: this descent decides which element activation treats as
+        // user-focused — own shadowRoot/activeElement reads let a lying getter
+        // NOMINATE an arbitrary element as the activation target. Descend
+        // intrinsically and verify each nominated active element is genuinely
+        // contained in that shadow tree; any unverifiable or foreign step
+        // stops at the last verified host rather than accepting the
+        // nomination. Per-step isolation from R16-01 is subsumed.
+        let shadow: ShadowRoot | null = null;
+        const shadowGet = intrinsicShadowRootGet();
         try {
-            shadowActive = (active as HTMLElement).shadowRoot?.activeElement ?? null;
+            shadow =
+                typeof shadowGet === 'function'
+                    ? (shadowGet.call(active) ?? null)
+                    : ((active as HTMLElement).shadowRoot ?? null);
+        } catch {
+            break;
+        }
+        if (!shadow) break;
+        let shadowActive: Element | null = null;
+        const activeGet = intrinsicShadowActiveGet();
+        try {
+            shadowActive =
+                typeof activeGet === 'function' ? activeGet.call(shadow) : (shadow.activeElement ?? null);
         } catch {
             break;
         }
         if (!shadowActive || shadowActive === active) break;
+        // Membership proof: the nominated element must belong to this shadow
+        // tree — a lying activeElement nomination outside it is rejected.
+        let member = false;
+        try {
+            member = shadow.contains(shadowActive);
+        } catch {
+            member = false;
+        }
+        if (!member) break;
         active = shadowActive;
     }
 
@@ -930,10 +960,24 @@ function resolveFlushModalDialog(state: SpatialNavState): Element | null {
  */
 function isComposedlyWithin(el: Element, root: Element): boolean {
     if (root === el) return true;
-    try {
-        if (root.contains(el)) return true;
-    } catch {
-        // fall through to the composed walk
+    // R22-04: this proof decides modal implicit-inert admission — an own
+    // contains=()=>true on the modal fail-OPENS it (background candidates
+    // admitted despite browser inertness). Intrinsic containment is immune;
+    // unverifiable falls through to the bounded composed walk, which reads
+    // structure directly.
+    const intrinsic = intrinsicNodeContains();
+    if (typeof intrinsic === 'function') {
+        try {
+            if (intrinsic.call(root, el)) return true;
+        } catch {
+            // fall through to the composed walk
+        }
+    } else {
+        try {
+            if (root.contains(el)) return true;
+        } catch {
+            // fall through to the composed walk
+        }
     }
     let current: Element | null = el;
     for (let depth = 0; current && depth < 128; depth++) {

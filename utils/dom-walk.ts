@@ -4,11 +4,12 @@
  * Factored out of `utils/dom` so low-level modules (e.g. `core/geometry`) can
  * reuse the lazy, budget-bounded walk without creating an import cycle:
  * `utils/dom` imports from `core/geometry`, so `core/geometry` must not import
- * from `utils/dom`. This module imports only the logger, so it stays a leaf and
+ * from `utils/dom`. This module imports only the logger and the leaf intrinsic captures, so it stays a leaf and
  * is safe to depend on from anywhere.
  */
 
 import { createLogger, warnThrottled } from './logger';
+import { intrinsicShadowRootGet } from './intrinsic';
 
 const log = createLogger('DOM');
 
@@ -115,8 +116,15 @@ export function walkComposedElementsBounded(
     // seed it alongside the light children. (For descendant-only proofs the
     // root element itself is never visited, so without this its shadow
     // content would be invisible to the walk.)
+    // Intrinsic shadow reads throughout (R22-01): a lying own shadowRoot
+    // getter returning null would hide shadow subtrees from security-proof
+    // consumers of this walk (menu-toggle escalation scanning for interactive
+    // descendants). The intrinsic read is immune — the true shadow structure
+    // is always descended in production embeddings.
     try {
-        const rootShadow = (root as HTMLElement).shadowRoot;
+        const get = intrinsicShadowRootGet();
+        const rootShadow =
+            typeof get === 'function' ? get.call(root as Element) : (root as HTMLElement).shadowRoot;
         const shadowChild = rootShadow ? safeFirstChild(rootShadow) : null;
         if (shadowChild) {
             frames.push({ nextChild: shadowChild });
@@ -149,7 +157,8 @@ export function walkComposedElementsBounded(
             frames.push({ nextChild: lightChild });
         }
         try {
-            const shadow = (node as HTMLElement).shadowRoot;
+            const get = intrinsicShadowRootGet();
+            const shadow = typeof get === 'function' ? get.call(node) : (node as HTMLElement).shadowRoot;
             const shadowChild = shadow ? safeFirstChild(shadow) : null;
             if (shadowChild) {
                 frames.push({ nextChild: shadowChild });

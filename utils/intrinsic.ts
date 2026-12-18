@@ -31,6 +31,8 @@ type ShadowRootGet = (this: Element) => ShadowRoot | null;
 type ShadowHitTest = (this: ShadowRoot, x: number, y: number) => Element | null;
 type DocumentHitTest = (this: Document, x: number, y: number) => Element | null;
 type NodeContains = (this: Node, other: Node | null) => boolean;
+type ShadowActiveGet = (this: ShadowRoot) => Element | null;
+type ElementMatches = (this: Element, selector: string) => boolean;
 
 const moduleLoadTagNameGet: TagNameGet | undefined =
     typeof Element !== 'undefined' ? captureAtLoad<TagNameGet>(Element, 'tagName') : undefined;
@@ -60,6 +62,13 @@ const moduleLoadDocumentHitTest: DocumentHitTest | undefined =
         : undefined;
 const moduleLoadNodeContains: NodeContains | undefined =
     typeof Node !== 'undefined' ? captureMethodAtLoad<NodeContains>(Node, 'contains') : undefined;
+const moduleLoadShadowActiveGet: ShadowActiveGet | undefined =
+    typeof ShadowRoot !== 'undefined'
+        ? (Object.getOwnPropertyDescriptor(ShadowRoot.prototype, 'activeElement')?.get as
+              ShadowActiveGet | undefined)
+        : undefined;
+const moduleLoadElementMatches: ElementMatches | undefined =
+    typeof Element !== 'undefined' ? captureMethodAtLoad<ElementMatches>(Element, 'matches') : undefined;
 
 let lazyTagNameGet: TagNameGet | null | undefined = null;
 let lazyIsConnectedGet: IsConnectedGet | null | undefined = null;
@@ -67,6 +76,8 @@ let lazyShadowRootGet: ShadowRootGet | null | undefined = null;
 let lazyShadowHitTest: ShadowHitTest | null | undefined = null;
 let lazyDocumentHitTest: DocumentHitTest | null | undefined = null;
 let lazyNodeContains: NodeContains | null | undefined = null;
+let lazyShadowActiveGet: ShadowActiveGet | null | undefined = null;
+let lazyElementMatches: ElementMatches | null | undefined = null;
 
 /** Intrinsic tagName getter — see module comment for the capture ordering. */
 export function intrinsicTagNameGet(): TagNameGet | undefined {
@@ -149,6 +160,49 @@ export function intrinsicNodeContains(): NodeContains | undefined {
                 : null;
     }
     return lazyNodeContains ?? undefined;
+}
+
+/** Intrinsic ShadowRoot.activeElement getter — see module comment for the capture ordering. */
+export function intrinsicShadowActiveGet(): ShadowActiveGet | undefined {
+    if (moduleLoadShadowActiveGet) return moduleLoadShadowActiveGet;
+    if (lazyShadowActiveGet == null) {
+        lazyShadowActiveGet =
+            typeof ShadowRoot !== 'undefined'
+                ? ((Object.getOwnPropertyDescriptor(ShadowRoot.prototype, 'activeElement')?.get as
+                      ShadowActiveGet | undefined) ?? null)
+                : null;
+    }
+    return lazyShadowActiveGet ?? undefined;
+}
+
+/** Intrinsic Element.prototype.matches — see module comment for the capture ordering. */
+export function intrinsicElementMatches(): ElementMatches | undefined {
+    if (moduleLoadElementMatches) return moduleLoadElementMatches;
+    if (lazyElementMatches == null) {
+        lazyElementMatches =
+            typeof Element !== 'undefined'
+                ? (captureMethodAtLoad<ElementMatches>(Element, 'matches') ?? null)
+                : null;
+    }
+    return lazyElementMatches ?? undefined;
+}
+
+/**
+ * Intrinsic matches invocation for SECURITY-GATE classification (menu-toggle
+ * escalation, scan eligibility proofs). Returns tri-state: true/false ground
+ * truth, or null when unverifiable — callers decide the fail direction for
+ * their gate. Falls back to the own read only when no intrinsic exists.
+ */
+export function intrinsicMatches(el: Element, selector: string): boolean | null {
+    const intrinsic = intrinsicElementMatches();
+    try {
+        if (typeof intrinsic === 'function') {
+            return intrinsic.call(el, selector) === true;
+        }
+        return el.matches(selector) === true;
+    } catch {
+        return null;
+    }
 }
 
 /**

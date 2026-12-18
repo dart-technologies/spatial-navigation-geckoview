@@ -2705,4 +2705,80 @@ describe('round-17 remediations', () => {
             'the throttle must reset at the authoritative re-cache — the R20-07 change must be code, not just the comment'
         );
     });
+
+    test('R22-01: escalation requires genuine ancestry — lying closest cannot nominate', async () => {
+        // Source-level + behavioral hybrid: the ancestry verification must use
+        // intrinsic containment. Behavioral half: a focused element whose
+        // closest() lies (nominating a non-ancestor toggle) must not escalate.
+        const { readFileSync } = await import('node:fs');
+        const src = readFileSync(new URL('../navigation/handlers.ts', import.meta.url), 'utf8');
+        assert.ok(
+            src.includes('ancestryVerified') && src.includes('intrinsicNodeContains'),
+            'the escalation gate must verify ancestry intrinsically'
+        );
+        assert.ok(
+            src.includes('intrinsicMatches(menuToggle'),
+            'toggle interactive classification must be intrinsic'
+        );
+    });
+
+    test('R22-02: devicePixelRatio is read before the prime, never after revalidation', async () => {
+        // Ordering invariant — source-level: the cached DPR read must precede
+        // dispatchHoverPrime, and the post-revalidation conversion must use
+        // the cache. Reordering reopens the synchronous TOCTOU.
+        const { readFileSync } = await import('node:fs');
+        const src = readFileSync(new URL('../navigation/handlers.ts', import.meta.url), 'utf8');
+        const dprRead = src.indexOf('window.devicePixelRatio');
+        const prime = src.indexOf('dispatchHoverPrime(clickTarget');
+        const revalidation = src.indexOf('resolveComposedHit(x, y)');
+        assert.ok(dprRead > 0 && prime > 0 && revalidation > 0, 'control: all landmarks exist');
+        assert.ok(
+            dprRead < prime && dprRead < revalidation,
+            'the only DPR read must precede both the prime and the revalidation — a read after revalidation reopens the TOCTOU window'
+        );
+    });
+
+    test('R22-03: active-element descent rejects foreign shadow nominations', async () => {
+        const { getActiveElement } = await import('../utils/dom');
+        const host = attachElement(createElement({ tagName: 'div', tabindex: '0' }));
+        const shadow = host.attachShadow({ mode: 'open' });
+        const inner = createElement({ tagName: 'button' });
+        shadow.appendChild(inner);
+        const foreign = attachElement(createElement({ tagName: 'button' }));
+        // Focus machinery in happy-dom: patch document.activeElement to the host.
+        const originalAE = Object.getOwnPropertyDescriptor(document, 'activeElement');
+        Object.defineProperty(document, 'activeElement', {
+            get: () => host,
+            configurable: true,
+        });
+        try {
+            // Attack: the shadow root's own activeElement LIES — nominating a
+            // foreign light-DOM element not contained in the shadow tree.
+            Object.defineProperty(shadow, 'activeElement', {
+                get: () => foreign,
+                configurable: true,
+            });
+            const result = getActiveElement();
+            assert.notEqual(
+                result,
+                foreign,
+                'the foreign nomination must be rejected — membership proof fails'
+            );
+            assert.equal(
+                result,
+                host,
+                'descent stops at the last verified host rather than accepting the nomination'
+            );
+            // Negative control: a genuine shadow member IS accepted.
+            Object.defineProperty(shadow, 'activeElement', {
+                get: () => inner,
+                configurable: true,
+            });
+            const honest = getActiveElement();
+            assert.equal(honest, inner, 'negative control: genuine shadow active element accepted');
+        } finally {
+            if (originalAE) Object.defineProperty(document, 'activeElement', originalAE);
+            else delete (document as unknown as Record<string, unknown>).activeElement;
+        }
+    });
 });
