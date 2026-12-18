@@ -1267,6 +1267,12 @@ export function refreshFocusables(state: SpatialNavState): void {
     // paths that force this scan to re-run (open is full-refresh-classified),
     // so the cached value stays authoritative between scans. See R8-6.
     state.scanModalDialog = scanModalDialog;
+    // An authoritative scan resets the re-evaluation throttle (R20-07/R21-02):
+    // a window armed under a previous dialog must not suppress the first
+    // invalid-probe re-evaluation of the freshly cached one — the
+    // shadow-hosted-close edge where no document-observed 'open' mutation
+    // ever fires.
+    modalReevalAt.delete(state);
     for (let i = 0; i < nodes.length; i++) {
         const el = nodes[i];
         if (!el) continue;

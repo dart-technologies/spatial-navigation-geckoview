@@ -11,6 +11,7 @@ import {
     intrinsicShadowRootGet,
     intrinsicShadowHitTest,
     intrinsicDocumentHitTest,
+    intrinsicNodeContains,
 } from '../utils/intrinsic';
 
 function clamp(value: number, min: number, max: number): number {
@@ -195,6 +196,18 @@ export function resolveComposedHit(x: number, y: number): ComposedHitResolution 
 export function isHitWithinTarget(hit: Element | null, target: Element): boolean {
     if (!hit) return false;
     if (hit === target) return true;
+    // R21-01: this is a containment PROOF gating trusted clicks — an own
+    // contains=()=>true on the target validates foreign hits at face value.
+    // The intrinsic prototype method is immune to own overrides; any
+    // unavailability or throw fails CLOSED (not within target — no click).
+    const intrinsic = intrinsicNodeContains();
+    if (typeof intrinsic === 'function') {
+        try {
+            return intrinsic.call(target, hit) === true;
+        } catch {
+            return false;
+        }
+    }
     try {
         return target.contains(hit);
     } catch {

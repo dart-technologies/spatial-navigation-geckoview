@@ -30,6 +30,7 @@ type IsConnectedGet = (this: Node) => boolean;
 type ShadowRootGet = (this: Element) => ShadowRoot | null;
 type ShadowHitTest = (this: ShadowRoot, x: number, y: number) => Element | null;
 type DocumentHitTest = (this: Document, x: number, y: number) => Element | null;
+type NodeContains = (this: Node, other: Node | null) => boolean;
 
 const moduleLoadTagNameGet: TagNameGet | undefined =
     typeof Element !== 'undefined' ? captureAtLoad<TagNameGet>(Element, 'tagName') : undefined;
@@ -57,12 +58,15 @@ const moduleLoadDocumentHitTest: DocumentHitTest | undefined =
     typeof Document !== 'undefined'
         ? captureMethodAtLoad<DocumentHitTest>(Document, 'elementFromPoint')
         : undefined;
+const moduleLoadNodeContains: NodeContains | undefined =
+    typeof Node !== 'undefined' ? captureMethodAtLoad<NodeContains>(Node, 'contains') : undefined;
 
 let lazyTagNameGet: TagNameGet | null | undefined = null;
 let lazyIsConnectedGet: IsConnectedGet | null | undefined = null;
 let lazyShadowRootGet: ShadowRootGet | null | undefined = null;
 let lazyShadowHitTest: ShadowHitTest | null | undefined = null;
 let lazyDocumentHitTest: DocumentHitTest | null | undefined = null;
+let lazyNodeContains: NodeContains | null | undefined = null;
 
 /** Intrinsic tagName getter — see module comment for the capture ordering. */
 export function intrinsicTagNameGet(): TagNameGet | undefined {
@@ -133,6 +137,18 @@ export function intrinsicDocumentHitTest(): DocumentHitTest | undefined {
                 : null;
     }
     return lazyDocumentHitTest ?? undefined;
+}
+
+/** Intrinsic Node.prototype.contains — see module comment for the capture ordering. */
+export function intrinsicNodeContains(): NodeContains | undefined {
+    if (moduleLoadNodeContains) return moduleLoadNodeContains;
+    if (lazyNodeContains == null) {
+        lazyNodeContains =
+            typeof Node !== 'undefined'
+                ? (captureMethodAtLoad<NodeContains>(Node, 'contains') ?? null)
+                : null;
+    }
+    return lazyNodeContains ?? undefined;
 }
 
 /**

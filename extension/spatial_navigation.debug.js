@@ -3142,11 +3142,13 @@ body *:focus, body *:focus-visible {
     const moduleLoadDocumentHitTest = typeof Document !== 'undefined'
         ? captureMethodAtLoad(Document, 'elementFromPoint')
         : undefined;
+    const moduleLoadNodeContains = typeof Node !== 'undefined' ? captureMethodAtLoad(Node, 'contains') : undefined;
     let lazyTagNameGet = null;
     let lazyIsConnectedGet = null;
     let lazyShadowRootGet = null;
     let lazyShadowHitTest = null;
     let lazyDocumentHitTest = null;
+    let lazyNodeContains = null;
     /** Intrinsic tagName getter — see module comment for the capture ordering. */
     function intrinsicTagNameGet() {
         if (moduleLoadTagNameGet)
@@ -3218,6 +3220,18 @@ body *:focus, body *:focus-visible {
                     : null;
         }
         return lazyDocumentHitTest ?? undefined;
+    }
+    /** Intrinsic Node.prototype.contains — see module comment for the capture ordering. */
+    function intrinsicNodeContains() {
+        if (moduleLoadNodeContains)
+            return moduleLoadNodeContains;
+        if (lazyNodeContains == null) {
+            lazyNodeContains =
+                typeof Node !== 'undefined'
+                    ? (captureMethodAtLoad(Node, 'contains') ?? null)
+                    : null;
+        }
+        return lazyNodeContains ?? undefined;
     }
     /**
      * Best-effort connection check for AVAILABILITY paths (as opposed to the
@@ -5622,6 +5636,12 @@ body *:focus, body *:focus-visible {
         // paths that force this scan to re-run (open is full-refresh-classified),
         // so the cached value stays authoritative between scans. See R8-6.
         state.scanModalDialog = scanModalDialog;
+        // An authoritative scan resets the re-evaluation throttle (R20-07/R21-02):
+        // a window armed under a previous dialog must not suppress the first
+        // invalid-probe re-evaluation of the freshly cached one — the
+        // shadow-hosted-close edge where no document-observed 'open' mutation
+        // ever fires.
+        modalReevalAt.delete(state);
         for (let i = 0; i < nodes.length; i++) {
             const el = nodes[i];
             if (!el)
@@ -6043,7 +6063,7 @@ body *:focus, body *:focus-visible {
             const now = Date.now();
             if (now - (suppressedWarningAt.get(state) || 0) >= SUPPRESSED_WARNING_MIN_INTERVAL_MS) {
                 suppressedWarningAt.set(state, now);
-                log$b.warn(`scheduleOverlayUpdate: SKIPPED — overlaySuppressed=true target=${target ? target.tagName.toLowerCase() : '(null)'}`);
+                log$b.warn(`scheduleOverlayUpdate: SKIPPED — overlaySuppressed=true target=${safeTagName(target)}`);
             }
             // Ensure no pending overlay update re-shows the overlay after an exit.
             if (state.updateTimer) {
@@ -7777,6 +7797,19 @@ body *:focus, body *:focus-visible {
             return false;
         if (hit === target)
             return true;
+        // R21-01: this is a containment PROOF gating trusted clicks — an own
+        // contains=()=>true on the target validates foreign hits at face value.
+        // The intrinsic prototype method is immune to own overrides; any
+        // unavailability or throw fails CLOSED (not within target — no click).
+        const intrinsic = intrinsicNodeContains();
+        if (typeof intrinsic === 'function') {
+            try {
+                return intrinsic.call(target, hit) === true;
+            }
+            catch {
+                return false;
+            }
+        }
         try {
             return target.contains(hit);
         }
@@ -7970,9 +8003,16 @@ body *:focus, body *:focus-visible {
     function findAssociatedSubmenu(toggle, budget, hint) {
         const ariaControls = safeGetAttr(toggle, 'aria-controls');
         if (ariaControls) {
-            const controlled = document.getElementById(ariaControls);
-            if (controlled && controlled.nodeType === 1)
-                return controlled;
+            // nodeType participates in the overridable surface (R21-04) — a
+            // throwing read here escaped the activation path.
+            try {
+                const controlled = document.getElementById(ariaControls);
+                if (controlled && controlled.nodeType === 1)
+                    return controlled;
+            }
+            catch {
+                // degrade to the sibling/child search below
+            }
         }
         // Submenu identity rarely changes across the three detection passes of a
         // single activation (initial, post-hover-exit, deferred fallback) — only
@@ -8128,7 +8168,16 @@ body *:focus, body *:focus-visible {
         let fallback = null;
         for (const point of points) {
             const clamped = clampToViewport(point.x, point.y);
-            const hit = document.elementFromPoint(clamped.x, clamped.y);
+            // Fail-soft hit-tests (R21-04): a throwing elementFromPoint degrades
+            // the point to a null hit (non-interactive, excludable) rather than
+            // escaping the activation path.
+            let hit = null;
+            try {
+                hit = document.elementFromPoint(clamped.x, clamped.y);
+            }
+            catch {
+                hit = null;
+            }
             if (isWithinAny(hit, exclusions))
                 continue;
             const candidate = { x: clamped.x, y: clamped.y, label: point.label, hit };
@@ -8141,11 +8190,18 @@ body *:focus, body *:focus-visible {
         if (fallback)
             return fallback;
         const center = clampToViewport(toggleRect.left + toggleRect.width / 2, toggleRect.top + toggleRect.height / 2);
+        let centerHit = null;
+        try {
+            centerHit = document.elementFromPoint(center.x, center.y);
+        }
+        catch {
+            centerHit = null;
+        }
         return {
             x: center.x,
             y: center.y,
             label: 'toggle-center',
-            hit: document.elementFromPoint(center.x, center.y),
+            hit: centerHit,
         };
     }
     function dispatchHoverExit(target, clientX, clientY) {
@@ -8184,9 +8240,27 @@ body *:focus, body *:focus-visible {
         if (!menuState.isOpen)
             return false;
         const closeHandlerId = handlerId;
-        const parent = actionElement.parentElement;
+        // Fail-soft structural resolution (R21-04): a throwing parentElement or
+        // closest degrades to the action element itself as container rather than
+        // escaping the whole Enter/Space activation — including the untrusted
+        // JS-click fallback the escalation exists to preserve.
+        let parent = null;
+        let closestFolder = null;
+        try {
+            parent = actionElement.parentElement;
+        }
+        catch {
+            parent = null;
+        }
+        try {
+            closestFolder = (actionElement.closest?.('.folder-parent') ||
+                null);
+        }
+        catch {
+            closestFolder = null;
+        }
         const parentContainer = parent && parent !== document.body && parent !== document.documentElement ? parent : null;
-        const menuContainer = actionElement.closest?.('.folder-parent') || parentContainer || actionElement;
+        const menuContainer = closestFolder || parentContainer || actionElement;
         const navRoot = findNavigationRoot(actionElement, searchBudget);
         const exclusions = [menuContainer, menuState.submenu, actionElement, navRoot].filter(Boolean);
         // Safe rect reads (R17-05): throwing own getters here escaped the close
@@ -8719,7 +8793,21 @@ body *:focus, body *:focus-visible {
         // lost. The zero-rect degradation flows into the untestable-click path.
         const actionRect = safeGetBoundingClientRect(actionElement);
         const actionCenter = clampToViewport(actionRect.left + actionRect.width / 2, actionRect.top + actionRect.height / 2);
-        const initialHit = document.elementFromPoint(actionCenter.x, actionCenter.y) || actionElement;
+        // Routed through the intrinsic hit-test (R21-01): an own fake
+        // elementFromPoint on document could substitute a benign in-target hit for
+        // the real occluding/frame one at the very entry of the proof.
+        let initialHitRaw = null;
+        const docHitTest = intrinsicDocumentHitTest();
+        try {
+            initialHitRaw =
+                typeof docHitTest === 'function'
+                    ? docHitTest.call(document, actionCenter.x, actionCenter.y)
+                    : document.elementFromPoint(actionCenter.x, actionCenter.y);
+        }
+        catch {
+            initialHitRaw = null;
+        }
+        const initialHit = initialHitRaw || actionElement;
         // If the center hit-test is an occluder rather than the focused target or
         // one of its descendants, do not click the occluder. The activation target
         // remains the element the user actually focused; trusted native injection
@@ -8793,12 +8881,16 @@ body *:focus, body *:focus-visible {
             // content keeps nothing meaningful — so both must be stable, and the
             // composed chain must still be verifiably frame-free.
             const reverified = resolveComposedHit(x, y);
+            // Containment re-proof (R21-01): identity stability alone never
+            // re-proves the hit is actually INSIDE the vetted target — the
+            // intrinsic containment check closes the substitution window.
             primeRevalidated =
                 reverified.deepest !== null &&
                     reverified.deepest === picked.hit &&
                     reverified.outer === picked.outerHit &&
                     reverified.fullyResolved &&
-                    !reverified.frameLikeInChain;
+                    !reverified.frameLikeInChain &&
+                    isHitWithinTarget(reverified.outer, clickTarget);
             if (!primeRevalidated) {
                 log$6.warn('native click suppressed: target moved during hover/focus prime; using untrusted JS click');
             }

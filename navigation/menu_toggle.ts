@@ -152,8 +152,14 @@ function findAssociatedSubmenu(
 ): HTMLElement | null {
     const ariaControls = safeGetAttr(toggle, 'aria-controls');
     if (ariaControls) {
-        const controlled = document.getElementById(ariaControls);
-        if (controlled && controlled.nodeType === 1) return controlled;
+        // nodeType participates in the overridable surface (R21-04) — a
+        // throwing read here escaped the activation path.
+        try {
+            const controlled = document.getElementById(ariaControls);
+            if (controlled && controlled.nodeType === 1) return controlled;
+        } catch {
+            // degrade to the sibling/child search below
+        }
     }
 
     // Submenu identity rarely changes across the three detection passes of a
@@ -320,7 +326,15 @@ function pickOutsidePoint(options: {
 
     for (const point of points) {
         const clamped = clampToViewport(point.x, point.y);
-        const hit = document.elementFromPoint(clamped.x, clamped.y);
+        // Fail-soft hit-tests (R21-04): a throwing elementFromPoint degrades
+        // the point to a null hit (non-interactive, excludable) rather than
+        // escaping the activation path.
+        let hit: Element | null = null;
+        try {
+            hit = document.elementFromPoint(clamped.x, clamped.y);
+        } catch {
+            hit = null;
+        }
         if (isWithinAny(hit, exclusions)) continue;
 
         const candidate = { x: clamped.x, y: clamped.y, label: point.label, hit };
@@ -336,11 +350,17 @@ function pickOutsidePoint(options: {
         toggleRect.left + toggleRect.width / 2,
         toggleRect.top + toggleRect.height / 2
     );
+    let centerHit: Element | null = null;
+    try {
+        centerHit = document.elementFromPoint(center.x, center.y);
+    } catch {
+        centerHit = null;
+    }
     return {
         x: center.x,
         y: center.y,
         label: 'toggle-center',
-        hit: document.elementFromPoint(center.x, center.y),
+        hit: centerHit,
     };
 }
 
@@ -390,11 +410,26 @@ export function tryCloseOpenMenuToggle(options: {
     if (!menuState.isOpen) return false;
 
     const closeHandlerId = handlerId;
-    const parent = (actionElement as HTMLElement).parentElement;
+    // Fail-soft structural resolution (R21-04): a throwing parentElement or
+    // closest degrades to the action element itself as container rather than
+    // escaping the whole Enter/Space activation — including the untrusted
+    // JS-click fallback the escalation exists to preserve.
+    let parent: HTMLElement | null = null;
+    let closestFolder: HTMLElement | null = null;
+    try {
+        parent = (actionElement as HTMLElement).parentElement;
+    } catch {
+        parent = null;
+    }
+    try {
+        closestFolder = ((actionElement as HTMLElement).closest?.('.folder-parent') ||
+            null) as HTMLElement | null;
+    } catch {
+        closestFolder = null;
+    }
     const parentContainer =
         parent && parent !== document.body && parent !== document.documentElement ? parent : null;
-    const menuContainer =
-        (actionElement as HTMLElement).closest?.('.folder-parent') || parentContainer || actionElement;
+    const menuContainer = closestFolder || parentContainer || actionElement;
 
     const navRoot = findNavigationRoot(actionElement, searchBudget);
     const exclusions = [menuContainer, menuState.submenu, actionElement, navRoot].filter(

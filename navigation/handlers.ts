@@ -37,6 +37,7 @@ import {
     pickClickPoint,
     resolveComposedHit,
 } from './click_utils';
+import { intrinsicDocumentHitTest } from '../utils/intrinsic';
 import { walkComposedElementsBounded } from '../utils/dom-walk';
 import { isMenuToggleElement, tryCloseOpenMenuToggle } from './menu_toggle';
 import type { BrowserRuntime } from '../globals';
@@ -479,7 +480,20 @@ function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handl
         actionRect.left + actionRect.width / 2,
         actionRect.top + actionRect.height / 2
     );
-    const initialHit = document.elementFromPoint(actionCenter.x, actionCenter.y) || actionElement;
+    // Routed through the intrinsic hit-test (R21-01): an own fake
+    // elementFromPoint on document could substitute a benign in-target hit for
+    // the real occluding/frame one at the very entry of the proof.
+    let initialHitRaw: Element | null = null;
+    const docHitTest = intrinsicDocumentHitTest();
+    try {
+        initialHitRaw =
+            typeof docHitTest === 'function'
+                ? docHitTest.call(document, actionCenter.x, actionCenter.y)
+                : document.elementFromPoint(actionCenter.x, actionCenter.y);
+    } catch {
+        initialHitRaw = null;
+    }
+    const initialHit = initialHitRaw || actionElement;
     // If the center hit-test is an occluder rather than the focused target or
     // one of its descendants, do not click the occluder. The activation target
     // remains the element the user actually focused; trusted native injection
@@ -561,12 +575,16 @@ function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handl
         // content keeps nothing meaningful — so both must be stable, and the
         // composed chain must still be verifiably frame-free.
         const reverified = resolveComposedHit(x, y);
+        // Containment re-proof (R21-01): identity stability alone never
+        // re-proves the hit is actually INSIDE the vetted target — the
+        // intrinsic containment check closes the substitution window.
         primeRevalidated =
             reverified.deepest !== null &&
             reverified.deepest === picked.hit &&
             reverified.outer === picked.outerHit &&
             reverified.fullyResolved &&
-            !reverified.frameLikeInChain;
+            !reverified.frameLikeInChain &&
+            isHitWithinTarget(reverified.outer, clickTarget);
         if (!primeRevalidated) {
             log.warn(
                 'native click suppressed: target moved during hover/focus prime; using untrusted JS click'

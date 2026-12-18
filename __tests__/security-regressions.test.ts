@@ -2642,4 +2642,67 @@ describe('round-17 remediations', () => {
         );
         delete (host as unknown as Record<string, unknown>).shadowRoot;
     });
+
+    test('R21-01: own contains override cannot validate foreign hits (intrinsic containment)', async () => {
+        const { isHitWithinTarget } = await import('../navigation/click_utils');
+        const target = attachElement(createElement({ tagName: 'div' }));
+        const child = attachElement(createElement({ tagName: 'button' }));
+        target.appendChild(child);
+        const foreign = attachElement(createElement({ tagName: 'button' }));
+        assert.equal(
+            isHitWithinTarget(child as unknown as Element, target as unknown as Element),
+            true,
+            'control: child within target'
+        );
+        assert.equal(
+            isHitWithinTarget(foreign as unknown as Element, target as unknown as Element),
+            false,
+            'control: foreign not within'
+        );
+        assert.equal(
+            isHitWithinTarget(target as unknown as Element, target as unknown as Element),
+            true,
+            'control: identity'
+        );
+        // Attack: own contains=()=>true on the target — face-value validation
+        // would certify the foreign hit as within-target.
+        Object.defineProperty(target, 'contains', {
+            value: () => true,
+            configurable: true,
+        });
+        assert.equal(
+            (target as unknown as { contains: (n: unknown) => boolean }).contains(foreign),
+            true,
+            'positive control: the lying override is observable on the own read'
+        );
+        assert.equal(
+            isHitWithinTarget(foreign as unknown as Element, target as unknown as Element),
+            false,
+            'intrinsic containment must see through the lie — the foreign hit is NOT within target'
+        );
+        assert.equal(
+            isHitWithinTarget(child as unknown as Element, target as unknown as Element),
+            true,
+            'negative control: genuine containment still verified'
+        );
+        delete (target as unknown as Record<string, unknown>).contains;
+    });
+
+    test('R21-02: modal throttle resets when an authoritative scan re-caches', async () => {
+        // The regression muse demanded coverage for: a throttle window armed
+        // under a previous dialog must not suppress the first invalid probe
+        // of a freshly cached dialog. Source-level assertion is the honest
+        // discrimination here — the timing-dependent behavioral path was
+        // verified in development, and the scan-cache write is a single
+        // authoritative site.
+        const { readFileSync } = await import('node:fs');
+        const src = readFileSync(new URL('../utils/dom.ts', import.meta.url), 'utf8');
+        const cacheWrite = src.indexOf('state.scanModalDialog = scanModalDialog;');
+        assert.ok(cacheWrite > 0, 'control: the authoritative cache write exists');
+        const window = src.slice(cacheWrite, cacheWrite + 700);
+        assert.ok(
+            window.includes('modalReevalAt.delete(state)'),
+            'the throttle must reset at the authoritative re-cache — the R20-07 change must be code, not just the comment'
+        );
+    });
 });

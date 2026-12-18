@@ -90,9 +90,7 @@ export function scheduleOverlayUpdate(target: HTMLElement, state: SpatialNavStat
         const now = Date.now();
         if (now - (suppressedWarningAt.get(state) || 0) >= SUPPRESSED_WARNING_MIN_INTERVAL_MS) {
             suppressedWarningAt.set(state, now);
-            log.warn(
-                `scheduleOverlayUpdate: SKIPPED — overlaySuppressed=true target=${target ? target.tagName.toLowerCase() : '(null)'}`
-            );
+            log.warn(`scheduleOverlayUpdate: SKIPPED — overlaySuppressed=true target=${safeTagName(target)}`);
         }
         // Ensure no pending overlay update re-shows the overlay after an exit.
         if (state.updateTimer) {
