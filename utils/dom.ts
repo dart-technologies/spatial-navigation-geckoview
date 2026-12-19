@@ -1111,7 +1111,7 @@ function createGroupMembershipResolver(): (element: Element) => HTMLElement | nu
         let current: Element | null = element;
         let resolved: HTMLElement | null = null;
         let depth = 0;
-        while (current && current !== document.body && depth < MAX_CHAIN_ANCESTORS) {
+        while (current && depth < MAX_CHAIN_ANCESTORS) {
             if (current !== element) {
                 const hit = cache.get(current);
                 if (hit !== undefined || cache.has(current)) {
@@ -1126,6 +1126,13 @@ function createGroupMembershipResolver(): (element: Element) => HTMLElement | nu
                 resolved = current as HTMLElement;
                 break;
             }
+            // <body> is inspected BEFORE the walk stops — a page-level group
+            // declared on body is a legitimate container (the scan visits body
+            // like any other element and registers it), so terminating the
+            // climb at body without checking it orphaned the body's own group.
+            // Nothing above body is inspected: html/document-level groups are
+            // outside the contract, matching findFocusGroupContainer.
+            if (current === document.body) break;
             chain.push(current);
             current = getShadowAwareParent(current);
             depth++;
@@ -1517,6 +1524,14 @@ export function refreshFocusables(state: SpatialNavState): void {
     // shadow-hosted-close edge where no document-observed 'open' mutation
     // ever fires.
     modalReevalAt.delete(state);
+    // Chain-registration completion set: an element enters once its inclusive
+    // upward group-container chain has been registered, so each ancestor
+    // segment is walked at most once per scan regardless of how many
+    // candidates share it.
+    // Same 256-ancestor bound as the membership resolver and incremental
+    // insertion path — one ancestry definition, one bound, everywhere.
+    const MAX_GROUP_CHAIN_ANCESTORS = 256;
+    const chainCompleted = new Set<Element>();
     for (let i = 0; i < nodes.length; i++) {
         const el = nodes[i];
         if (!el) continue;
@@ -1550,6 +1565,32 @@ export function refreshFocusables(state: SpatialNavState): void {
             const groupContainer = membershipResolver ? membershipResolver(el) : null;
             if (groupContainer) {
                 discoverFocusGroup(groupContainer)?.addMember(entry);
+                // Enclosing-chain registration: the resolver can discover a
+                // shadow-internal container through slot-aware ancestry even
+                // when shadow scanning is off — the scan never visited that
+                // container or the intermediate ones above it. Hierarchy
+                // linking is dotted-id based, so a missing intermediate (e.g.
+                // menu.section between menu.section.items and menu) silently
+                // disconnects the member from outer containment rules. Walk
+                // the container's slot-aware ancestry and register every
+                // group container up to the scan boundary. Registration is
+                // idempotent and each segment is walked once per scan via
+                // chainCompleted — a completed ancestor implies its whole
+                // inclusive upward chain is already registered, so the walk
+                // stops there. This registers CONTAINERS only: no shadow
+                // focusable becomes eligible in light-scan mode.
+                let chainNode: Element | null = groupContainer;
+                let chainDepth = 0;
+                while (chainNode && chainDepth < MAX_GROUP_CHAIN_ANCESTORS) {
+                    if (chainCompleted.has(chainNode)) break;
+                    chainCompleted.add(chainNode);
+                    if (chainNode !== groupContainer && chainNode.hasAttribute('data-focus-group')) {
+                        discoverFocusGroup(chainNode as HTMLElement);
+                    }
+                    if (chainNode === document.body) break;
+                    chainNode = getShadowAwareParent(chainNode);
+                    chainDepth++;
+                }
             }
         } catch {
             // ungrouped membership is the fail-safe for a throwing container

@@ -30,6 +30,7 @@ import {
 } from './helpers/dom_env';
 import { handleKeyDown, attachHandlers } from '../navigation/handlers';
 import { refreshFocusables } from '../utils/dom';
+import { moveInDirection } from '../navigation/movement';
 
 describe('trusted-click-deterministic-toctou', () => {
     beforeEach(() => setupDomEnv());
@@ -4069,5 +4070,127 @@ describe('round-25 remediations', () => {
         } finally {
             delete (globalThis as unknown as { __spatialTestNowHook?: unknown }).__spatialTestNowHook;
         }
+    });
+});
+
+describe('focus-group scan coherence — body groups and chain registration', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => teardownDomEnv());
+
+    test('body-level focus group assigns membership and suppresses page-edge exit', () => {
+        // The membership walk terminated AT document.body without inspecting
+        // it: a page-level group on <body> was registered by the scan yet no
+        // member ever resolved to it, so boundary=contain silently dropped at
+        // the page edge. The walk must inspect body before stopping — and the
+        // incremental path must use the identical termination.
+        document.body.setAttribute('data-focus-group', 'page;boundary=contain');
+        const first = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { x: 10, y: 10, width: 80, height: 30 } })
+        );
+        const rightmost = attachElement(
+            createElement({
+                tagName: 'button',
+                tabindex: '0',
+                rect: { x: 200, y: 10, width: 80, height: 30 },
+            })
+        );
+
+        const state = createTestState([], {});
+        refreshFocusables(state);
+        const entryOf = (el: HTMLElement) => state.focusables.find((e) => e.element === el);
+        assert.equal(entryOf(first)?.groupId, 'page', 'direct body children join the body-level group');
+        assert.equal(entryOf(rightmost)?.groupId, 'page');
+        assert.ok(state.focusGroups['page'], 'the body group is registered');
+
+        // Navigation level: pressing Right on the rightmost member must NOT
+        // take the focus-exit path — containment suppresses it at the edge.
+        setActiveElement(rightmost);
+        const exits: string[] = [];
+        const origDispatch = document.dispatchEvent.bind(document);
+        document.dispatchEvent = (e: Event) => {
+            exits.push(e.type);
+            return origDispatch(e);
+        };
+        const moved = moveInDirection({ axis: 'x', sign: 1, name: 'right' }, null, state, {
+            notifyOnBoundary: true,
+        });
+        assert.equal(moved, false, 'nothing inside the page group lies further right');
+        assert.ok(
+            !exits.includes('spatialNavigationExit'),
+            'boundary=contain on the body group suppresses the page-edge exit'
+        );
+    });
+
+    test('slotted member of a nested shadow group links the full dotted chain in light-scan mode', () => {
+        // With shadow scanning off, the scan never visits shadow-internal
+        // containers — but slot-aware membership can resolve a slotted button
+        // into the deepest one. Hierarchy linking is dotted-id based, so a
+        // missing intermediate group disconnects the member from outer
+        // containment. The scan must register the enclosing chain it discovers
+        // through slot-aware ancestry — containers only, never shadow
+        // focusables.
+        const menu = attachElement(
+            createElement({
+                tagName: 'div',
+                attrs: { 'data-focus-group': 'menu;boundary=contain' },
+                rect: { x: 0, y: 0, width: 500, height: 200 },
+            })
+        );
+        const host = document.createElement('x-chain-host');
+        menu.appendChild(host);
+        const shadow = host.attachShadow({ mode: 'open' });
+        const section = document.createElement('div');
+        section.setAttribute('data-focus-group', 'menu.section');
+        const items = document.createElement('div');
+        items.setAttribute('data-focus-group', 'menu.section.items');
+        const slot = document.createElement('slot');
+        items.appendChild(slot);
+        section.appendChild(items);
+        shadow.appendChild(section);
+
+        const slottedBtn = createElement({
+            tagName: 'button',
+            tabindex: '0',
+            rect: { x: 10, y: 10, width: 80, height: 30 },
+        });
+        host.appendChild(slottedBtn);
+        const outsideBtn = attachElement(
+            createElement({
+                tagName: 'button',
+                tabindex: '0',
+                rect: { x: 300, y: 10, width: 80, height: 30 },
+            })
+        );
+
+        const state = createTestState([], {}, { traverseShadowDom: false });
+        refreshFocusables(state);
+        const entryOf = (el: HTMLElement) => state.focusables.find((e) => e.element === el);
+
+        assert.equal(
+            entryOf(slottedBtn)?.groupId,
+            'menu.section.items',
+            'the slotted button resolves to its nearest shadow group even in light-scan mode'
+        );
+        assert.ok(
+            state.focusGroups['menu.section'],
+            'the intermediate group is registered through chain discovery — the scan never visited it'
+        );
+        assert.ok(state.focusGroups['menu'], 'control: the light-DOM group registered normally');
+        assert.equal(
+            state.focusGroups['menu.section.items']?.parent?.id,
+            'menu.section',
+            'hierarchy links the deepest group to the intermediate'
+        );
+        assert.equal(
+            state.focusGroups['menu.section']?.parent?.id,
+            'menu',
+            'hierarchy links the intermediate to the light-DOM outer group'
+        );
+        assert.equal(
+            state.focusGroups['menu.section.items']?.getEffectiveOptions().boundary,
+            'contain',
+            'containment reaches the slotted member through inherited options'
+        );
+        assert.ok(!entryOf(outsideBtn)?.groupId, 'control: the genuinely-outside button stays ungrouped');
     });
 });

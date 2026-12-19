@@ -613,10 +613,15 @@ export function parseFocusGroupAttribute(attrValue: string | null): ParsedFocusG
 export function findFocusGroupContainer(element: HTMLElement): HTMLElement | null {
     let current: Element | null = element;
     const MAX_ANCESTORS = 256;
-    for (let depth = 0; current && current !== document.body && depth < MAX_ANCESTORS; depth++) {
+    for (let depth = 0; current && depth < MAX_ANCESTORS; depth++) {
         if (current.hasAttribute('data-focus-group')) {
             return current as HTMLElement;
         }
+        // body is checked BEFORE the climb stops — a page-level group declared
+        // on body is a legitimate container. Nothing above body participates.
+        // This termination must match the full-scan membership resolver
+        // exactly: one ancestry definition, one bound, everywhere.
+        if (current === document.body) break;
         current = getShadowAwareParent(current);
     }
     return null;
