@@ -2231,6 +2231,30 @@ var SpatialNavigation = (function (exports) {
         return null;
     }
     /**
+     * Slot-aware flat-tree variant of `closest()` for a single selector.
+     *
+     * Native `closest()` walks DOM-tree parentage only — an element rendering
+     * inside a matching container through slot assignment (light-DOM child of a
+     * host, distributed into the container's shadow tree) never matches, even
+     * though its RENDERING ancestry includes the container. Membership proofs
+     * that gate behavior — focus-trap detection being the load-bearing one —
+     * must measure the same flat tree the platform renders: a slotted member of
+     * a dialog trap is inside the trap by every user-visible measure, and
+     * treating it as outside silently drops trap semantics exactly where they
+     * apply. Matching uses the intrinsic-matches security invocation per hop;
+     * unreadable or unverifiable hops end the walk (fail closed — treated as
+     * no match), consistent with every other containment consumer on this walk.
+     */
+    function closestShadowAware(element, selector, maxAncestors = 128) {
+        let current = element;
+        for (let depth = 0; current && depth < maxAncestors; depth++) {
+            if (intrinsicMatches(current, selector) === true)
+                return current;
+            current = getShadowAwareParent(current);
+        }
+        return null;
+    }
+    /**
      * Shadow-inclusive containment check with a bounded ancestry walk.
      *
      * Native `contains()` is light-DOM-only: a container does not report nodes in
@@ -5746,6 +5770,15 @@ body *:focus, body *:focus-visible {
                 break;
             // Membership proof: the nominated element must belong to this shadow
             // tree — a lying activeElement nomination outside it is rejected.
+            // DOM-tree contains is CORRECT here — verified platform truth, not an
+            // oversight: a shadow root's activeElement nomination is always
+            // shadow-tree-internal by construction. Slotted light-DOM content is
+            // never nominated (WHATWG html#4837 — rniwa: "activeElement wouldn't
+            // point to a slot even if the element inside the slot had focus";
+            // empirically verified in Chromium 2026-12: document.activeElement IS
+            // the slotted element itself, shadow.activeElement is null). Do not
+            // "fix" this to flat-tree — there is no scenario it would serve, and
+            // strict tree membership is the strictest correct forgery proof.
             // Intrinsic contains (R23-03): in fallback embeddings where the
             // nomination itself came from an own read, an own contains=()=>true
             // would let the attacker verify their own forgery. Unverifiable
@@ -8062,7 +8095,11 @@ body *:focus, body *:focus-visible {
             'button[class*="close" i], .close-button, [data-testid*="close" i]';
         for (const selector of trapSelectors) {
             try {
-                const trap = element.closest(selector);
+                // Flat-tree membership proof (slot coherence): a member rendering
+                // inside the trap through slot assignment is inside it by every
+                // user-visible measure — DOM-tree closest() silently drops trap
+                // semantics for exactly the compositional dialogs that need them.
+                const trap = closestShadowAware(element, selector);
                 if (trap) {
                     // Find escape mechanism — budget-bounded rather than raw
                     // querySelector over the trap's whole subtree.
@@ -8869,19 +8906,20 @@ body *:focus, body *:focus-visible {
             return true;
         // R21-01: this is a containment PROOF gating trusted clicks — an own
         // contains=()=>true on the target validates foreign hits at face value.
-        // The intrinsic prototype method is immune to own overrides; any
-        // unavailability or throw fails CLOSED (not within target — no click).
-        const intrinsic = intrinsicNodeContains();
-        if (typeof intrinsic === 'function') {
-            try {
-                return intrinsic.call(target, hit) === true;
-            }
-            catch {
-                return false;
-            }
-        }
+        // Slot-aware flat-tree containment: hit-testing is a RENDERED-position
+        // concept, and rendered ancestry is the flat tree — a hit slotted into the
+        // target's shadow tree genuinely renders inside it, and the DOM-tree proof
+        // wrongly suppressed legitimate activation in compositional components
+        // (the same coherence class as the slotted modal/focus-group findings).
+        // The broadening grants no attacker power: flat-tree membership means the
+        // hit visibly renders inside the target, and a same-origin page could
+        // already arrange any visual overlap it wanted (SECURITY.md) — what this
+        // proof continues to refuse is hits whose RENDERING is outside. Every hop
+        // is intrinsic-verified through getShadowAwareParent; an unreadable or
+        // over-deep chain fails CLOSED (not within target — no click), exactly as
+        // the intrinsic-contains proof did before.
         try {
-            return target.contains(hit);
+            return containsShadowAware(target, hit);
         }
         catch {
             return false;

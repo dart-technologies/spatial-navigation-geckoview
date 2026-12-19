@@ -21,7 +21,7 @@ import { clearOverlaySuppression, suppressOverlay } from '../utils/focus-helpers
 import { intrinsicNow } from '../utils/intrinsic';
 import { createLogger, DEBUG, debugLog, infoLog, warnThrottled } from '../utils/logger';
 import { isCurrentInstall } from '../utils/installation';
-import { containsShadowAware, walkElementsBounded } from '../utils/dom-walk';
+import { containsShadowAware, walkElementsBounded, closestShadowAware } from '../utils/dom-walk';
 import { markInternalAttributeMutation } from '../utils/observer';
 import type {
     SpatialNavState,
@@ -79,7 +79,11 @@ export function detectFocusTrap(element: Element, config: Partial<SpatialNavConf
 
     for (const selector of trapSelectors) {
         try {
-            const trap = element.closest(selector);
+            // Flat-tree membership proof (slot coherence): a member rendering
+            // inside the trap through slot assignment is inside it by every
+            // user-visible measure — DOM-tree closest() silently drops trap
+            // semantics for exactly the compositional dialogs that need them.
+            const trap = closestShadowAware(element, selector);
             if (trap) {
                 // Find escape mechanism — budget-bounded rather than raw
                 // querySelector over the trap's whole subtree.

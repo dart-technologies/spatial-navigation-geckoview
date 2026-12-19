@@ -18,6 +18,7 @@ import {
     intrinsicGetRootNode,
     intrinsicChildNodesGet,
     intrinsicAssignedSlotGet,
+    intrinsicMatches,
 } from './intrinsic';
 
 const log = createLogger('DOM');
@@ -310,6 +311,30 @@ export function getShadowAwareParent(element: Element): Element | null {
         }
     } catch {
         // Detached/mock nodes may not support getRootNode.
+    }
+    return null;
+}
+
+/**
+ * Slot-aware flat-tree variant of `closest()` for a single selector.
+ *
+ * Native `closest()` walks DOM-tree parentage only — an element rendering
+ * inside a matching container through slot assignment (light-DOM child of a
+ * host, distributed into the container's shadow tree) never matches, even
+ * though its RENDERING ancestry includes the container. Membership proofs
+ * that gate behavior — focus-trap detection being the load-bearing one —
+ * must measure the same flat tree the platform renders: a slotted member of
+ * a dialog trap is inside the trap by every user-visible measure, and
+ * treating it as outside silently drops trap semantics exactly where they
+ * apply. Matching uses the intrinsic-matches security invocation per hop;
+ * unreadable or unverifiable hops end the walk (fail closed — treated as
+ * no match), consistent with every other containment consumer on this walk.
+ */
+export function closestShadowAware(element: Element, selector: string, maxAncestors = 128): Element | null {
+    let current: Element | null = element;
+    for (let depth = 0; current && depth < maxAncestors; depth++) {
+        if (intrinsicMatches(current, selector) === true) return current;
+        current = getShadowAwareParent(current);
     }
     return null;
 }

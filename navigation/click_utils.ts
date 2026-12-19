@@ -26,6 +26,7 @@ export function clampToViewport(x: number, y: number): { x: number; y: number } 
         y: clamp(y, 0, maxY),
     };
 }
+import { containsShadowAware } from '../utils/dom-walk';
 
 /**
  * Elements whose rendered area is a window into a DIFFERENT browsing context
@@ -204,18 +205,20 @@ export function isHitWithinTarget(hit: Element | null, target: Element): boolean
     if (hit === target) return true;
     // R21-01: this is a containment PROOF gating trusted clicks — an own
     // contains=()=>true on the target validates foreign hits at face value.
-    // The intrinsic prototype method is immune to own overrides; any
-    // unavailability or throw fails CLOSED (not within target — no click).
-    const intrinsic = intrinsicNodeContains();
-    if (typeof intrinsic === 'function') {
-        try {
-            return intrinsic.call(target, hit) === true;
-        } catch {
-            return false;
-        }
-    }
+    // Slot-aware flat-tree containment: hit-testing is a RENDERED-position
+    // concept, and rendered ancestry is the flat tree — a hit slotted into the
+    // target's shadow tree genuinely renders inside it, and the DOM-tree proof
+    // wrongly suppressed legitimate activation in compositional components
+    // (the same coherence class as the slotted modal/focus-group findings).
+    // The broadening grants no attacker power: flat-tree membership means the
+    // hit visibly renders inside the target, and a same-origin page could
+    // already arrange any visual overlap it wanted (SECURITY.md) — what this
+    // proof continues to refuse is hits whose RENDERING is outside. Every hop
+    // is intrinsic-verified through getShadowAwareParent; an unreadable or
+    // over-deep chain fails CLOSED (not within target — no click), exactly as
+    // the intrinsic-contains proof did before.
     try {
-        return target.contains(hit);
+        return containsShadowAware(target, hit);
     } catch {
         return false;
     }

@@ -870,6 +870,16 @@ describe('menu-submenu-detection-aggregate-walk-dos (round 4)', () => {
             Element.prototype.matches = origMatches;
         }
 
+        // Positive control: the measurement channel is live — inspections are
+        // counted through happy-dom's internal selector dispatch, which is an
+        // incidental harness property; if a harness upgrade ever reroutes it,
+        // the count silently drops to zero and the upper bound passes
+        // vacuously. The floor proves the interception actually observed the
+        // walk it bounds.
+        assert.ok(
+            inspections > 100,
+            `positive control: the interception must observe real scan activity (got ${inspections})`
+        );
         assert.ok(
             inspections < 6000,
             `one activation must stay in the low thousands of inspections; got ${inspections}`
@@ -1100,6 +1110,13 @@ describe('focus-trap-close-search-unbounded-walk (round 5)', () => {
             Element.prototype.matches = origMatches;
         }
 
+        // Positive control — same rationale as the menu-walk bound: the count
+        // rides happy-dom's internal selector dispatch; a zero count must
+        // FAIL the test rather than vacuously pass it.
+        assert.ok(
+            inspections > 100,
+            `positive control: the interception must observe real scan activity (got ${inspections})`
+        );
         assert.ok(
             inspections < 6000,
             `trap close search must be budget-bounded; got ${inspections} inspections`
@@ -4070,6 +4087,86 @@ describe('round-25 remediations', () => {
         } finally {
             delete (globalThis as unknown as { __spatialTestNowHook?: unknown }).__spatialTestNowHook;
         }
+    });
+});
+
+describe('flat-tree coherence — traps, click containment, shadow focus (pre-merge audit)', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => teardownDomEnv());
+
+    test('slotted member of a focus trap is detected as trapped', async () => {
+        // Trap detection walked DOM-tree closest(): a light-DOM button
+        // rendering inside a role=dialog container through a slot was outside
+        // the trap by measurement yet inside by every user-visible measure —
+        // the same coherence class as the slotted focus-group finding.
+        const { detectFocusTrap } = await import('../navigation/movement');
+        const host = attachElement(
+            createElement({ tagName: 'div', rect: { x: 0, y: 0, width: 400, height: 300 } })
+        );
+        const shadow = host.attachShadow({ mode: 'open' });
+        const dialog = document.createElement('div');
+        dialog.setAttribute('role', 'dialog');
+        const slot = document.createElement('slot');
+        dialog.appendChild(slot);
+        shadow.appendChild(dialog);
+        const slottedBtn = createElement({
+            tagName: 'button',
+            tabindex: '0',
+            rect: { x: 20, y: 20, width: 80, height: 30 },
+        });
+        host.appendChild(slottedBtn);
+
+        const trap = detectFocusTrap(
+            slottedBtn as unknown as HTMLElement,
+            { focusTrapDetection: true } as never
+        );
+        assert.ok(trap, 'the slotted member renders inside the dialog — trap semantics must apply');
+        assert.equal(trap?.trap, dialog, 'the detected trap is the shadow dialog container');
+    });
+
+    test('hit slotted into the trusted-click target passes the containment proof', async () => {
+        // isHitWithinTarget used DOM-tree contains(): a hit slotted into the
+        // validated target genuinely renders inside it, yet the proof
+        // suppressed legitimate activation in compositional components.
+        const { isHitWithinTarget } = await import('../navigation/click_utils');
+        const host = attachElement(createElement({ tagName: 'div' }));
+        const shadow = host.attachShadow({ mode: 'open' });
+        const target = document.createElement('div');
+        const slot = document.createElement('slot');
+        target.appendChild(slot);
+        shadow.appendChild(target);
+        const slottedHit = createElement({ tagName: 'button' });
+        host.appendChild(slottedHit);
+        const foreignBtn = attachElement(createElement({ tagName: 'button' }));
+
+        assert.equal(
+            isHitWithinTarget(slottedHit as unknown as HTMLElement, target),
+            true,
+            'a hit slotted into the target renders inside it — the proof must accept it'
+        );
+        assert.equal(
+            isHitWithinTarget(foreignBtn as unknown as HTMLElement, target),
+            false,
+            'control: a genuinely foreign hit still fails the proof — the broadening is flat-tree exact, not permissive'
+        );
+    });
+
+    test('unverifiable hit ancestry still fails the click containment proof closed', async () => {
+        // Fail-direction pin: the proof is a security gate — an unreadable
+        // ancestry chain must answer NOT-within rather than permissively
+        // trusting. A detached foreign element with no shared ancestry is the
+        // deterministic closed case.
+        const { isHitWithinTarget } = await import('../navigation/click_utils');
+        const host = attachElement(createElement({ tagName: 'div' }));
+        const shadow = host.attachShadow({ mode: 'open' });
+        const target = document.createElement('div');
+        shadow.appendChild(target);
+        const detached = createElement({ tagName: 'button' }); // never attached
+        assert.equal(
+            isHitWithinTarget(detached as unknown as HTMLElement, target),
+            false,
+            'detached foreign hit — no provable membership — fails closed'
+        );
     });
 });
 

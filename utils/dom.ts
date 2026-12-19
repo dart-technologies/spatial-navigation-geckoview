@@ -633,6 +633,15 @@ export function getActiveElement(): Element | null {
         if (!shadowActive || shadowActive === active) break;
         // Membership proof: the nominated element must belong to this shadow
         // tree — a lying activeElement nomination outside it is rejected.
+        // DOM-tree contains is CORRECT here — verified platform truth, not an
+        // oversight: a shadow root's activeElement nomination is always
+        // shadow-tree-internal by construction. Slotted light-DOM content is
+        // never nominated (WHATWG html#4837 — rniwa: "activeElement wouldn't
+        // point to a slot even if the element inside the slot had focus";
+        // empirically verified in Chromium 2026-12: document.activeElement IS
+        // the slotted element itself, shadow.activeElement is null). Do not
+        // "fix" this to flat-tree — there is no scenario it would serve, and
+        // strict tree membership is the strictest correct forgery proof.
         // Intrinsic contains (R23-03): in fallback embeddings where the
         // nomination itself came from an own read, an own contains=()=>true
         // would let the attacker verify their own forgery. Unverifiable
