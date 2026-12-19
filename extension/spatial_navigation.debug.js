@@ -659,7 +659,9 @@ var SpatialNavigation = (function (exports) {
             seen.delete(value);
             return copy;
         }
-        if (typeof value !== 'object' || value === null)
+        // null cannot reach here — it returns at the primitive guard above —
+        // so the null disjunct CodeQL flagged as inconvertible is gone.
+        if (typeof value !== 'object')
             return CONFIG_UNSUPPORTED;
         const keys = Object.keys(value);
         if (keys.length > MAX_CONFIG_KEYS)
