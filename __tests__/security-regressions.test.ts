@@ -3858,11 +3858,17 @@ describe('round-25 remediations', () => {
             createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
         );
         const state = createTestState([el]);
+        const { refreshFocusables } = await import('../utils/dom');
+        // The hostile window must be synchronously ATOMIC: any await between
+        // installing and removing the hook is a microtask checkpoint where
+        // pending observer callbacks (mutation delivery is microtask-channeled)
+        // fire under the poisoned clock, rejecting independent promise chains
+        // that surface as post-teardown unhandled rejections on slower runners.
+        // Nothing async can interleave a synchronous install→scan→remove block.
         (globalThis as unknown as { __spatialTestNowHook?: () => number }).__spatialTestNowHook = () => {
             throw new Error('hostile clock');
         };
         try {
-            const { refreshFocusables } = await import('../utils/dom');
             assert.doesNotThrow(
                 () => refreshFocusables(state),
                 'the scan must survive a throwing page-installed clock'
