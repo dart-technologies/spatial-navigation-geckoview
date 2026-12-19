@@ -18,15 +18,23 @@
  * @see https://firefox-source-docs.mozilla.org/mobile/android/geckoview/consumer/web-extensions.html
  */
 
-import { getConfig, directionByName, validateUserConfig, type DirectionName } from './core/config';
+import {
+    getConfig,
+    directionByName,
+    updateConfig,
+    type DirectionName,
+    type PartialSpatialNavConfig,
+} from './core/config';
 import { getState, type SpatialNavState } from './core/state';
-import { ensureStyles, ensureOverlay, showOverlay, hideOverlay } from './core/overlay';
-import { hidePreviewElements, updatePreviewVisuals } from './core/preview';
+import { ensureStyles, ensureOverlay, refreshOverlayConfig, showOverlay } from './core/overlay';
+import { updatePreviewVisualsThrottled } from './utils/focus-helpers';
+import { intrinsicNow } from './utils/intrinsic';
 import {
     refreshFocusables,
     getActiveElement,
     describeElement,
     attachVirtualScrollSentinels,
+    detachVirtualScrollSentinels,
     setupAccessibilityAnnouncer,
     focusInitialElement,
     walkElementsBounded,
@@ -34,14 +42,16 @@ import {
     MAX_FOCUSABLE_NODES,
 } from './utils/dom';
 import { attachHandlers, HANDLER_ID_ATTR } from './navigation/handlers';
-import { attachMutationObserver } from './utils/observer';
+import { attachMutationObserver, detachMutationObserver } from './utils/observer';
 import { initDebugApi } from './utils/debug';
 import { detectRuntimeContext, formatRuntimeLabel } from './utils/runtime';
 import { moveInDirection } from './navigation/movement';
 import { findDirectionalCandidate } from './core/scoring';
-import { createLogger, DEBUG } from './utils/logger';
+import { createLogger, DEBUG, debugLog, infoLog } from './utils/logger';
 import { installLegacyDeprecations } from './utils/deprecation';
-import { clearOverlaySuppression } from './utils/focus-helpers';
+import { clearOverlaySuppression, suppressOverlay } from './utils/focus-helpers';
+import { getShadowAwareParent } from './utils/dom-walk';
+import { isCurrentInstall, mayRepairInstallation } from './utils/installation';
 import { GeckoViewMessagingAdapter, NoopMessagingAdapter } from './messaging';
 import type { MessagingAdapter, InboundMessage } from './messaging';
 import {
@@ -50,7 +60,32 @@ import {
 } from './core/modality_watcher';
 import type { FocusableAreasOptions, SpatialNavigationSearchOptions } from './globals';
 
+// The bundle is both an auto-initializing content script and the package's
+// browser/module public entrypoint. Re-export the pre-initialization config
+// primitives so `SpatialNavigation.applyPreset(...)` / module callers can use
+// the documented preset API without reaching into an internal subpath.
+export { applyPreset, updateConfig, getConfig, CONFIG_PRESETS } from './core/config';
+
 const log = createLogger('Main');
+
+/**
+ * Host-bridge CustomEvents are inherently page-dispatchable: GeckoView hosts
+ * send them through page JavaScript, so the extension cannot authenticate them
+ * with `isTrusted`. Their effects are therefore treated as unprivileged and
+ * rate-limited so hostile content cannot use them as a synchronous scoring/CPU
+ * amplifier. Legitimate bridge events are transition signals, not high-frequency
+ * input, so a 500ms minimum interval does not affect normal operation.
+ */
+const HOST_BRIDGE_MIN_INTERVAL_MS = 500;
+// R30-01: null is the never-stamped sentinel — monotonic time starts near
+// zero at navigation, so zero-init would read as stamped-at-time-origin and
+// wrongly throttle the first genuine action inside each interval.
+let lastClearSuppressBridgeAt: number | null = null;
+let lastEngageOverlayBridgeAt: number | null = null;
+/** Timestamp of the last engage-driven scan that still produced no focusables. */
+let lastEmptyEngageScanAt: number | null = null;
+/** Minimum gap between engage-driven scans when the result keeps coming back empty. */
+const EMPTY_ENGAGE_RESCAN_COOLDOWN_MS = 5000;
 
 const STYLE_ID = 'spatnav-focus-styles';
 const OVERLAY_HOST_ID = 'spatnav-focus-host';
@@ -82,10 +117,55 @@ function connectMessaging(state: SpatialNavState): MessagingAdapter {
     adapter.onMessage((message) => handleNativeResponse(message, state));
 
     adapter.connect().catch((e) => {
-        log.debug('native connection failed', (e as Error).message);
+        debugLog(log, 'native connection failed', (e as Error).message);
     });
 
     return adapter;
+}
+
+/**
+ * Apply a native runtime config patch and make it effective immediately.
+ *
+ * @internal exported for integration tests; production callers should use the
+ * native `configUpdate` message rather than calling this directly.
+ */
+export function applyNativeConfigUpdate(
+    config: unknown,
+    state: SpatialNavState
+): PartialSpatialNavConfig | null {
+    if (!config || typeof config !== 'object' || Array.isArray(config)) return null;
+
+    // Re-validate any runtime config push from native, then refresh the
+    // complete state copy consumed by movement/overlay logic.
+    const validated = updateConfig(config as PartialSpatialNavConfig);
+    state.config = getConfig();
+    refreshOverlayConfig(state.config, state);
+
+    // Observer lifecycle is config-driven too. Refreshing scan membership
+    // alone would leave disabled mutation/virtual observers firing forever
+    // (and would never enable newly requested observers after startup).
+    if (state.config.observeMutations === false) {
+        detachMutationObserver(state);
+    } else {
+        attachMutationObserver(state);
+    }
+    if (state.config.observeVirtualContainers === false) {
+        detachVirtualScrollSentinels(state);
+    } else {
+        attachVirtualScrollSentinels(state);
+    }
+    if (state.config.enableAria && !state.announcer) {
+        setupAccessibilityAnnouncer(state);
+    }
+
+    // Config keys such as focusGroups, iframeSupport, minElementSize,
+    // and traversal flags affect scan membership. Runtime updates are
+    // rare, so pay one bounded rescan here instead of waiting for an
+    // unrelated mutation to make the new policy visible.
+    refreshFocusables(state);
+    state.dirty = true;
+    state.precomputedTargets = null;
+    return validated;
 }
 
 /**
@@ -93,16 +173,17 @@ function connectMessaging(state: SpatialNavState): MessagingAdapter {
  */
 function handleNativeResponse(message: InboundMessage, state: SpatialNavState): void {
     if (!message || !message.type) return;
+    // Direct native ports can outlive the content-script world that opened
+    // them. Commands are state-changing, so stale installations must not
+    // navigate/rescan in parallel with the active one.
+    if (!isCurrentInstall(state.handlerId)) return;
 
     switch (message.type) {
         case 'configUpdate': {
             const cfg = (message as InboundMessage & { config?: unknown }).config;
-            if (cfg) {
-                // Re-validate any runtime config push from native to keep the
-                // schema-validation guarantee end-to-end.
-                const validated = validateUserConfig(cfg as Record<string, unknown>);
-                Object.assign(state.config, validated);
-                log.info('Config updated from native', validated);
+            const validated = applyNativeConfigUpdate(cfg, state);
+            if (validated) {
+                infoLog(log, 'Config updated from native', validated);
             }
             break;
         }
@@ -120,7 +201,7 @@ function handleNativeResponse(message: InboundMessage, state: SpatialNavState): 
             break;
 
         default:
-            log.debug('Unknown message type', message.type);
+            debugLog(log, 'Unknown message type', message.type);
     }
 }
 
@@ -155,16 +236,19 @@ function setupInputModalityWatcher(state: SpatialNavState): void {
  * implementations (or earlier polyfill installs) are not clobbered.
  */
 function installWICGPolyfill(state: SpatialNavState): void {
-    if ('navigate' in window) {
-        return;
+    if (!window.navigate) {
+        window.navigate = function (dir: DirectionName): void {
+            const direction = directionByName[dir];
+            if (direction) {
+                // The WICG-facing API is page-callable in injected/library
+                // deployments. It may move DOM focus, but boundary crossings
+                // must not become an unauthenticated native focusExit/analytics
+                // amplifier; trusted key and native-command paths use the
+                // default notification behavior instead.
+                moveInDirection(direction, null, state, { notifyOnBoundary: false });
+            }
+        };
     }
-
-    window.navigate = function (dir: DirectionName): void {
-        const direction = directionByName[dir];
-        if (direction) {
-            moveInDirection(direction, null, state);
-        }
-    };
 
     if (!Element.prototype.spatialNavigationSearch) {
         Element.prototype.spatialNavigationSearch = function (
@@ -181,7 +265,7 @@ function installWICGPolyfill(state: SpatialNavState): void {
 
             const candidate = findDirectionalCandidate(index, direction, state);
             if (!candidate) {
-                log.debug(`spatialNavigationSearch: no candidate for ${direction.name}`);
+                debugLog(log, `spatialNavigationSearch: no candidate for ${direction.name}`);
             }
             return candidate?.data.element ?? null;
         };
@@ -220,18 +304,23 @@ function installWICGPolyfill(state: SpatialNavState): void {
             // document root.
             // eslint-disable-next-line @typescript-eslint/no-this-alias
             let walker: Element | null = this;
-            while (walker && walker !== document.documentElement) {
+            const MAX_CONTAINER_ANCESTORS = 64;
+            for (
+                let depth = 0;
+                walker && walker !== document.documentElement && depth < MAX_CONTAINER_ANCESTORS;
+                depth++
+            ) {
                 if (walker.hasAttribute('data-focus-group')) return walker;
                 const style = window.getComputedStyle(walker);
                 const overflow = (style.overflow + style.overflowX + style.overflowY).toLowerCase();
                 if (overflow.includes('auto') || overflow.includes('scroll')) return walker;
-                walker = walker.parentElement;
+                walker = getShadowAwareParent(walker);
             }
             return document.documentElement;
         };
     }
 
-    log.debug('WICG polyfill installed');
+    debugLog(log, 'WICG polyfill installed');
 }
 
 /**
@@ -250,7 +339,7 @@ function reinitializeAfterPageshow(state: SpatialNavState): void {
     const overlayAttached =
         !!state.overlayHost && !!document.body && document.body.contains(state.overlayHost);
 
-    log.debug('pageshow audit', {
+    debugLog(log, 'pageshow audit', {
         readyState: document.readyState,
         hasStyle,
         hasOverlayHost,
@@ -262,16 +351,24 @@ function reinitializeAfterPageshow(state: SpatialNavState): void {
     const needsOverlay = !hasOverlayHost || !overlayAttached;
 
     if (!needsStyles && !needsOverlay) {
-        log.debug('pageshow: DOM intact, no re-init needed');
+        debugLog(log, 'pageshow: DOM intact, no re-init needed');
         return;
     }
 
-    log.debug('pageshow: re-initializing', { needsStyles, needsOverlay });
+    debugLog(log, 'pageshow: re-initializing', { needsStyles, needsOverlay });
 
     // Re-stamp the handler-id on the new documentElement. The window-level
     // keydown listener captured the original handlerId in closure and short-
     // circuits when the DOM attribute disagrees — without this restamp the
     // listener would silently drop every keystroke after a document swap.
+    // Re-stamping is a resurrection channel, so it is gated here as well as
+    // at the pageshow listener: a superseded or never-verified world must not
+    // rebuild itself into the document no matter which caller future refactors
+    // add.
+    if (!mayRepairInstallation(state.handlerId)) {
+        debugLog(log, 'pageshow: repair refused — installation superseded or never verified');
+        return;
+    }
     document.documentElement.setAttribute(HANDLER_ID_ATTR, String(state.handlerId));
 
     if (needsOverlay) {
@@ -302,11 +399,9 @@ function reinitializeAfterPageshow(state: SpatialNavState): void {
     refreshFocusables(state);
     showOverlay(null, state);
 
-    // BFCache restore swaps the document — `document.addEventListener`
-    // listeners attached to the old document are gone. Clear the install
-    // marker so `setupInputModalityWatcher` re-attaches against the fresh
-    // document.
-    window.__spatnavModalityWatcherAttached = false;
+    // If BFCache/navigation swapped in a fresh Document object, the watcher
+    // re-attaches here; if the same document survived, setup is idempotently
+    // skipped because its existing listeners survived with it.
     setupInputModalityWatcher(state);
 }
 
@@ -325,7 +420,7 @@ export function initSpatialNavigation(): void {
     window.__SPATIAL_NAV_INIT_COUNT__ = (window.__SPATIAL_NAV_INIT_COUNT__ || 0) + 1;
     const initAttempt = window.__SPATIAL_NAV_INIT_COUNT__;
 
-    log.debug(`init attempt #${initAttempt}`, {
+    debugLog(log, `init attempt #${initAttempt}`, {
         url: location.href.substring(0, 100),
         readyState: document.readyState,
         hasBody: !!document.body,
@@ -335,18 +430,18 @@ export function initSpatialNavigation(): void {
     // Skip iframes — only the top-level frame should host navigation, otherwise
     // analytics/tracking iframes also load the extension and double-handle keys.
     if (window !== window.top) {
-        log.debug('Skipping iframe', window.location.href.substring(0, 80));
+        debugLog(log, 'Skipping iframe', window.location.href.substring(0, 80));
         return;
     }
 
     // GeckoView fires multiple document states during navigation. Wait for a
     // real document with a body before initializing.
     if (location.href === 'about:blank') {
-        log.debug('Skipping about:blank');
+        debugLog(log, 'Skipping about:blank');
         return;
     }
     if (document.readyState === 'loading' && !document.body) {
-        log.debug('Skipping loading document without body');
+        debugLog(log, 'Skipping loading document without body');
         return;
     }
 
@@ -360,8 +455,8 @@ export function initSpatialNavigation(): void {
     const state = getState(config);
     state.version = VERSION;
     state.runtime = detectRuntimeContext();
-    log.info(`runtime mode: ${formatRuntimeLabel(state.runtime)}`, state.runtime);
-    log.info(`init v${state.version}`, location.href);
+    infoLog(log, `runtime mode: ${formatRuntimeLabel(state.runtime)}`, state.runtime);
+    infoLog(log, `init v${state.version}`, location.href);
 
     // 3. Connect to background script for native messaging
     connectMessaging(state);
@@ -398,6 +493,11 @@ export function initSpatialNavigation(): void {
     // from a prior injection (see comment on initSpatialNavigation).
     state.handlersAttached = false;
     attachHandlers(state);
+    // Capture this installation's id for non-keyboard listeners too. Isolated
+    // worlds cannot see each other's module state, but they share the DOM;
+    // bridge/pageshow listeners from stale injections must stay inert for the
+    // same reason stale keydown handlers do.
+    const installedHandlerId = state.handlerId;
 
     // 10. Attach mutation observer
     attachMutationObserver(state);
@@ -427,77 +527,7 @@ export function initSpatialNavigation(): void {
     showOverlay(null, state);
 
     state.initialized = true;
-    log.info('initialization complete');
-
-    const suppressOverlay = (reason: string): void => {
-        // [diag] Every set of `overlaySuppressed=true` happens here OR
-        // in movement.ts's default-exit branch. If the user-reported
-        // "ring vanishes after viewport shift" log trail crosses this
-        // function, the boundary-exit fall-through fired (no scroll
-        // room, or boundaryScrollBehavior !== 'scroll').
-        // Promoted to log.warn (from log.info) so the prod bundle keeps
-        // this diagnostic — it`s the smoking-gun signal for "ring vanished
-        // / HUD reads suppressed" investigations, but the prod bundle
-        // strips console.log/info/debug.
-        log.warn(
-            `suppressOverlay(reason=${reason}) scrollY=${window.scrollY} active=${document.activeElement?.tagName?.toLowerCase() ?? '(null)'}`
-        );
-        state.overlaySuppressed = true;
-        if (state.updateTimer) {
-            cancelAnimationFrame(state.updateTimer);
-            state.updateTimer = null;
-        }
-        hideOverlay(state);
-        hidePreviewElements(state);
-        log.debug(`overlay suppressed (${reason})`);
-
-        // Cancel any pending recovery — the new suppression supersedes.
-        if (state.suppressRecoveryTimer != null) {
-            clearTimeout(state.suppressRecoveryTimer);
-            state.suppressRecoveryTimer = null;
-        }
-
-        // Auto-recover for `spatialNavigationExit` only. The other two
-        // sources (`window.blur`, `document.hidden`) reflect a genuine
-        // exit from the document and should remain suppressed until the
-        // host explicitly re-shows or the page becomes visible again.
-        //
-        // `spatialNavigationExit` fires on internal boundary attempts
-        // (no target in DOM in this direction). The user's focus is
-        // still on the element they were trying to navigate from — and
-        // crucially, the wrapper may have scrolled the page in response
-        // to expose more content. After the scroll settles, if focus
-        // is still on a real focusable element, the overlay should
-        // re-appear: the user is still in the document, not in native
-        // UI.
-        if (reason !== 'spatialNavigationExit') return;
-
-        state.suppressRecoveryTimer = setTimeout(() => {
-            state.suppressRecoveryTimer = null;
-            // Someone else already cleared suppression (e.g., a
-            // subsequent moveInDirection succeeded). Nothing to do.
-            if (!state.overlaySuppressed) return;
-
-            const active = document.activeElement;
-            // Body / documentElement / null means focus is no longer on
-            // a real focusable — focus genuinely left to native UI
-            // (e.g., browser chrome). Keep suppressed.
-            if (!active || active === document.body || active === document.documentElement) {
-                return;
-            }
-            if (!(active instanceof HTMLElement)) return;
-
-            state.overlaySuppressed = false;
-            // [diag] Auto-recover from spatialNavigationExit: 350ms
-            // after the suppression, re-show the ring on the active
-            // element if it's still a real focusable.
-            log.info('suppressOverlay auto-recover firing', {
-                activeTag: (active as HTMLElement).tagName.toLowerCase(),
-            });
-            showOverlay(active, state);
-            log.debug('overlay auto-recovered after spatialNavigationExit settle');
-        }, 350);
-    };
+    infoLog(log, 'initialization complete');
 
     // 16. Install the input-modality watcher (`pointerdown` + `touchstart`).
     //     Reports touch transitions to the native host so consumer wrappers
@@ -505,19 +535,29 @@ export function initSpatialNavigation(): void {
     //     `runJavaScript`-based install is now redundant.
     setupInputModalityWatcher(state);
 
-    // 17. Hide overlay when focus leaves the document (e.g., returning to address bar)
-    window.addEventListener('blur', () => suppressOverlay('window.blur'));
-
-    document.addEventListener('visibilitychange', () => {
-        if (document.hidden) suppressOverlay('document.hidden');
+    // 17. Hide overlay when focus leaves the document (e.g., returning to address bar).
+    // Stale injections must stay inert here too: unlike keyboard/bridge listeners
+    // these otherwise have no guard and accumulate across GeckoView re-injection.
+    // All installation guards in this module route through the latch-aware
+    // shared isCurrentInstall: raw string compares would re-validate on stamp
+    // replay (reviving listeners the supersession latch retired) and never
+    // contribute observations to the latch.
+    window.addEventListener('blur', (event) => {
+        if (event.isTrusted === false) return;
+        if (isCurrentInstall(installedHandlerId)) suppressOverlay(state, 'window.blur');
     });
 
-    // Hide overlay when spatial navigation exits to native UI. Auto-recovers
-    // 350ms later if focus is still on a real focusable element — the
-    // boundary case where the user pressed a directional key, no target
-    // was found, the wrapper scrolled the page, and focus stayed on the
-    // previously-focused element.
-    document.addEventListener('spatialNavigationExit', () => suppressOverlay('spatialNavigationExit'));
+    document.addEventListener('visibilitychange', (event) => {
+        if (event.isTrusted === false) return;
+        if (isCurrentInstall(installedHandlerId) && document.hidden)
+            suppressOverlay(state, 'document.hidden');
+    });
+
+    // `spatialNavigationExit` is an outbound notification for hosts, not an
+    // inbound command channel. The suppression/recovery state transition is
+    // performed internally by movement.ts before that event is dispatched;
+    // consuming the page-dispatchable event here would let hostile content
+    // hide the ring at will.
 
     // Cross-world bridge for the wrapper's `engage-on-transition` hook.
     //
@@ -556,6 +596,19 @@ export function initSpatialNavigation(): void {
     // suppress stays true, the HUD shows "suppressed", and the next
     // `scheduleOverlayUpdate` is silently early-returned.
     document.addEventListener('spatnav-clear-suppress', () => {
+        if (!isCurrentInstall(installedHandlerId)) return;
+        // R28-01: bridge rate limits run on the intrinsic clock — these gates
+        // are the only bound on page-dispatchable bridge events, and a
+        // redefined Date.now could reset them to zero-cost amplification.
+        // Null clock fails toward throttled (the event is dropped).
+        const now = intrinsicNow();
+        if (
+            now === null ||
+            (lastClearSuppressBridgeAt !== null &&
+                now - lastClearSuppressBridgeAt < HOST_BRIDGE_MIN_INTERVAL_MS)
+        )
+            return;
+        lastClearSuppressBridgeAt = now;
         if (state.overlaySuppressed) {
             // log.warn (preserved in prod) — the load-bearing transition
             // when the user returns to the WebView after a `window.blur`
@@ -580,7 +633,7 @@ export function initSpatialNavigation(): void {
         // the user-reported "DART logo focus ring doesn`t have any
         // arrows" after UP-then-DOWN sequence).
         try {
-            const active = document.activeElement as HTMLElement | null;
+            const active = getActiveElement() as HTMLElement | null;
             if (
                 active &&
                 active !== document.body &&
@@ -590,14 +643,11 @@ export function initSpatialNavigation(): void {
                 const list = state.focusableElements;
                 if (Array.isArray(list) && list.indexOf(active) !== -1) {
                     showOverlay(active, state);
-                    updatePreviewVisuals(
-                        active,
-                        null,
-                        findDirectionalCandidate,
-                        directionByName,
-                        describeElement,
-                        state
-                    );
+                    // Routed through the shared expensive-preview throttle: the
+                    // first post-clear render always passes (no prior preview
+                    // timestamp), while a page alternating the two bridge events
+                    // can no longer sustain unthrottled 4-direction scoring.
+                    updatePreviewVisualsThrottled(active, state);
                 }
             }
         } catch (e) {
@@ -606,6 +656,15 @@ export function initSpatialNavigation(): void {
     });
 
     document.addEventListener('spatnav-engage-overlay', () => {
+        if (!isCurrentInstall(installedHandlerId)) return;
+        const now = intrinsicNow();
+        if (
+            now === null ||
+            (lastEngageOverlayBridgeAt !== null &&
+                now - lastEngageOverlayBridgeAt < HOST_BRIDGE_MIN_INTERVAL_MS)
+        )
+            return;
+        lastEngageOverlayBridgeAt = now;
         try {
             if (state.overlaySuppressed) {
                 // log.warn (preserved in prod) — load-bearing recovery from
@@ -613,14 +672,26 @@ export function initSpatialNavigation(): void {
                 log.warn('engage-overlay: clearing stale overlaySuppressed');
                 clearOverlaySuppression(state);
             }
-            const active = document.activeElement as HTMLElement | null;
+            const active = getActiveElement() as HTMLElement | null;
             const focusables = state.focusableElements;
             if (!Array.isArray(focusables) || focusables.length === 0) {
-                refreshFocusables(state);
+                // Empty-result rescan amplification guard: on a page that
+                // legitimately has no focusables the list stays empty, so every
+                // accepted bridge event (2Hz) would otherwise pay a full bounded
+                // scan forever. Genuine DOM changes already trigger the mutation
+                // observer's own refresh — this cooldown only covers recovery
+                // edge cases, so a multi-second gap loses nothing.
+                if (
+                    lastEmptyEngageScanAt === null ||
+                    now - lastEmptyEngageScanAt >= EMPTY_ENGAGE_RESCAN_COOLDOWN_MS
+                ) {
+                    lastEmptyEngageScanAt = now;
+                    refreshFocusables(state);
+                }
             }
             const list = state.focusableElements;
             if (!Array.isArray(list) || list.length === 0) {
-                log.debug('engage-overlay: no focusables to engage');
+                debugLog(log, 'engage-overlay: no focusables to engage');
                 return;
             }
             const activeIsFocusable =
@@ -629,7 +700,7 @@ export function initSpatialNavigation(): void {
                 active !== document.documentElement &&
                 list.indexOf(active) !== -1;
             if (activeIsFocusable) {
-                log.info(`engage-overlay: show on active ${describeElement(active)}`);
+                infoLog(log, `engage-overlay: show on active ${describeElement(active)}`);
                 showOverlay(active, state);
                 // Mirror `spatnav-clear-suppress`: render the chevrons
                 // for the current focusable. The `focusInitialElement`
@@ -639,16 +710,9 @@ export function initSpatialNavigation(): void {
                 // `showOverlay(active)` path above (activeIsFocusable)
                 // does NOT, so the chevrons would be missing for
                 // exactly the same reason as the clear-suppress race.
-                updatePreviewVisuals(
-                    active,
-                    null,
-                    findDirectionalCandidate,
-                    directionByName,
-                    describeElement,
-                    state
-                );
+                updatePreviewVisualsThrottled(active, state);
             } else {
-                log.info('engage-overlay: focus first focusable');
+                infoLog(log, 'engage-overlay: focus first focusable');
                 focusInitialElement(true, state);
             }
         } catch (e) {
@@ -657,11 +721,45 @@ export function initSpatialNavigation(): void {
     });
 
     // 18. Re-initialize on page navigation
-    let lastPageshowTime = 0;
-    window.addEventListener('pageshow', () => {
-        const now = Date.now();
-        if (now - lastPageshowTime < PAGESHOW_DEBOUNCE_MS) {
-            log.debug('pageshow debounced');
+    let lastPageshowTime: number | null = null;
+    window.addEventListener('pageshow', (event) => {
+        // Synthetic pageshow events must not become a page-controlled rescan
+        // amplifier. Real BFCache/navigation pageshow events are trusted;
+        // happy-dom test events leave isTrusted undefined and remain allowed.
+        if (event.isTrusted === false) return;
+        // Same-world re-injection shares module state, so an older listener can
+        // always tell it is not the newest even when a document swap erased the
+        // DOM stamp. Isolated-world re-injection cannot be distinguished after
+        // the stamp is lost; allowing the surviving installation(s) to repair
+        // the document is preferable to leaving every listener permanently
+        // inert. When a stamp is present, exact mismatch still means stale.
+        if (installedHandlerId !== state.handlerId) return;
+        // Re-stamping is a resurrection channel: a superseded world must never
+        // revive itself, so repair requires the latch-aware repair gate — the
+        // world must be currently valid, never superseded, and positively
+        // self-verified. The raw foreign-stamp check below remains as
+        // belt-and-braces for the pre-observation replay window (documented
+        // in SECURITY.md).
+        if (!mayRepairInstallation(installedHandlerId)) return;
+        const stampedHandlerId = document.documentElement.getAttribute(HANDLER_ID_ATTR);
+        if (stampedHandlerId !== null && stampedHandlerId !== String(installedHandlerId)) {
+            // A foreign stamp observation must pass through the latch-aware
+            // guard even on the repair path — otherwise a stale world can
+            // observe the current installation's stamp here without ever
+            // latching, and a later replay of its own recorded id would pass
+            // mayRepairInstallation on the next genuine pageshow.
+            isCurrentInstall(installedHandlerId);
+            return;
+        }
+        // R29-05: the re-initialisation debounce bounds a full scan path, so
+        // it runs on the intrinsic clock like every other interval gate —
+        // a forward-jumping wall clock otherwise coalesces nothing. Null
+        // clock: treat as debounced — re-initialisation is a recovery
+        // mechanism, and skipping it in a clockless embedding is the
+        // conservative direction consistent with the bridge throttles above.
+        const now = intrinsicNow();
+        if (now === null || (lastPageshowTime !== null && now - lastPageshowTime < PAGESHOW_DEBOUNCE_MS)) {
+            debugLog(log, 'pageshow debounced');
             return;
         }
         lastPageshowTime = now;
@@ -673,6 +771,27 @@ export function initSpatialNavigation(): void {
 // build-time NODE_ENV (Rollup folds it to "production"/"development" in shipped
 // bundles, so auto-init always runs in the content script) rather than a
 // page-reachable global. The test runner sets NODE_ENV=test (see package.json).
+//
+// Initialization is deferred rather than run synchronously at module
+// evaluation. That yield makes the documented browser integration actually
+// usable: a following inline <script> (or a module consumer's top-level code)
+// can call `SpatialNavigation.applyPreset()` / set `spatialNavConfig` before
+// the first authoritative config snapshot.
+//
+// A bare `setTimeout(0)` turned out to be INSUFFICIENT for parser-inserted
+// documents: the HTML parser may yield to the event loop after executing a
+// synchronous external script, so the zero-timer can fire BEFORE the very next
+// inline <script> runs — the exact integration pattern this deferral exists to
+// support (verified against Chromium: config assigned in the immediately
+// following inline script was silently ignored). While the document is still
+// loading we therefore init on DOMContentLoaded instead, which by definition
+// runs after every parser-inserted synchronous script. Post-load injection
+// (content scripts, async/deferred bundles, module consumers) keeps the
+// one-task yield, which is all that pattern needs.
 if (process.env.NODE_ENV !== 'test') {
-    initSpatialNavigation();
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', () => initSpatialNavigation(), { once: true });
+    } else {
+        setTimeout(initSpatialNavigation, 0);
+    }
 }

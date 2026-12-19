@@ -20,7 +20,7 @@ or from setting observer debounces / cache timeouts to hostile extremes.
 | ------------------------- | ----- | ------------ | ------------ |
 | `outlineWidth`            | `1`   | `20`         | `3`          |
 | `outlineOffset`           | `0`   | `50`         | `3`          |
-| `overlayZIndex`           | `1`   | `2147483646` | `2147483646` |
+| `overlayZIndex`           | `1`   | `2147483644` | `2147483644` |
 | `arrowScale`              | `0.1` | `4`          | `1.0`        |
 | `safeAreaMargin`          | `0`   | `200`        | `12`         |
 | `overlayScrimOpacity`     | `0`   | `1`          | `0.06`       |
@@ -48,17 +48,32 @@ or from setting observer debounces / cache timeouts to hostile extremes.
 
 ## Field validation
 
-`color` and `disabledColor` are validated against an allowlist of CSS color
-syntaxes (`#rgb`, `#rrggbb`, `rgb()`, `rgba()`, `hsl()`, `hsla()`, named colors)
-by the same `parseColor()` validator. Strings that don't match the allowlist fall
-back to the default — they cannot inject arbitrary CSS into the shadow-DOM `:host`
-block.
+`color` and `disabledColor` are parsed into validated integer RGB triples by
+`parseColor()`. Accepted input forms are `#rgb`, `#rrggbb`, numeric
+`rgb(r, g, b)`/`rgba(r, g, b, a)`, and the legacy comma-separated `r, g, b`
+triple. Strings that do not match those forms fall back to the default — they
+cannot inject arbitrary CSS into the shadow-DOM `:host` block.
 
 `virtualContainerSelectors` is capped at **32 entries**; each entry is capped at
-**256 characters**. Excess entries are dropped with a warning. This prevents DoS
-via a config that supplies millions of selectors to `document.querySelectorAll`.
+**256 characters**. Excess entries are dropped with a warning. At scan time at
+most **64 matching virtual containers** are instrumented (each otherwise costs
+up to three sentinel observations). Focus-group discovery is likewise capped at
+**512 group containers per refresh**. These bounds prevent DoS via hostile
+selector/group density and avoid full-match-list materialization.
 
 `iframeSupport` and `focusGroups` nested objects are field-validated _(3.1+)_:
-unknown keys are dropped, `focusMethod`/`boundaryBehavior` enums are checked
-against allowlists, and only plain objects (no Arrays, no `null` prototypes) are
-accepted.
+unknown keys are dropped and `focusMethod`/`boundaryBehavior` enums are checked
+against allowlists. Free-form nested data is depth/key/array/string bounded and
+copied into null-prototype objects before use.
+
+`focusGroups.enabled` defaults to `true`, matching the documented behavior that
+`data-focus-group` attributes work without additional setup. Setting it to
+`false` disables group discovery and membership while leaving ordinary spatial
+navigation intact.
+
+Runtime config updates should come through the native `configUpdate` channel.
+They are revalidated, deep-merged one level for nested objects, copied into the
+initialized state config, and followed by a bounded focusables rescan. Mutating
+`window.spatialNavConfig` after initialization is not the authoritative runtime
+path for scoring/CSS-navigation decisions; set the global before the content
+script initializes instead.

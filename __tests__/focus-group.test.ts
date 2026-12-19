@@ -20,7 +20,16 @@ import {
     findFocusGroupContainer,
 } from '../core/focus_group';
 import type { FocusableEntry } from '../core/state';
-import { setupDomEnv, teardownDomEnv, createElement, attachElement } from './helpers/dom_env';
+import {
+    setupDomEnv,
+    teardownDomEnv,
+    createElement,
+    attachElement,
+    createTestState,
+} from './helpers/dom_env';
+import { refreshFocusables, MAX_FOCUS_GROUP_CONTAINERS } from '../utils/dom';
+import { findDirectionalCandidate } from '../core/scoring';
+import { directionByName } from '../core/config';
 
 /** Build a minimal FocusableEntry around an element for member-list tests. */
 function makeEntry(element: HTMLElement, index = 0, groupId: string | null = null): FocusableEntry {
@@ -118,6 +127,39 @@ describe('FocusGroup class', () => {
         assert.equal(root.parentId, null);
     });
 
+    test('hostile free-form option keys cannot mutate object prototypes', () => {
+        const el = attachElement(createElement({ tagName: 'div' }));
+        const hostileOptions = JSON.parse(
+            '{"__proto__":{"polluted":true},"constructor":{"polluted":true},"boundary":"contain"}'
+        ) as never;
+        const group = new FocusGroup('hardened', el, hostileOptions);
+
+        assert.equal(({} as { polluted?: unknown }).polluted, undefined);
+        assert.equal(group.getEffectiveOptions().boundary, 'contain');
+        assert.equal(
+            Object.getPrototypeOf((group as unknown as { specifiedOptions: object }).specifiedOptions),
+            null
+        );
+    });
+
+    test('addMember preserves document order for reverse incremental insertion', () => {
+        const containerEl = attachElement(createElement({ tagName: 'div' }));
+        const firstEl = attachElement(createElement({ tagName: 'button' }));
+        const secondEl = attachElement(createElement({ tagName: 'button' }));
+        containerEl.appendChild(firstEl);
+        containerEl.appendChild(secondEl);
+        const first = makeEntry(firstEl);
+        const second = makeEntry(secondEl);
+        const group = new FocusGroup('ordered', containerEl);
+
+        // Mutation-driven insertion can encounter later siblings before earlier
+        // ones; membership order must still follow the document/composed tree.
+        group.addMember(second);
+        group.addMember(first);
+
+        assert.deepEqual(group.members, [first, second]);
+    });
+
     test('addMember + removeMember keep members list and groupId stamp consistent', () => {
         const el = attachElement(createElement({ tagName: 'div' }));
         const group = new FocusGroup('sidebar', el);
@@ -145,6 +187,19 @@ describe('FocusGroup class', () => {
         assert.equal(stranger.groupId, 'someOther');
     });
 
+    test('removeMember clears exact lastFocused memory for removed ineligible entries', () => {
+        const el = attachElement(createElement({ tagName: 'div' }));
+        const group = new FocusGroup('sidebar', el, { enterMode: 'last' });
+        const a = makeEntry(createElement({ tagName: 'button' }));
+        group.addMember(a);
+        group.updateLastFocused(a);
+        assert.equal(group.lastFocused, a);
+
+        group.removeMember(a);
+
+        assert.equal(group.lastFocused, null);
+    });
+
     test('setParent + removeFromParent maintain bidirectional reference', () => {
         const rootEl = attachElement(createElement({ tagName: 'div' }));
         const childEl = attachElement(createElement({ tagName: 'div' }));
@@ -164,12 +219,7 @@ describe('FocusGroup class', () => {
         assert.equal(child.parent, null);
     });
 
-    test('getEffectiveOptions inherits parent extras when inheritOptions is true (default)', () => {
-        // Standard options (boundary / rememberLast / enterMode) always get
-        // a constructor default on the child, so they always override the
-        // parent under the `{ ...parent, ...self }` merge. Inheritance only
-        // bleeds through for free-form options that the child does NOT
-        // explicitly set.
+    test('getEffectiveOptions inherits unspecified standard options and extras from the parent', () => {
         const rootEl = attachElement(createElement({ tagName: 'div' }));
         const childEl = attachElement(createElement({ tagName: 'div' }));
         const root = new FocusGroup('sidebar', rootEl, {
@@ -186,9 +236,17 @@ describe('FocusGroup class', () => {
             'free-form extras bleed through'
         );
         assert.equal(eff.priority, 9, 'priority is never inherited — always self');
-        // Standard fields are always set by the constructor, so they win
-        // over the parent regardless of inheritOptions.
-        assert.equal(eff.boundary, 'exit', 'standard field uses own default, not parent');
+        assert.equal(eff.boundary, 'contain', 'unspecified standard fields inherit from the parent');
+    });
+
+    test('explicit child options override inherited parent options', () => {
+        const rootEl = attachElement(createElement({ tagName: 'div' }));
+        const childEl = attachElement(createElement({ tagName: 'div' }));
+        const root = new FocusGroup('sidebar', rootEl, { boundary: 'contain' });
+        const child = new FocusGroup('sidebar.menu', childEl, { boundary: 'exit' });
+        child.setParent(root);
+
+        assert.equal(child.getEffectiveOptions().boundary, 'exit');
     });
 
     test('getEffectiveOptions returns own options when inheritOptions is false', () => {
@@ -204,6 +262,20 @@ describe('FocusGroup class', () => {
         // With inheritOptions:false, even free-form extras are not inherited.
         assert.equal((eff as Record<string, unknown>).customExtra, undefined);
         assert.equal(eff.boundary, 'exit');
+    });
+
+    test('inheritOptions:false stops at that ancestor without being mistaken for a cycle', () => {
+        const rootEl = attachElement(createElement({ tagName: 'div' }));
+        const midEl = attachElement(createElement({ tagName: 'div' }));
+        const childEl = attachElement(createElement({ tagName: 'div' }));
+        const root = new FocusGroup('a', rootEl, { customRoot: 'root-extra' });
+        const middle = new FocusGroup('a.b', midEl, { inheritOptions: false, customMiddle: 'middle-extra' });
+        const child = new FocusGroup('a.b.c', childEl);
+        middle.setParent(root);
+        child.setParent(middle);
+
+        const eff = child.getEffectiveOptions() as Record<string, unknown>;
+        assert.equal(eff.customMiddle, 'middle-extra', 'nearest non-inheriting ancestor still contributes');
     });
 
     test('getEffectiveOptions returns self when there is no parent', () => {
@@ -332,10 +404,10 @@ describe('buildGroupHierarchy', () => {
 
         buildGroupHierarchy(groups);
 
-        assert.equal(groups['sidebar.menu'].parent, groups.sidebar);
-        assert.equal(groups['sidebar.menu.item1'].parent, groups['sidebar.menu']);
-        assert.equal(groups['sidebar.footer'].parent, groups.sidebar);
-        assert.equal(groups.sidebar.parent, null);
+        assert.equal(groups['sidebar.menu']!.parent, groups.sidebar);
+        assert.equal(groups['sidebar.menu.item1']!.parent, groups['sidebar.menu']);
+        assert.equal(groups['sidebar.footer']!.parent, groups.sidebar);
+        assert.equal(groups.sidebar!.parent, null);
     });
 
     test('orphans without a parent in the map stay parent-less', () => {
@@ -344,7 +416,7 @@ describe('buildGroupHierarchy', () => {
             'orphan.deep': new FocusGroup('orphan.deep', el),
         };
         buildGroupHierarchy(groups);
-        assert.equal(groups['orphan.deep'].parent, null);
+        assert.equal(groups['orphan.deep']!.parent, null);
     });
 });
 
@@ -361,11 +433,20 @@ describe('parseFocusGroupAttribute', () => {
     });
 
     test('parses id + options, mapping attribute names to internal options', () => {
-        const result = parseFocusGroupAttribute('sidebar;boundary=contain;remember=false;enter=last');
+        const result = parseFocusGroupAttribute(
+            'sidebar;boundary=contain;remember=false;enter=last;inheritOptions=false'
+        );
         assert.equal(result?.id, 'sidebar');
         assert.equal(result?.options.boundary, 'contain');
         assert.equal(result?.options.rememberLast, false);
         assert.equal(result?.options.enterMode, 'last');
+        assert.equal(result?.options.inheritOptions, false);
+    });
+
+    test('parseFocusGroupAttribute accepts documented enterMode spelling', () => {
+        const result = parseFocusGroupAttribute('sidebar;boundary=contain;enterMode=last;remember=true');
+        assert.equal(result?.options.enterMode, 'last');
+        assert.equal(result?.options.rememberLast, true);
     });
 
     test('coerces "true" / "false" strings to booleans', () => {
@@ -376,6 +457,197 @@ describe('parseFocusGroupAttribute', () => {
     test('ignores unrecognized option keys', () => {
         const result = parseFocusGroupAttribute('sidebar;totally-fake=42');
         assert.deepEqual(result?.options, {});
+    });
+});
+
+describe('focus-group hostile-input hardening', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => teardownDomEnv());
+
+    test('constructor falls back to defaults for invalid enum options', () => {
+        const el = attachElement(createElement({ tagName: 'div' }));
+        const group = new FocusGroup('g', el, {
+            boundary: 'escape' as never,
+            enterMode: 'random' as never,
+        });
+        assert.equal(group.options.boundary, 'exit');
+        assert.equal(group.options.enterMode, 'default');
+    });
+
+    test('deeply dotted group ids are bounded', () => {
+        const id = Array.from({ length: 40 }, (_, i) => `g${i}`).join('.');
+        const result = parseFocusGroupAttribute(id);
+        assert.equal(result, null, 'ids beyond the depth cap are rejected');
+    });
+
+    test('oversized id segments are rejected', () => {
+        const result = parseFocusGroupAttribute('x'.repeat(200));
+        assert.equal(result, null);
+    });
+
+    test('invalid serialized enum options are omitted rather than smuggled into groups', () => {
+        const result = parseFocusGroupAttribute('sidebar;boundary=escape;enter=random;remember=true');
+        assert.equal(result?.options.boundary, undefined);
+        assert.equal(result?.options.enterMode, undefined);
+        assert.equal(result?.options.rememberLast, true);
+    });
+
+    test('cyclic ancestry cannot hang updateLastFocused or descendant traversal', () => {
+        const el = attachElement(createElement({ tagName: 'div' }));
+        const a = new FocusGroup('a', el);
+        const b = new FocusGroup('a.b', el);
+        b.setParent(a);
+        // Simulate corrupt persisted/cross-frame object state by forming a cycle.
+        (a as unknown as { parent: FocusGroup | null }).parent = b;
+
+        const entry = makeEntry(attachElement(createElement({ tagName: 'button' })));
+        assert.doesNotThrow(() => b.updateLastFocused(entry));
+        assert.doesNotThrow(() => a.getAllDescendants());
+    });
+
+    test('findFocusGroupContainer resolves containers within the insertion walk cap', () => {
+        const top = createElement({ tagName: 'div' });
+        top.setAttribute('data-focus-group', 'high-up');
+        document.body.appendChild(top);
+        let parent = top;
+        for (let i = 0; i < 80; i++) {
+            const child = createElement({ tagName: 'div' });
+            parent.appendChild(child);
+            parent = child;
+        }
+        const leaf = createElement({ tagName: 'button' });
+        parent.appendChild(leaf);
+        assert.equal(
+            findFocusGroupContainer(leaf),
+            top,
+            'legitimately deep component trees keep their group on the insertion path'
+        );
+    });
+
+    test('findFocusGroupContainer does not scan an unbounded ancestor chain', () => {
+        const top = createElement({ tagName: 'div' });
+        top.setAttribute('data-focus-group', 'too-high');
+        document.body.appendChild(top);
+        let parent = top;
+        for (let i = 0; i < 300; i++) {
+            const child = createElement({ tagName: 'div' });
+            parent.appendChild(child);
+            parent = child;
+        }
+        const leaf = createElement({ tagName: 'button' });
+        parent.appendChild(leaf);
+        assert.equal(
+            findFocusGroupContainer(leaf),
+            null,
+            'ancestors beyond the bounded insertion walk are not trusted'
+        );
+    });
+
+    test('scan-time membership resolution is exact beyond the old walk-up cap', () => {
+        // Regression test for the focus-group ancestor-cap fail-open: members
+        // nested deeper than the old fixed walk-up cap (64) must keep
+        // boundary/enter semantics because the scan resolves membership
+        // top-down. Depth 100 stays within the aria-hidden visibility cap
+        // (128) that bounds focusable eligibility itself.
+        const top = attachElement(createElement({ tagName: 'div', rect: { width: 400, height: 400 } }));
+        top.setAttribute('data-focus-group', 'deep');
+        let parent = top;
+        for (let i = 0; i < 100; i++) {
+            const child = createElement({ tagName: 'div', rect: { width: 400, height: 400 } });
+            parent.appendChild(child);
+            parent = child;
+        }
+        const leaf = createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } });
+        parent.appendChild(leaf);
+
+        const state = createTestState();
+        refreshFocusables(state);
+
+        const group = state.focusGroups['deep'];
+        assert.ok(group, 'container is registered');
+        const entry = state.focusables.find((e) => e.element === leaf);
+        assert.ok(entry, 'leaf is focusable');
+        assert.equal(entry.groupId, 'deep', 'member nested past the old 64 cap keeps its group');
+    });
+
+    test('scan-time membership picks the innermost nested container', () => {
+        const outer = attachElement(createElement({ tagName: 'div', rect: { width: 400, height: 400 } }));
+        outer.setAttribute('data-focus-group', 'outer');
+        const inner = createElement({ tagName: 'div', rect: { width: 300, height: 300 } });
+        inner.setAttribute('data-focus-group', 'inner');
+        outer.appendChild(inner);
+        const innerBtn = createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } });
+        inner.appendChild(innerBtn);
+        const outerBtn = createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } });
+        outer.appendChild(outerBtn);
+        // Sibling-after-close case: a button in a LATER subtree of outer, after
+        // inner's subtree has fully closed, must not inherit inner.
+        const later = createElement({ tagName: 'div', rect: { width: 200, height: 200 } });
+        outer.appendChild(later);
+        const laterBtn = createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } });
+        later.appendChild(laterBtn);
+
+        const state = createTestState();
+        refreshFocusables(state);
+
+        const entryOf = (el: HTMLElement) => state.focusables.find((e) => e.element === el);
+        assert.equal(entryOf(innerBtn)?.groupId, 'inner');
+        assert.equal(entryOf(outerBtn)?.groupId, 'outer');
+        assert.equal(
+            entryOf(laterBtn)?.groupId,
+            'outer',
+            'closed inner container does not leak into later siblings'
+        );
+    });
+
+    test('members of containers beyond the instantiation cap cannot bypass it', () => {
+        for (let i = 0; i < MAX_FOCUS_GROUP_CONTAINERS + 8; i++) {
+            const container = attachElement(
+                createElement({ tagName: 'div', rect: { width: 100, height: 100 } })
+            );
+            container.setAttribute('data-focus-group', `group-${i}`);
+            const btn = createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } });
+            container.appendChild(btn);
+        }
+        const state = createTestState();
+        refreshFocusables(state);
+        assert.equal(
+            Object.keys(state.focusGroups).length,
+            MAX_FOCUS_GROUP_CONTAINERS,
+            'member-driven instantiation is capped the same as collection-driven registration'
+        );
+    });
+
+    test('caps instantiated focus-group containers on hostile pages', () => {
+        for (let i = 0; i < MAX_FOCUS_GROUP_CONTAINERS + 8; i++) {
+            const container = attachElement(createElement({ tagName: 'div' }));
+            container.setAttribute('data-focus-group', `group-${i}`);
+        }
+        const state = createTestState();
+        refreshFocusables(state);
+        assert.equal(Object.keys(state.focusGroups).length, MAX_FOCUS_GROUP_CONTAINERS);
+    });
+
+    test('refreshFocusables wires nested data-focus-group containers into a hierarchy', () => {
+        const rootEl = attachElement(
+            createElement({ tagName: 'section', rect: { width: 400, height: 400 } })
+        );
+        rootEl.setAttribute('data-focus-group', 'sidebar');
+        const childEl = createElement({ tagName: 'div', rect: { width: 300, height: 300 } });
+        childEl.setAttribute('data-focus-group', 'sidebar.menu');
+        rootEl.appendChild(childEl);
+        const button = createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } });
+        childEl.appendChild(button);
+
+        const state = createTestState();
+        refreshFocusables(state);
+
+        const root = state.focusGroups['sidebar'];
+        const child = state.focusGroups['sidebar.menu'];
+        assert.ok(root);
+        assert.ok(child);
+        assert.equal(child.parent, root);
+        assert.equal(root.children.get('sidebar.menu'), child);
     });
 });
 
@@ -409,5 +681,314 @@ describe('findFocusGroupContainer', () => {
         inner.appendChild(leaf);
 
         assert.equal(findFocusGroupContainer(leaf), inner);
+    });
+});
+
+describe('focusGroups.enabled config', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => teardownDomEnv());
+
+    test('enabled=false disables data-focus-group discovery and membership', () => {
+        const container = attachElement(
+            createElement({ tagName: 'div', attrs: { 'data-focus-group': 'sidebar;boundary=contain' } })
+        );
+        const button = createElement({ tagName: 'button', rect: { width: 80, height: 30 } });
+        container.appendChild(button);
+        const state = createTestState([], {}, { focusGroups: { enabled: false } });
+
+        refreshFocusables(state);
+
+        assert.equal(state.focusableElements.length, 1, 'focusable itself is still discovered');
+        assert.equal(state.focusables[0]!.groupId, null);
+        assert.equal(Object.keys(state.focusGroups).length, 0);
+    });
+
+    test('default test config enables data-focus-group discovery', () => {
+        const container = attachElement(
+            createElement({ tagName: 'div', attrs: { 'data-focus-group': 'sidebar;boundary=contain' } })
+        );
+        const button = createElement({ tagName: 'button', rect: { width: 80, height: 30 } });
+        container.appendChild(button);
+        const state = createTestState([]);
+
+        refreshFocusables(state);
+
+        assert.equal(state.focusables[0]!.groupId, 'sidebar');
+        assert.ok(state.focusGroups.sidebar);
+    });
+});
+
+describe('focus-group scoring integration', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => teardownDomEnv());
+
+    test('boundary=contain permits nested child-group members but blocks elements outside the DOM container', () => {
+        const groupContainer = attachElement(createElement({ tagName: 'div', id: 'group-container' }));
+        const nestedContainer = createElement({ tagName: 'div', id: 'nested-group' });
+        groupContainer.appendChild(nestedContainer);
+
+        const current = createElement({
+            tagName: 'button',
+            id: 'direct-member',
+            rect: { x: 100, y: 100, width: 80, height: 30 },
+        });
+        const nested = createElement({
+            tagName: 'button',
+            id: 'nested-member',
+            rect: { x: 300, y: 100, width: 80, height: 30 },
+        });
+        const outside = attachElement(
+            createElement({
+                tagName: 'button',
+                id: 'outside-member',
+                rect: { x: 500, y: 100, width: 80, height: 30 },
+            })
+        );
+        groupContainer.appendChild(current);
+        nestedContainer.appendChild(nested);
+
+        const state = createTestState([current, nested, outside]);
+        state.currentIndex = 0;
+        const parent = new FocusGroup('sidebar', groupContainer, { boundary: 'contain' });
+        state.focusGroups = Object.create(null) as Record<string, FocusGroup>;
+        state.focusGroups.sidebar = parent;
+        state.focusables[0]!.groupId = 'sidebar';
+        state.focusables[1]!.groupId = 'sidebar.menu';
+
+        assert.equal(
+            findDirectionalCandidate(0, directionByName.right, state)?.data.element,
+            nested,
+            'nested descendant is inside the containment DOM boundary even though its nearest group id differs'
+        );
+
+        state.focusables = [state.focusables[0]!, state.focusables[2]!];
+        state.focusableElements = [current, outside];
+
+        assert.equal(
+            findDirectionalCandidate(0, directionByName.right, state),
+            null,
+            'element outside the group container remains blocked'
+        );
+    });
+
+    test('outer boundary=contain keeps its outer DOM scope for nested child-group members', () => {
+        const groupContainer = attachElement(createElement({ tagName: 'div' }));
+        const childContainer = createElement({ tagName: 'div' });
+        groupContainer.appendChild(childContainer);
+
+        const childMember = createElement({
+            tagName: 'button',
+            rect: { x: 100, y: 100, width: 80, height: 30 },
+        });
+        const parentMember = createElement({
+            tagName: 'button',
+            rect: { x: 300, y: 100, width: 80, height: 30 },
+        });
+        const outside = attachElement(
+            createElement({
+                tagName: 'button',
+                rect: { x: 500, y: 100, width: 80, height: 30 },
+            })
+        );
+        childContainer.appendChild(childMember);
+        groupContainer.appendChild(parentMember);
+
+        const state = createTestState([childMember, parentMember, outside]);
+        state.focusGroups = Object.create(null) as Record<string, FocusGroup>;
+        const parent = new FocusGroup('sidebar', groupContainer, { boundary: 'contain' });
+        const child = new FocusGroup('sidebar.menu', childContainer);
+        child.setParent(parent);
+        state.focusGroups.sidebar = parent;
+        state.focusGroups['sidebar.menu'] = child;
+        state.focusables[0]!.groupId = 'sidebar.menu';
+        state.focusables[1]!.groupId = 'sidebar';
+
+        assert.equal(
+            findDirectionalCandidate(0, directionByName.right, state)?.data.element,
+            parentMember,
+            'child member may move within the outer containment container'
+        );
+
+        state.focusables = [state.focusables[0]!, state.focusables[2]!];
+        state.focusableElements = [childMember, outside];
+        assert.equal(
+            findDirectionalCandidate(0, directionByName.right, state),
+            null,
+            'the same outer containment still blocks content outside the parent container'
+        );
+    });
+
+    test('boundary=stop also confines ordinary navigation inside the DOM container', () => {
+        const groupContainer = attachElement(createElement({ tagName: 'div' }));
+        const current = createElement({
+            tagName: 'button',
+            rect: { x: 100, y: 100, width: 80, height: 30 },
+        });
+        const outside = attachElement(
+            createElement({
+                tagName: 'button',
+                rect: { x: 300, y: 100, width: 80, height: 30 },
+            })
+        );
+        groupContainer.appendChild(current);
+
+        const state = createTestState([current, outside]);
+        state.focusGroups = Object.create(null) as Record<string, FocusGroup>;
+        state.focusGroups.sidebar = new FocusGroup('sidebar', groupContainer, { boundary: 'stop' });
+        state.focusables[0]!.groupId = 'sidebar';
+
+        assert.equal(findDirectionalCandidate(0, directionByName.right, state), null);
+    });
+
+    test('boundary=wrap stays inside the group even when global wrapping is disabled', () => {
+        const groupContainer = attachElement(createElement({ tagName: 'div' }));
+        const left = createElement({
+            tagName: 'button',
+            id: 'group-left',
+            rect: { x: 100, y: 100, width: 80, height: 30 },
+        });
+        const right = createElement({
+            tagName: 'button',
+            id: 'group-right',
+            rect: { x: 300, y: 100, width: 80, height: 30 },
+        });
+        const outside = attachElement(
+            createElement({
+                tagName: 'button',
+                id: 'outside',
+                rect: { x: 420, y: 100, width: 80, height: 30 },
+            })
+        );
+        groupContainer.appendChild(left);
+        groupContainer.appendChild(right);
+
+        const state = createTestState([left, right, outside], {}, { wrapNavigation: false });
+        state.focusGroups = Object.create(null) as Record<string, FocusGroup>;
+        state.focusGroups.sidebar = new FocusGroup('sidebar', groupContainer, { boundary: 'wrap' });
+        state.focusables[0]!.groupId = 'sidebar';
+        state.focusables[1]!.groupId = 'sidebar';
+
+        const candidate = findDirectionalCandidate(1, directionByName.right, state);
+        assert.equal(candidate?.data.element, left, 'wrap fallback must choose the opposite in-group edge');
+        assert.equal(candidate?.passIndex, -1);
+    });
+
+    test('global wrapNavigation cannot escape boundary=contain', () => {
+        const groupContainer = attachElement(createElement({ tagName: 'div' }));
+        const left = createElement({
+            tagName: 'button',
+            rect: { x: 100, y: 100, width: 80, height: 30 },
+        });
+        const right = createElement({
+            tagName: 'button',
+            rect: { x: 300, y: 100, width: 80, height: 30 },
+        });
+        const outside = attachElement(
+            createElement({
+                tagName: 'button',
+                rect: { x: 500, y: 100, width: 80, height: 30 },
+            })
+        );
+        groupContainer.appendChild(left);
+        groupContainer.appendChild(right);
+
+        const state = createTestState([left, right, outside], {}, { wrapNavigation: true });
+        state.focusGroups = Object.create(null) as Record<string, FocusGroup>;
+        state.focusGroups.sidebar = new FocusGroup('sidebar', groupContainer, { boundary: 'contain' });
+        state.focusables[0]!.groupId = 'sidebar';
+        state.focusables[1]!.groupId = 'sidebar';
+
+        assert.equal(findDirectionalCandidate(1, directionByName.right, state), null);
+    });
+
+    test('enterMode=first constrains group entry to the first scanned member', () => {
+        const groupContainer = attachElement(createElement({ tagName: 'div' }));
+        const outside = attachElement(
+            createElement({
+                tagName: 'button',
+                rect: { x: 0, y: 100, width: 80, height: 30 },
+            })
+        );
+        const first = createElement({
+            tagName: 'button',
+            rect: { x: 260, y: 100, width: 80, height: 30 },
+        });
+        const nearerSecond = createElement({
+            tagName: 'button',
+            rect: { x: 140, y: 100, width: 80, height: 30 },
+        });
+        // Scan/member order is document order, not visual order.
+        groupContainer.appendChild(first);
+        groupContainer.appendChild(nearerSecond);
+
+        const state = createTestState([outside, first, nearerSecond]);
+        state.focusGroups = Object.create(null) as Record<string, FocusGroup>;
+        const group = new FocusGroup('sidebar', groupContainer, { enterMode: 'first' });
+        state.focusGroups.sidebar = group;
+        group.addMember(state.focusables[1]!);
+        group.addMember(state.focusables[2]!);
+
+        assert.equal(findDirectionalCandidate(0, directionByName.right, state)?.data.element, first);
+    });
+
+    test('enterMode=last uses the remembered member and falls back to first without memory', () => {
+        const groupContainer = attachElement(createElement({ tagName: 'div' }));
+        const outside = attachElement(
+            createElement({
+                tagName: 'button',
+                rect: { x: 0, y: 100, width: 80, height: 30 },
+            })
+        );
+        const first = createElement({
+            tagName: 'button',
+            rect: { x: 260, y: 100, width: 80, height: 30 },
+        });
+        const second = createElement({
+            tagName: 'button',
+            rect: { x: 140, y: 100, width: 80, height: 30 },
+        });
+        groupContainer.appendChild(first);
+        groupContainer.appendChild(second);
+
+        const state = createTestState([outside, first, second]);
+        state.focusGroups = Object.create(null) as Record<string, FocusGroup>;
+        const group = new FocusGroup('sidebar', groupContainer, { enterMode: 'last' });
+        state.focusGroups.sidebar = group;
+        group.addMember(state.focusables[1]!);
+        group.addMember(state.focusables[2]!);
+
+        assert.equal(
+            findDirectionalCandidate(0, directionByName.right, state)?.data.element,
+            first,
+            'no memory falls back to the first member'
+        );
+
+        group.updateLastFocused(state.focusables[2]!);
+        assert.equal(
+            findDirectionalCandidate(0, directionByName.right, state)?.data.element,
+            second,
+            'valid memory wins over document order and geometric proximity'
+        );
+    });
+
+    test('remember=false disables enterMode=last memory for that group', () => {
+        const groupContainer = attachElement(createElement({ tagName: 'div' }));
+        const first = createElement({ tagName: 'button' });
+        const second = createElement({ tagName: 'button' });
+        groupContainer.appendChild(first);
+        groupContainer.appendChild(second);
+
+        const state = createTestState([first, second]);
+        const group = new FocusGroup('sidebar', groupContainer, { enterMode: 'last', rememberLast: false });
+        group.addMember(state.focusables[0]!);
+        group.addMember(state.focusables[1]!);
+
+        group.updateLastFocused(state.focusables[1]!);
+        assert.equal(group.lastFocused, null, 'remember=false must not retain memory');
+        assert.equal(
+            group.getPreferredEntry()?.element,
+            first,
+            'enterMode=last falls back to first without memory'
+        );
     });
 });

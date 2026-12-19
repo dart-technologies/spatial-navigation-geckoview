@@ -11,7 +11,7 @@
  */
 
 import { BaseMessagingAdapter } from './adapter';
-import { createLogger } from '../utils/logger';
+import { createLogger, debugLog, infoLog } from '../utils/logger';
 import type { OutboundMessage } from './types';
 
 const log = createLogger('Messaging');
@@ -38,20 +38,20 @@ export class NoopMessagingAdapter extends BaseMessagingAdapter {
     async connect(): Promise<void> {
         this.setState('connected');
         if (this._verbose) {
-            log.info('noop adapter connected (no-op mode)');
+            infoLog(log, 'noop adapter connected (no-op mode)');
         }
     }
 
     disconnect(): void {
         this.setState('disconnected');
         if (this._verbose) {
-            log.info('noop adapter disconnected');
+            infoLog(log, 'noop adapter disconnected');
         }
     }
 
     send(message: OutboundMessage): boolean {
         if (this._verbose) {
-            log.debug('noop adapter message dropped', message.type);
+            debugLog(log, 'noop adapter message dropped', message.type);
         }
         return true;
     }

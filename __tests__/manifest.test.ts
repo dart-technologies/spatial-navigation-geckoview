@@ -17,7 +17,7 @@ const manifestPath = resolve(here, '../extension/manifest.json');
 const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
     permissions?: string[];
     web_accessible_resources?: string[];
-    content_scripts?: Array<{ matches?: string[] }>;
+    content_scripts?: Array<{ matches?: string[]; all_frames?: boolean }>;
 };
 
 describe('extension/manifest.json', () => {
@@ -27,6 +27,16 @@ describe('extension/manifest.json', () => {
             assert.ok(
                 !/debug/i.test(entry),
                 `web_accessible_resources must not expose debug bundles (found "${entry}")`
+            );
+        }
+    });
+
+    test('content script is limited to top-level frames', () => {
+        for (const script of manifest.content_scripts ?? []) {
+            assert.equal(
+                script.all_frames,
+                false,
+                'native-messaging-capable content script must not be injected into every embedded iframe'
             );
         }
     });

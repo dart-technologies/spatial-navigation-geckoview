@@ -13,9 +13,10 @@
 import { test, describe, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { generateShadowCSS } from '../core/overlay';
+import { ensureOverlay, generateShadowCSS, refreshOverlayConfig } from '../core/overlay';
+import { ensurePreviewElements } from '../core/preview';
 import { getConfig } from '../core/config';
-import { setupDomEnv, teardownDomEnv } from './helpers/dom_env';
+import { setupDomEnv, teardownDomEnv, createTestState } from './helpers/dom_env';
 
 const globalScope = globalThis as { spatialNavConfig?: Record<string, unknown> };
 
@@ -91,5 +92,73 @@ describe('generateShadowCSS — color injection guard (regression)', () => {
         } finally {
             delete globalScope.spatialNavConfig;
         }
+    });
+});
+
+describe('overlay point-of-use numeric hardening (mutable published state)', () => {
+    test('post-init config mutation cannot smuggle extreme z-index into the overlay host', () => {
+        const state = createTestState([]);
+        state.config.overlayZIndex = Number.MAX_SAFE_INTEGER;
+        state.config.outlineWidth = 10000;
+        state.config.outlineOffset = -10000;
+        ensureOverlay(state.config, state);
+
+        const host = document.getElementById('spatnav-focus-host');
+        assert.ok(host);
+        const z = Number.parseInt(host!.style.zIndex, 10);
+        assert.ok(z <= 2147483644, `z-index must stay in valid int32 headroom, got ${host!.style.zIndex}`);
+        assert.ok(z >= 1);
+    });
+
+    test('post-init safeAreaMargin mutation is clamped rather than making the ring vanish', () => {
+        const state = createTestState([]);
+        state.config.safeAreaMargin = Number.MAX_SAFE_INTEGER;
+        state.config.overlayZIndex = 100;
+        ensureOverlay(state.config, state);
+        assert.equal(document.getElementById('spatnav-focus-host') !== null, true);
+    });
+});
+
+describe('overlay recreation and runtime config refresh', () => {
+    test('recreating the overlay invalidates detached preview element references', () => {
+        const state = createTestState([]);
+        ensureOverlay(state.config, state);
+        const firstPreviews = ensurePreviewElements(state);
+        assert.ok(firstPreviews);
+        const firstLayer = state.previewLayer;
+        assert.ok(firstLayer);
+
+        ensureOverlay(state.config, state);
+
+        assert.notEqual(state.previewLayer, firstLayer);
+        assert.equal(state.previewElements, null);
+        const secondPreviews = ensurePreviewElements(state);
+        assert.ok(secondPreviews);
+        assert.notEqual(secondPreviews!.right.container, firstPreviews!.right.container);
+        assert.equal(secondPreviews!.right.container.parentElement, state.previewLayer);
+    });
+
+    test('refreshOverlayConfig updates shadow CSS, theme, and layer in place', () => {
+        const state = createTestState([]);
+        ensureOverlay(state.config, state);
+        const host = state.overlayHost;
+        const overlay = state.overlay;
+        const previews = ensurePreviewElements(state);
+        assert.ok(host && overlay && previews);
+
+        state.config.color = '#ff0000';
+        state.config.overlayTheme = 'high-contrast';
+        state.config.overlayZIndex = 12345;
+        refreshOverlayConfig(state.config, state);
+
+        assert.equal(state.overlayHost, host, 'config refresh must not recreate the overlay host');
+        assert.equal(state.overlay, overlay, 'config refresh must preserve overlay element state');
+        assert.equal(state.previewElements, previews, 'config refresh must preserve preview references');
+        assert.equal(host!.style.zIndex, '12345');
+        assert.equal(host!.getAttribute('data-spatnav-theme'), 'high-contrast');
+        assert.match(
+            host!.shadowRoot?.querySelector('style')?.textContent ?? '',
+            /--sn-focus-rgb: 255, 0, 0/
+        );
     });
 });

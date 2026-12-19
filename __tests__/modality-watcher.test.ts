@@ -213,8 +213,8 @@ describe('buildDefaultModalityPostback', () => {
         postback('touch');
 
         assert.equal(sent.length, 1);
-        assert.equal(sent[0].type, 'inputModalityChange');
-        assert.equal(sent[0].modality, 'touch');
+        assert.equal(sent[0]!.type, 'inputModalityChange');
+        assert.equal(sent[0]!.modality, 'touch');
     });
 
     test('writes the back-compat title-channel postback then restores', async () => {
@@ -234,6 +234,16 @@ describe('buildDefaultModalityPostback', () => {
         // The restoration uses `setTimeout(..., 0)` — wait for the macrotask.
         await new Promise((resolve) => setTimeout(resolve, 5));
         assert.equal(document.title, 'Real Page Title', 'original title is restored');
+    });
+
+    test('does not clobber a page title written after the control pulse', async () => {
+        const postback = buildDefaultModalityPostback(() => {});
+        document.title = 'Before Pulse';
+        postback('touch');
+        document.title = 'Page Won The Race';
+
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        assert.equal(document.title, 'Page Won The Race');
     });
 
     test('skips title writes when document is undefined', () => {

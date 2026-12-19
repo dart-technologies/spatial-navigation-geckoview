@@ -16,10 +16,13 @@ import {
     type Direction,
     type DistanceFunction,
     type ScoringMode,
+    type SpatialNavConfig,
 } from './config';
 import type { SpatialNavState, FocusableEntry } from './state';
+import { findBoundaryScopedGroup } from './focus_group';
 import { getEffectiveScoringMode, hasNavigationContainment } from '../utils/css-properties';
-import { createLogger } from '../utils/logger';
+import { containsShadowAware } from '../utils/dom-walk';
+import { createLogger, debugLog } from '../utils/logger';
 
 const log = createLogger('Scoring');
 
@@ -112,9 +115,10 @@ export function computeDirectionalMetrics(
     current: FocusableEntry,
     candidate: FocusableEntry,
     direction: Direction,
-    options: ScoringOptions
+    options: ScoringOptions,
+    configOverride?: SpatialNavConfig
 ): DirectionalMetrics | null {
-    const config = getConfig();
+    const config = configOverride ?? getConfig();
     const axis = direction.axis;
     const sign = direction.sign;
     const strictEdges = options.strictEdges !== false;
@@ -193,7 +197,7 @@ export function chooseBestCandidate(
     options: ScoringOptions,
     state: SpatialNavState
 ): NavigationCandidate | null {
-    const config = getConfig();
+    const config = state.config;
     const currentEntry = state.focusables[currentIndex];
     if (!currentEntry || !currentEntry.element) {
         return null;
@@ -210,14 +214,26 @@ export function chooseBestCandidate(
 
     const effectiveScoringMode =
         config.useCSSProperties && currentEntry.element
-            ? getEffectiveScoringMode(currentEntry.element)
+            ? getEffectiveScoringMode(currentEntry.element, config)
             : (options.scoringMode ?? config.scoringMode ?? 'geometric');
     const gridBonus = effectiveScoringMode === 'grid' ? SCORING_CONSTANTS.GRID_BONUS : 0;
 
     const containmentInfo =
         config.useCSSProperties && currentEntry.element
-            ? hasNavigationContainment(currentEntry.element)
+            ? hasNavigationContainment(currentEntry.element, config)
             : { contained: false, container: null };
+
+    const currentGroupId = currentEntry.groupId;
+    const currentGroup = currentGroupId ? state.focusGroups[currentGroupId] : undefined;
+    // Every non-exit group boundary confines ordinary directional movement to
+    // the DOM container that locally declares the boundary. Looking only at the
+    // nearest child group's inherited effective boundary would incorrectly
+    // shrink an outer `contain`/`wrap` scope to the child container. `wrap`
+    // differs only in the boundary fallback: it wraps within that same
+    // container instead of exiting or stopping.
+    const confinedGroup = currentGroup
+        ? findBoundaryScopedGroup(currentGroup, ['contain', 'stop', 'wrap'])
+        : null;
 
     const candidates: NavigationCandidate[] = [];
 
@@ -227,9 +243,16 @@ export function chooseBestCandidate(
         const candidateEntry = state.focusables[i];
         if (!candidateEntry || !candidateEntry.element) continue;
 
-        updateEntryGeometry(candidateEntry, state);
+        // Per-candidate isolation (R17-06): updateEntryGeometry reads
+        // attacker-overridable rect accessors — one throwing candidate must
+        // degrade to skipped, not abort scoring for the whole batch.
+        try {
+            updateEntryGeometry(candidateEntry, state);
+        } catch {
+            continue;
+        }
 
-        const minSize = config.minElementSize || 1;
+        const minSize = config.minElementSize ?? 1;
         if (!candidateEntry.rect || candidateEntry.width < minSize || candidateEntry.height < minSize) {
             continue;
         }
@@ -240,17 +263,27 @@ export function chooseBestCandidate(
 
         // CSS containment: stay within the container if current element is contained.
         if (containmentInfo.contained && containmentInfo.container && candidateEntry.element) {
-            if (!containmentInfo.container.contains(candidateEntry.element)) {
+            if (!containsShadowAware(containmentInfo.container, candidateEntry.element)) {
                 continue;
             }
         }
 
-        const metrics = computeDirectionalMetrics(currentEntry, candidateEntry, direction, {
-            strictEdges,
-            allowOverlap,
-            overlapThreshold: options.overlapThreshold,
-            distanceFunction: options.distanceFunction,
-        });
+        const metrics = computeDirectionalMetrics(
+            currentEntry,
+            candidateEntry,
+            direction,
+            {
+                strictEdges,
+                allowOverlap,
+                ...(options.overlapThreshold !== undefined
+                    ? { overlapThreshold: options.overlapThreshold }
+                    : {}),
+                ...(options.distanceFunction !== undefined
+                    ? { distanceFunction: options.distanceFunction }
+                    : {}),
+            },
+            config
+        );
 
         if (!metrics) continue;
 
@@ -265,31 +298,35 @@ export function chooseBestCandidate(
         }
 
         // Focus group logic — see SCORING_CONSTANTS for the bonus hierarchy rationale.
-        const currentGroupId = currentEntry.groupId;
         const candidateGroupId = candidateEntry.groupId;
 
-        if (currentGroupId) {
-            const currentGroup = state.focusGroups[currentGroupId];
-            const isSameGroup = currentGroupId === candidateGroupId;
+        // Non-exit boundaries don't allow crossing the group's DOM boundary.
+        // Group membership is nearest-container based, so exact-id equality
+        // would wrongly forbid movement into nested child groups that are
+        // still physically inside the containing region.
+        if (confinedGroup && !containsShadowAware(confinedGroup.element, candidateEntry.element)) {
+            continue;
+        }
 
-            // Boundary: contain → don't allow crossing the group's boundary
-            if (currentGroup && currentGroup.options.boundary === 'contain' && !isSameGroup) {
-                continue;
-            }
-
-            if (isSameGroup) {
-                score -= SCORING_CONSTANTS.SAME_GROUP_BONUS;
-            }
+        if (currentGroupId && currentGroupId === candidateGroupId) {
+            score -= SCORING_CONSTANTS.SAME_GROUP_BONUS;
         }
 
         if (candidateGroupId && candidateGroupId !== currentGroupId) {
             const candidateGroup = state.focusGroups[candidateGroupId];
-            // enterMode=last: only allow entry via the remembered last-focused element.
-            if (candidateGroup && candidateGroup.options.enterMode === 'last' && candidateGroup.lastFocused) {
-                if (candidateEntry.element !== candidateGroup.lastFocused.element) {
-                    continue;
+            if (candidateGroup) {
+                const enterMode = candidateGroup.getEffectiveOptions().enterMode;
+                // first/last constrain the entry point. `last` falls back to
+                // the first member when there is no valid remembered focus.
+                if (enterMode === 'first' || enterMode === 'last') {
+                    const preferred = candidateGroup.getPreferredEntry();
+                    if (preferred && candidateEntry.element !== preferred.element) {
+                        continue;
+                    }
+                    if (enterMode === 'last') {
+                        score -= SCORING_CONSTANTS.GROUP_ENTER_LAST_BONUS;
+                    }
                 }
-                score -= SCORING_CONSTANTS.GROUP_ENTER_LAST_BONUS;
             }
         }
 
@@ -329,7 +366,7 @@ export function chooseBestCandidate(
         return a.metrics.distance - b.metrics.distance;
     });
 
-    return candidates[0];
+    return candidates[0] ?? null;
 }
 
 /**
@@ -393,18 +430,24 @@ export function findDirectionalCandidate(
         },
     ];
 
-    for (let i = 0; i < passes.length; i++) {
-        const candidate = chooseBestCandidate(currentIndex, direction, passes[i], state);
+    for (const [i, passOptions] of passes.entries()) {
+        const candidate = chooseBestCandidate(currentIndex, direction, passOptions, state);
         if (candidate) {
             candidate.passIndex = i;
             return candidate;
         }
     }
 
-    log.debug(`no candidate for ${direction.name} after ${passes.length} passes`);
+    debugLog(log, `no candidate for ${direction.name} after ${passes.length} passes`);
 
-    const config = getConfig();
-    if (config.wrapNavigation) {
+    const config = state.config;
+    const currentEntry = state.focusables[currentIndex];
+    const currentGroup = currentEntry?.groupId ? state.focusGroups[currentEntry.groupId] : undefined;
+    const boundaryScope = currentGroup
+        ? findBoundaryScopedGroup(currentGroup, ['wrap', 'contain', 'stop'])
+        : null;
+    const groupWraps = boundaryScope?.options.boundary === 'wrap';
+    if (config.wrapNavigation || groupWraps) {
         return findWrapCandidate(currentIndex, direction, state);
     }
     return null;
@@ -423,7 +466,20 @@ export function findWrapCandidate(
     if (!currentEntry || !currentEntry.element) return null;
 
     updateEntryGeometry(currentEntry, state);
-    const config = getConfig();
+    const config = state.config;
+
+    const currentGroup = currentEntry.groupId ? state.focusGroups[currentEntry.groupId] : undefined;
+    const boundaryScope = currentGroup
+        ? findBoundaryScopedGroup(currentGroup, ['wrap', 'contain', 'stop'])
+        : null;
+    // Contained/stopped groups never wrap out of their region, even when the
+    // global wrapNavigation escape hatch is enabled. A wrap-boundary group is
+    // the inverse: wrapping is allowed, but only among members inside the DOM
+    // container that declares the wrap scope (including nested child groups).
+    if (boundaryScope?.options.boundary === 'contain' || boundaryScope?.options.boundary === 'stop') {
+        return null;
+    }
+    const wrapRestrictedGroup = boundaryScope?.options.boundary === 'wrap' ? boundaryScope : null;
 
     const useGridAlignment = config.scoringMode === 'grid';
     const tolerance = config.gridAlignmentTolerance;
@@ -441,8 +497,15 @@ export function findWrapCandidate(
         const entry = state.focusables[i];
         if (!entry || !entry.element) continue;
 
-        updateEntryGeometry(entry, state);
+        // Per-candidate isolation (R18-02): same containment as
+        // chooseBestCandidate — one throwing entry must not abort wrap scoring.
+        try {
+            updateEntryGeometry(entry, state);
+        } catch {
+            continue;
+        }
         if (!entry.rect || entry.width <= 1 || entry.height <= 1) continue;
+        if (wrapRestrictedGroup && !containsShadowAware(wrapRestrictedGroup.element, entry.element)) continue;
 
         const gridAligned = useGridAlignment
             ? isGridAligned(currentEntry, entry, direction, tolerance)
@@ -482,6 +545,7 @@ export function findWrapCandidate(
     });
 
     const best = candidates[0];
+    if (!best) return null;
 
     return {
         index: best.index,

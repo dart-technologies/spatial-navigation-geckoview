@@ -2,9 +2,9 @@
  * Integration tests for messaging adapters.
  *
  * Covers the cross-platform contract: factory detection, NoopMessagingAdapter
- * always-available behaviour, and GeckoViewMessagingAdapter's connect/queue/
- * reconnect lifecycle. We mock the `browser.runtime` global so tests run
- * under plain Node without a WebExtension host.
+ * always-available behaviour, and GeckoViewMessagingAdapter's validated
+ * sendNative/connectNative/background-relay lifecycle. WebExtension runtime
+ * APIs are mocked so tests run under plain Node.
  */
 
 import { test, describe, beforeEach, afterEach } from 'node:test';
@@ -17,6 +17,7 @@ import {
     detectPlatform,
 } from '../messaging';
 import type { OutboundMessage, InboundMessage } from '../messaging';
+import { sanitizeOutboundMessage } from '../messaging/schema';
 
 // ---------------------------------------------------------------------------
 // Test harness
@@ -43,12 +44,13 @@ function makeListener<T>(): MockListener<T> {
 interface MockPort {
     name: string;
     sent: unknown[];
+    disconnect?: () => void;
     onMessage: MockListener<unknown>;
     onDisconnect: MockListener<void>;
     postMessage: (m: unknown) => void;
 }
 
-function makePort(name = 'spatial-nav-content'): MockPort {
+function makePort(name = 'flutter_geckoview'): MockPort {
     const sent: unknown[] = [];
     const onMessage = makeListener<unknown>();
     const onDisconnect = makeListener<void>();
@@ -64,9 +66,9 @@ function makePort(name = 'spatial-nav-content'): MockPort {
 }
 
 interface MockBrowserRuntime {
-    connect?: (opts: { name: string }) => MockPort;
+    connectNative?: (appId: string) => MockPort;
     sendNativeMessage?: (appId: string, message: unknown) => Promise<unknown>;
-    sendMessage?: (...args: unknown[]) => unknown;
+    sendMessage?: (msg: unknown, callback?: (response: unknown) => void) => Promise<unknown> | undefined;
     onMessage?: { addListener: (cb: unknown) => void };
 }
 
@@ -91,6 +93,25 @@ function withMockBrowser(runtime: MockBrowserRuntime, fn: () => void | Promise<v
         else globalScope.browser = prior;
         throw e;
     }
+}
+
+function validInit(): OutboundMessage {
+    return {
+        type: 'spatialNavInit',
+        version: '3.2.0',
+        url: 'https://example.test/',
+    } as OutboundMessage;
+}
+
+async function settle(): Promise<void> {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+/** Drive the first successful one-shot send that unlocks connectNative. */
+async function unlockNativePort(adapter: GeckoViewMessagingAdapter): Promise<void> {
+    assert.equal(adapter.send(validInit()), true);
+    await settle();
+    await settle();
 }
 
 // ---------------------------------------------------------------------------
@@ -157,78 +178,327 @@ describe('GeckoViewMessagingAdapter', () => {
         assert.equal(a.isAvailable(), false);
     });
 
-    test('isAvailable reports true when browser.runtime.connect exists', async () => {
-        await withMockBrowser({ connect: () => port }, () => {
-            const a = new GeckoViewMessagingAdapter();
-            assert.equal(a.isAvailable(), true);
+    test('isAvailable reports true for sendMessage or sendNativeMessage runtimes', async () => {
+        await withMockBrowser({ sendMessage: () => undefined }, () => {
+            assert.equal(new GeckoViewMessagingAdapter().isAvailable(), true);
+        });
+        await withMockBrowser({ sendNativeMessage: async () => undefined }, () => {
+            assert.equal(new GeckoViewMessagingAdapter().isAvailable(), true);
         });
     });
 
-    test('connect uses port and flushes queued messages', async () => {
-        await withMockBrowser({ connect: () => port }, async () => {
+    test('first send probes with sendNativeMessage, locks host, then opens connectNative port', async () => {
+        const nativeSent: Array<{ appId: string; message: unknown }> = [];
+        const connectedApps: string[] = [];
+        await withMockBrowser(
+            {
+                sendNativeMessage: async (appId, message) => {
+                    nativeSent.push({ appId, message });
+                    return undefined;
+                },
+                connectNative: (appId) => {
+                    connectedApps.push(appId);
+                    return port;
+                },
+            },
+            async () => {
+                const a = new GeckoViewMessagingAdapter();
+                await a.connect();
+                assert.equal(a.state, 'connected');
+                assert.deepEqual(connectedApps, [], 'connectNative is not attempted before host lock-in');
+
+                await unlockNativePort(a);
+
+                assert.equal(nativeSent.length, 1);
+                assert.equal(nativeSent[0]!.appId, 'flutter_geckoview');
+                assert.deepEqual(connectedApps, ['flutter_geckoview']);
+
+                assert.equal(
+                    a.send({ type: 'inputModalityChange', modality: 'hardware-nav' } as OutboundMessage),
+                    true
+                );
+                assert.equal(port.sent.length, 1, 'subsequent valid sends use the locked native port');
+                assert.equal(nativeSent.length, 1, 'port path does not duplicate through sendNativeMessage');
+            }
+        );
+    });
+
+    test('queued message flushes after connect without livelocking when requeued', async () => {
+        delete globalScope.browser;
+        const a = new GeckoViewMessagingAdapter();
+        assert.equal(a.send(validInit()), false, 'no runtime queues the valid message');
+
+        await withMockBrowser(
+            {
+                sendMessage: () => {
+                    throw new Error('relay down');
+                },
+            },
+            async () => {
+                // If flushQueue loops over messages it synchronously requeues, this
+                // connect never completes. Successful completion is the regression assertion.
+                await a.connect();
+                assert.equal(a.state, 'connected');
+                a.disconnect();
+            }
+        );
+    });
+
+    test('local connect completion does not reset the retry backoff counter', async () => {
+        await withMockBrowser({ sendMessage: () => undefined }, async () => {
+            const a = new GeckoViewMessagingAdapter();
+            (a as unknown as { reconnectAttempts: number }).reconnectAttempts = 3;
+
+            await a.connect();
+
+            assert.equal(
+                (a as unknown as { reconnectAttempts: number }).reconnectAttempts,
+                3,
+                'asynchronous send failure must not be mistaken for proof of native connectivity'
+            );
+            a.disconnect();
+        });
+    });
+
+    test('background relay success=false requeues instead of silently dropping the message', async () => {
+        await withMockBrowser(
+            { sendMessage: async () => ({ success: false, error: 'native unavailable' }) },
+            async () => {
+                const a = new GeckoViewMessagingAdapter();
+                await a.connect();
+
+                assert.equal(a.send(validInit()), true);
+                await settle();
+                await settle();
+
+                assert.equal((a as unknown as { messageQueue: unknown[] }).messageQueue.length, 1);
+                assert.equal((a as unknown as { reconnectAttempts: number }).reconnectAttempts, 1);
+                a.disconnect();
+            }
+        );
+    });
+
+    test('default transport is the background relay — a never-settling direct send is never used', async () => {
+        // The documented integration registers the EXTENSION-level delegate,
+        // which only the relay reaches. Direct content-script sends route to
+        // the session delegate — absent in documented hosts — where they can
+        // stay pending forever. Regression test for the review finding: with
+        // BOTH methods exposed, the adapter must not even attempt the direct
+        // transport by default.
+        let directAttempts = 0;
+        const relayed: unknown[] = [];
+        await withMockBrowser(
+            {
+                sendNativeMessage: async () => {
+                    directAttempts++;
+                    return new Promise(() => {}); // never settles — the documented-host black hole
+                },
+                sendMessage: async (msg) => {
+                    relayed.push(msg);
+                    return { success: true };
+                },
+            },
+            async () => {
+                const a = new GeckoViewMessagingAdapter();
+                await a.connect();
+                assert.equal(a.send(validInit()), true);
+                await settle();
+                await settle();
+                assert.equal(relayed.length, 1, 'the init message must reach the working relay');
+                assert.equal((relayed[0] as { type: string }).type, 'spatialNavInit');
+                assert.equal(
+                    directAttempts,
+                    0,
+                    'the pending-forever session transport must not be probed by default'
+                );
+                a.disconnect();
+            }
+        );
+    });
+
+    test('direct rejection falls through to the relay for that message', async () => {
+        // Opted-into-direct deployments still recover when the session
+        // transport definitively fails — rejection must not retry the same
+        // broken transport forever.
+        const relayed: unknown[] = [];
+        await withMockBrowser(
+            {
+                sendNativeMessage: async () => {
+                    throw new Error('session delegate absent');
+                },
+                sendMessage: async (msg) => {
+                    relayed.push(msg);
+                    return { success: true };
+                },
+            },
+            async () => {
+                const a = new GeckoViewMessagingAdapter({ preferDirectNativeTransport: true });
+                await a.connect();
+                assert.equal(a.send(validInit()), true);
+                await settle();
+                await settle();
+                await settle();
+                assert.equal(relayed.length, 1, 'the rejected direct send must fall through to the relay');
+                assert.equal(
+                    (a as unknown as { messageQueue: unknown[] }).messageQueue.length,
+                    0,
+                    'a relay-delivered message must not also queue'
+                );
+                a.disconnect();
+            }
+        );
+    });
+
+    test('opt-in prefers the direct transport when both methods exist', async () => {
+        let directAttempts = 0;
+        let relayAttempts = 0;
+        await withMockBrowser(
+            {
+                sendNativeMessage: async () => {
+                    directAttempts++;
+                    return undefined;
+                },
+                sendMessage: async () => {
+                    relayAttempts++;
+                    return { success: true };
+                },
+            },
+            async () => {
+                const a = new GeckoViewMessagingAdapter({ preferDirectNativeTransport: true });
+                await a.connect();
+                assert.equal(a.send(validInit()), true);
+                await settle();
+                await settle();
+                assert.ok(directAttempts > 0, 'opted-in direct transport must be attempted first');
+                assert.equal(relayAttempts, 0, 'relay must not duplicate a successful direct send');
+                a.disconnect();
+            }
+        );
+    });
+
+    test('successful native send resets the retry backoff counter', async () => {
+        await withMockBrowser({ sendNativeMessage: async () => undefined }, async () => {
             const a = new GeckoViewMessagingAdapter();
             await a.connect();
-            assert.equal(a.state, 'connected');
+            (a as unknown as { reconnectAttempts: number }).reconnectAttempts = 3;
 
-            a.send({ type: 'spatialNavInit', version: '3.0.0' } as OutboundMessage);
-            assert.equal(port.sent.length, 1);
+            assert.equal(a.send(validInit()), true);
+            await settle();
+            await settle();
 
-            const sent = port.sent[0] as { type: string; timestamp?: number };
-            assert.equal(sent.type, 'spatialNavInit');
-            assert.equal(typeof sent.timestamp, 'number');
+            assert.equal((a as unknown as { reconnectAttempts: number }).reconnectAttempts, 0);
+            a.disconnect();
         });
+    });
+
+    test('disconnect closes the native port when the runtime port supports it', async () => {
+        let disconnected = 0;
+        const disconnectingPort = {
+            ...port,
+            disconnect: () => {
+                disconnected++;
+            },
+        };
+        await withMockBrowser(
+            {
+                sendNativeMessage: async () => undefined,
+                connectNative: () => disconnectingPort,
+            },
+            async () => {
+                const a = new GeckoViewMessagingAdapter();
+                await a.connect();
+                await unlockNativePort(a);
+
+                a.disconnect();
+
+                assert.equal(disconnected, 1, 'native port must not keep delivering stale inbound commands');
+            }
+        );
     });
 
     test('inbound messages are dispatched to onMessage subscribers', async () => {
-        await withMockBrowser({ connect: () => port }, async () => {
-            const a = new GeckoViewMessagingAdapter();
-            await a.connect();
+        await withMockBrowser(
+            {
+                sendNativeMessage: async () => undefined,
+                connectNative: () => port,
+            },
+            async () => {
+                const a = new GeckoViewMessagingAdapter();
+                await a.connect();
+                await unlockNativePort(a);
 
-            const received: InboundMessage[] = [];
-            a.onMessage((m) => received.push(m));
+                const received: InboundMessage[] = [];
+                a.onMessage((m) => received.push(m));
 
-            port.onMessage.fire({ type: 'navigate', direction: 'down' });
+                port.onMessage.fire({ type: 'navigate', direction: 'down' });
 
-            assert.equal(received.length, 1);
-            assert.equal(received[0].type, 'navigate');
-        });
+                assert.equal(received.length, 1);
+                assert.equal(received[0]!.type, 'navigate');
+            }
+        );
     });
 
-    test('drops malformed inbound messages at the port boundary (L2)', async () => {
-        await withMockBrowser({ connect: () => port }, async () => {
-            const a = new GeckoViewMessagingAdapter();
-            await a.connect();
+    test('drops malformed, unknown, or outbound-shaped inbound messages at the port boundary', async () => {
+        await withMockBrowser(
+            {
+                sendNativeMessage: async () => undefined,
+                connectNative: () => port,
+            },
+            async () => {
+                const a = new GeckoViewMessagingAdapter();
+                await a.connect();
+                await unlockNativePort(a);
 
-            const received: InboundMessage[] = [];
-            a.onMessage((m) => received.push(m));
+                const received: InboundMessage[] = [];
+                a.onMessage((m) => received.push(m));
 
-            // None of these have a string `type` — all dropped.
-            port.onMessage.fire(null);
-            port.onMessage.fire('a string');
-            port.onMessage.fire(42);
-            port.onMessage.fire({ noType: true });
-            port.onMessage.fire({ type: 123 });
-            assert.equal(received.length, 0, 'malformed inbound messages are dropped');
+                port.onMessage.fire(null);
+                port.onMessage.fire('a string');
+                port.onMessage.fire(42);
+                port.onMessage.fire({ noType: true });
+                port.onMessage.fire({ type: 123 });
+                port.onMessage.fire({ type: 'not-a-real-inbound-type' });
+                port.onMessage.fire({ type: 'simulateClick', x: 1, y: 2 });
+                port.onMessage.fire({ type: 'navigate' });
+                assert.equal(received.length, 0, 'malformed inbound messages are dropped');
 
-            // A well-formed message still gets through.
-            port.onMessage.fire({ type: 'refresh' });
-            assert.equal(received.length, 1);
-            assert.equal(received[0].type, 'refresh');
-        });
+                port.onMessage.fire({ type: 'refresh' });
+                assert.equal(received.length, 1);
+                assert.equal(received[0]!.type, 'refresh');
+            }
+        );
     });
 
-    test('queues messages when no connection is available', async () => {
-        delete globalScope.browser;
-        const a = new GeckoViewMessagingAdapter();
-        const result = a.send({ type: 'spatialNavInit' } as OutboundMessage);
-        assert.equal(result, false, 'send returns false when not connected');
+    test('invalid outbound protocol payloads are dropped instead of queued or sent', async () => {
+        const nativeSent: unknown[] = [];
+        await withMockBrowser(
+            {
+                sendNativeMessage: async (_app, message) => {
+                    nativeSent.push(message);
+                    return undefined;
+                },
+            },
+            async () => {
+                const a = new GeckoViewMessagingAdapter();
+                await a.connect();
+                assert.equal(
+                    a.send({ type: 'focusExit', direction: 'sideways' } as unknown as OutboundMessage),
+                    false
+                );
+                assert.equal(
+                    a.send({ type: 'inputModalityChange', modality: 'mouse' } as unknown as OutboundMessage),
+                    false
+                );
+                assert.equal(nativeSent.length, 0);
+            }
+        );
     });
 
-    test('falls back to sendNativeMessage when port send throws', async () => {
+    test('falls back to sendNativeMessage when native port send throws', async () => {
         const sentNative: unknown[] = [];
         await withMockBrowser(
             {
-                connect: () => port,
+                connectNative: () => port,
                 sendNativeMessage: async (_app, m) => {
                     sentNative.push(m);
                     return undefined;
@@ -237,13 +507,16 @@ describe('GeckoViewMessagingAdapter', () => {
             async () => {
                 const a = new GeckoViewMessagingAdapter();
                 await a.connect();
+                await unlockNativePort(a);
+                assert.equal(port.sent.length, 0, 'unlocking send itself used sendNativeMessage');
 
                 port.postMessage = () => {
                     throw new Error('port closed');
                 };
 
-                a.send({ type: 'spatialNavInit' } as OutboundMessage);
-                assert.equal(sentNative.length, 1);
+                a.send({ type: 'focusExit', direction: 'down' } as OutboundMessage);
+                assert.equal(sentNative.length, 2, 'focusExit fell back to one-shot native send');
+                a.disconnect();
             }
         );
     });
@@ -256,8 +529,6 @@ describe('GeckoViewMessagingAdapter', () => {
         });
         await withMockBrowser(
             {
-                // No `connect` → the adapter uses the sendNativeMessage fallback,
-                // which routes through this adapter's own probe-and-lock sender.
                 sendNativeMessage: (appId: string) => {
                     calls.push(appId);
                     return appId === 'react-native-geckoview'
@@ -269,15 +540,11 @@ describe('GeckoViewMessagingAdapter', () => {
                 const a = new GeckoViewMessagingAdapter();
                 await a.connect();
 
-                // Three sends fire before the first probe resolves.
-                a.send({ type: 'spatialNavInit' } as OutboundMessage);
-                a.send({ type: 'focusExit' } as OutboundMessage);
-                a.send({ type: 'inputModalityChange' } as OutboundMessage);
-                await new Promise((r) => setTimeout(r, 0));
+                a.send(validInit());
+                a.send({ type: 'focusExit', direction: 'down' } as OutboundMessage);
+                a.send({ type: 'inputModalityChange', modality: 'hardware-nav' } as OutboundMessage);
+                await settle();
 
-                // The shared probe hit flutter once (it rejected) then locked onto
-                // react-native; the other two sends parked on the lock instead of
-                // re-probing flutter from the top.
                 assert.equal(
                     calls.filter((c) => c === 'flutter_geckoview').length,
                     1,
@@ -285,16 +552,16 @@ describe('GeckoViewMessagingAdapter', () => {
                 );
 
                 release();
-                await new Promise((r) => setTimeout(r, 0));
+                await settle();
+                await settle();
 
-                // All three messages were delivered to the single locked host.
                 assert.equal(calls.filter((c) => c === 'react-native-geckoview').length, 3);
             }
         );
     });
 
     test('disconnect clears queue and reconnect timer', async () => {
-        await withMockBrowser({ connect: () => port }, async () => {
+        await withMockBrowser({ sendMessage: () => undefined }, async () => {
             const a = new GeckoViewMessagingAdapter();
             await a.connect();
             a.disconnect();
@@ -302,21 +569,39 @@ describe('GeckoViewMessagingAdapter', () => {
         });
     });
 
-    test('emits error when connect throws', async () => {
-        await withMockBrowser(
-            {
-                connect: () => {
-                    throw new Error('boom');
-                },
-            },
-            async () => {
-                const a = new GeckoViewMessagingAdapter();
-                const errors: Error[] = [];
-                a.on({ onError: (e) => errors.push(e) });
-                await assert.rejects(() => a.connect(), /boom/);
-                assert.equal(errors.length, 1);
-            }
-        );
+    test('emits error and rejects when no runtime is available', async () => {
+        delete globalScope.browser;
+        const a = new GeckoViewMessagingAdapter();
+        const errors: Error[] = [];
+        a.on({ onError: (e) => errors.push(e) });
+        await assert.rejects(() => a.connect(), /not available/);
+        assert.equal(errors.length, 1);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// Runtime schema validation
+// ---------------------------------------------------------------------------
+
+describe('sanitizeOutboundMessage', () => {
+    test('debug payload copying cannot mutate object prototypes via __proto__ keys', () => {
+        const debug = Object.create(null);
+        Object.defineProperty(debug, '__proto__', {
+            value: { polluted: true },
+            enumerable: true,
+        });
+        const result = sanitizeOutboundMessage({
+            type: 'simulateClick',
+            x: 1,
+            y: 2,
+            debug,
+        });
+        assert.equal(result.ok, true);
+        if (result.ok) {
+            const copied = (result.message as unknown as { debug: Record<string, unknown> }).debug;
+            assert.equal(Object.getPrototypeOf(copied), null);
+            assert.equal(({} as { polluted?: unknown }).polluted, undefined);
+        }
     });
 });
 
@@ -334,8 +619,8 @@ describe('createMessagingAdapter / detectPlatform', () => {
         assert.equal(detectPlatform(), 'standalone');
     });
 
-    test('detectPlatform returns "geckoview" when browser.runtime.connect exists', async () => {
-        await withMockBrowser({ connect: () => makePort() }, () => {
+    test('detectPlatform returns "geckoview" when browser.runtime.sendMessage exists', async () => {
+        await withMockBrowser({ sendMessage: () => undefined }, () => {
             assert.equal(detectPlatform(), 'geckoview');
         });
     });
@@ -347,7 +632,7 @@ describe('createMessagingAdapter / detectPlatform', () => {
     });
 
     test('createMessagingAdapter returns GeckoView when bridge present', async () => {
-        await withMockBrowser({ connect: () => makePort() }, () => {
+        await withMockBrowser({ sendMessage: () => undefined }, () => {
             const adapter = createMessagingAdapter();
             assert.equal(adapter.id, 'geckoview');
         });

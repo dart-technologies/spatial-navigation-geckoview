@@ -13,6 +13,7 @@ import assert from 'node:assert/strict';
 
 import { setupDomEnv, teardownDomEnv } from './helpers/dom_env';
 import { walkElementsBounded, MAX_SCAN_NODES } from '../utils/dom';
+import { getBoundedTextContent } from '../utils/dom-walk';
 
 describe('walkElementsBounded', () => {
     beforeEach(() => setupDomEnv());
@@ -68,6 +69,16 @@ describe('walkElementsBounded', () => {
         assert.equal(budget.nodes, 0);
     });
 
+    test('visitor can terminate the scan early by returning false', () => {
+        const root = build('<div id="1"><span id="2"></span></div><div id="3"></div>');
+        const seen: string[] = [];
+        walkElementsBounded(root, { nodes: 100 }, (el) => {
+            seen.push(el.id);
+            return false;
+        });
+        assert.deepEqual(seen, ['1']);
+    });
+
     test('does nothing on a childless root', () => {
         const root = build('');
         let calls = 0;
@@ -78,5 +89,30 @@ describe('walkElementsBounded', () => {
     test('MAX_SCAN_NODES is a finite, generously-sized bound', () => {
         assert.ok(Number.isFinite(MAX_SCAN_NODES));
         assert.ok(MAX_SCAN_NODES >= 50_000);
+    });
+});
+
+describe('getBoundedTextContent', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => teardownDomEnv());
+
+    test('reads descendant text in document order up to the character cap', () => {
+        const root = document.createElement('div');
+        root.innerHTML = '<span>abc</span><b>def</b><i>ghi</i>';
+        assert.equal(getBoundedTextContent(root, 5, 100), 'abcde');
+    });
+
+    test('stops at the node cap rather than enumerating a hostile text subtree', () => {
+        const root = document.createElement('div');
+        for (let i = 0; i < 20; i++) {
+            const span = document.createElement('span');
+            span.textContent = 'x';
+            root.appendChild(span);
+        }
+        assert.equal(
+            getBoundedTextContent(root, 100, 5).length,
+            2,
+            'element and text nodes both consume the bounded visit budget'
+        );
     });
 });

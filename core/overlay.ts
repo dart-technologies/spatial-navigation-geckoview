@@ -6,10 +6,13 @@
  */
 
 import type { SpatialNavConfig } from './config';
+import { safeTagWithId } from '../utils/json';
 import type { SpatialNavState } from './state';
 import { calculateVisualRect } from './geometry';
 import { formatRuntimeLabel } from '../utils/runtime';
-import { createLogger, DEBUG } from '../utils/logger';
+import { createLogger, DEBUG, debugLog } from '../utils/logger';
+import { isCurrentInstall } from '../utils/installation';
+import { getBoundedTextContent } from '../utils/dom-walk';
 
 const log = createLogger('Overlay');
 
@@ -24,8 +27,10 @@ const log = createLogger('Overlay');
  * overlay state regardless.
  */
 function isDebugActive(): boolean {
-    if (DEBUG) return true;
-    return false;
+    if (!DEBUG) return false;
+    if (typeof window === 'undefined') return false;
+    const w = window as { SPATIAL_NAV_DEBUG?: boolean; flutterSpatialNavDebug?: boolean };
+    return w.SPATIAL_NAV_DEBUG === true || w.flutterSpatialNavDebug === true;
 }
 
 // Constants
@@ -41,6 +46,29 @@ interface RGB {
     r: number;
     g: number;
     b: number;
+}
+
+const MAX_LAYER_Z_INDEX = 2_147_483_644; // CSS max minus headroom for label/HUD layers.
+
+function clampConfigNumber(value: unknown, min: number, max: number, fallback: number): number {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+    return Math.min(Math.max(value, min), max);
+}
+
+function overlayZIndex(config: SpatialNavConfig): number {
+    return clampConfigNumber(config.overlayZIndex, 1, MAX_LAYER_Z_INDEX, MAX_LAYER_Z_INDEX);
+}
+
+function safeAreaMargin(config: SpatialNavConfig | undefined): number {
+    return clampConfigNumber(config?.safeAreaMargin, 0, 200, 0);
+}
+
+function outlineWidth(config: SpatialNavConfig): number {
+    return clampConfigNumber(config.outlineWidth, 1, 20, 3);
+}
+
+function outlineOffset(config: SpatialNavConfig): number {
+    return clampConfigNumber(config.outlineOffset, 0, 50, 3);
 }
 
 /**
@@ -98,6 +126,24 @@ body *:focus, body *:focus-visible {
 }
 
 /**
+ * Apply a validated runtime config update to an existing overlay without
+ * destroying transient focus/preview state. The shadow stylesheet carries all
+ * visual config values; the host only needs its layer and theme refreshed.
+ */
+export function refreshOverlayConfig(config: SpatialNavConfig, state: SpatialNavState): void {
+    const host = state.overlayHost;
+    if (!host) return;
+
+    host.style.zIndex = String(overlayZIndex(config));
+    host.setAttribute(themeAttr, config.overlayTheme || 'default');
+
+    const shadowStyle = host.shadowRoot?.querySelector('style');
+    if (shadowStyle) {
+        shadowStyle.textContent = generateShadowCSS(config);
+    }
+}
+
+/**
  * Create or retrieve the Shadow DOM overlay host.
  * Sets up focus overlay and preview layer with CSS transitions.
  */
@@ -114,7 +160,7 @@ export function ensureOverlay(config: SpatialNavConfig, state: SpatialNavState):
 
     host = document.createElement('div');
     host.id = overlayHostId;
-    host.style.cssText = `position: fixed; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; z-index: ${config.overlayZIndex || 2147483646};`;
+    host.style.cssText = `position: fixed; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; z-index: ${overlayZIndex(config)}`;
     host.setAttribute(themeAttr, config.overlayTheme || 'default');
     // Decorative — focus is communicated via the actual focused element. The
     // overlay is purely visual chrome and should NOT be announced by AT.
@@ -153,7 +199,7 @@ export function ensureOverlay(config: SpatialNavConfig, state: SpatialNavState):
     focusLabel.appendChild(labelSuppressed);
     shadow.appendChild(focusLabel);
 
-    // Debug HUD (always visible in debug mode)
+    // Debug HUD (visible only when debug runtime opt-in is active)
     const hud = document.createElement('div');
     hud.id = debugHudId;
     hud.style.display = 'none';
@@ -172,6 +218,9 @@ export function ensureOverlay(config: SpatialNavConfig, state: SpatialNavState):
         const previewRef = host.shadowRoot.getElementById('focus-preview-layer');
         if (previewRef) {
             state.previewLayer = previewRef as HTMLElement;
+            // The old preview children were removed with the old host. Do not
+            // leave references to detached nodes for ensurePreviewElements().
+            state.previewElements = null;
         }
     }
     state.overlayHost = host;
@@ -181,7 +230,7 @@ function updateRuntimeLabel(state: SpatialNavState): void {
     if (!state.overlay) return;
 
     // Only show the runtime label in debug mode.
-    /* c8 ignore next */ // dead under tsx (isDebugActive() returns true); production bundles fold this to a literal early return
+    /* c8 ignore next */ // production bundles fold the build-time DEBUG gate to a literal early return
     if (!isDebugActive()) {
         state.overlay.removeAttribute(runtimeAttr);
         return;
@@ -204,7 +253,7 @@ function updateDebugHud(state: SpatialNavState): void {
     const hud = shadow.getElementById(debugHudId) as HTMLElement | null;
     if (!hud) return;
 
-    /* c8 ignore next */ // dead under tsx (isDebugActive() returns true); production bundles fold this to a literal early return
+    /* c8 ignore next */ // production bundles fold the build-time DEBUG gate to a literal early return
     if (!isDebugActive()) {
         hud.style.display = 'none';
         return;
@@ -213,39 +262,64 @@ function updateDebugHud(state: SpatialNavState): void {
     const runtime = state.runtime ? formatRuntimeLabel(state.runtime) : 'unknown';
     const suppressed = state.overlaySuppressed ? 'suppressed' : 'active';
     hud.textContent = `SpatialNav · ${runtime} · ${suppressed}`;
-    const safe = Math.max(0, state.config?.safeAreaMargin ?? 0);
+    const safe = safeAreaMargin(state.config);
     hud.style.left = safe + 8 + 'px';
     hud.style.top = safe + 8 + 'px';
     hud.style.display = 'block';
 }
 
+function safeAttrString(element: HTMLElement, name: string): string | null {
+    // getAttribute is attacker-overridable per element (R17-09): a throwing or
+    // non-string return degrades to absent rather than breaking .slice/.trim.
+    try {
+        const v: unknown = element.getAttribute(name);
+        return typeof v === 'string' ? v : null;
+    } catch {
+        return null;
+    }
+}
+
 function getElementLabelText(element: HTMLElement): string {
-    const ariaLabel = element.getAttribute('aria-label')?.trim();
+    // Every attribute source is capped BEFORE use, not just after: this debug
+    // path still runs on low-power hardware, and multi-megabyte attribute
+    // strings are attacker-controlled input.
+    const ATTR_TEXT_MAX = 256;
+
+    const ariaLabel = safeAttrString(element, 'aria-label')?.slice(0, ATTR_TEXT_MAX).trim();
     if (ariaLabel) return ariaLabel;
 
-    const ariaLabelledBy = element.getAttribute('aria-labelledby')?.trim();
+    const ariaLabelledBy = safeAttrString(element, 'aria-labelledby')?.slice(0, 512).trim();
     if (ariaLabelledBy) {
-        const ids = ariaLabelledBy.split(/\s+/).filter(Boolean);
+        const ids = ariaLabelledBy.split(/\s+/).filter(Boolean).slice(0, 8);
         for (const id of ids) {
             const labelEl = document.getElementById(id);
-            const text = labelEl?.textContent?.trim();
+            // Bounded extraction even though this path is debug-gated: debug
+            // builds run on the same low-power hardware, and full textContent
+            // materialization turned every focus move into a multi-megabyte
+            // copy when labels pointed at a huge container.
+            if (!labelEl) continue;
+            const text = getBoundedTextContent(labelEl, 256, 64).trim();
             if (text) return text;
         }
     }
 
-    const title = element.getAttribute('title')?.trim();
+    const title = safeAttrString(element, 'title')?.slice(0, ATTR_TEXT_MAX).trim();
     if (title) return title;
 
-    const alt = element.getAttribute('alt')?.trim();
+    const alt = safeAttrString(element, 'alt')?.slice(0, ATTR_TEXT_MAX).trim();
     if (alt) return alt;
 
-    const text = element.textContent?.replace(/\s+/g, ' ').trim();
+    const text = getBoundedTextContent(element, 256, 64).replace(/\s+/g, ' ').trim();
     if (text) return text;
 
-    const role = element.getAttribute('role')?.trim();
+    const role = safeAttrString(element, 'role')?.slice(0, 64).trim();
     if (role) return role;
 
-    return element.tagName.toLowerCase();
+    try {
+        return typeof element.tagName === 'string' ? element.tagName.toLowerCase() : '';
+    } catch {
+        return '';
+    }
 }
 
 function truncateLabel(text: string, maxChars: number): string {
@@ -266,7 +340,7 @@ function updateFocusLabel(
     const label = shadow.getElementById(overlayLabelId) as HTMLElement | null;
     if (!label) return;
 
-    /* c8 ignore next */ // dead under tsx (isDebugActive() returns true); production bundles fold this to a literal early return
+    /* c8 ignore next */ // production bundles fold the build-time DEBUG gate to a literal early return
     if (!isDebugActive()) {
         label.classList.remove('visible');
         return;
@@ -296,7 +370,7 @@ function updateFocusLabel(
 
     // Position inside the overlay, with a small inset. Clamp to viewport.
     const inset = 6;
-    const safe = Math.max(0, state.config?.safeAreaMargin ?? 0);
+    const safe = safeAreaMargin(state.config);
     const maxLeft = Math.max(0, (window?.innerWidth ?? 0) - safe - 1);
     const maxTop = Math.max(0, (window?.innerHeight ?? 0) - safe - 1);
     const left = Math.min(Math.max(safe, overlayRect.left + inset), maxLeft);
@@ -344,9 +418,9 @@ function parseColor(color: string | undefined, fallback: RGB = { r: 21, g: 101, 
         const hex = color.slice(1);
         if (hex.length === 3) {
             return {
-                r: clampByte(parseInt(hex[0] + hex[0], 16), fallback.r),
-                g: clampByte(parseInt(hex[1] + hex[1], 16), fallback.g),
-                b: clampByte(parseInt(hex[2] + hex[2], 16), fallback.b),
+                r: clampByte(parseInt(hex.slice(0, 1) + hex.slice(0, 1), 16), fallback.r),
+                g: clampByte(parseInt(hex.slice(1, 2) + hex.slice(1, 2), 16), fallback.g),
+                b: clampByte(parseInt(hex.slice(2, 3) + hex.slice(2, 3), 16), fallback.b),
             };
         } else if (hex.length === 6) {
             return {
@@ -361,9 +435,9 @@ function parseColor(color: string | undefined, fallback: RGB = { r: 21, g: 101, 
     const rgbMatch = color.match(/^\s*rgba?\s*\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/);
     if (rgbMatch) {
         return {
-            r: clampByte(parseInt(rgbMatch[1], 10), fallback.r),
-            g: clampByte(parseInt(rgbMatch[2], 10), fallback.g),
-            b: clampByte(parseInt(rgbMatch[3], 10), fallback.b),
+            r: clampByte(parseInt(rgbMatch[1] ?? '', 10), fallback.r),
+            g: clampByte(parseInt(rgbMatch[2] ?? '', 10), fallback.g),
+            b: clampByte(parseInt(rgbMatch[3] ?? '', 10), fallback.b),
         };
     }
 
@@ -371,9 +445,9 @@ function parseColor(color: string | undefined, fallback: RGB = { r: 21, g: 101, 
     const tripleMatch = color.match(/^\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*$/);
     if (tripleMatch) {
         return {
-            r: clampByte(parseInt(tripleMatch[1], 10), fallback.r),
-            g: clampByte(parseInt(tripleMatch[2], 10), fallback.g),
-            b: clampByte(parseInt(tripleMatch[3], 10), fallback.b),
+            r: clampByte(parseInt(tripleMatch[1] ?? '', 10), fallback.r),
+            g: clampByte(parseInt(tripleMatch[2] ?? '', 10), fallback.g),
+            b: clampByte(parseInt(tripleMatch[3] ?? '', 10), fallback.b),
         };
     }
 
@@ -405,9 +479,9 @@ export function generateShadowCSS(config: SpatialNavConfig): string {
     }
 
     const colorBase = `${rgb.r}, ${rgb.g}, ${rgb.b}`;
-    const overlayZIndex = config.overlayZIndex || 2147483646;
-    const previewZIndex = overlayZIndex - 1;
-    const arrowScale = config.arrowScale || 1.0;
+    const zIndex = overlayZIndex(config);
+    const previewZIndex = zIndex - 1;
+    const arrowScale = clampConfigNumber(config.arrowScale, 0.1, 4, 1.0);
     const arrowWidth = Math.round(8 * arrowScale);
     const arrowLength = Math.round(12 * arrowScale);
     // Parse `disabledColor` through the same validator as `color` so attacker-
@@ -422,10 +496,10 @@ export function generateShadowCSS(config: SpatialNavConfig): string {
         `  --sn-disabled-rgb: ${disabledColor};`,
         `  --arrow-width: ${arrowWidth}px;`,
         `  --arrow-length: ${arrowLength}px;`,
-        `  --sn-scrim-alpha: ${config.overlayScrimOpacity};`,
-        `  --sn-glow-alpha: ${config.overlayGlowOpacity};`,
-        `  --sn-glow-blur: ${config.overlayGlowBlur}px;`,
-        `  --sn-inner-glow-alpha: ${config.overlayInnerGlowOpacity};`,
+        `  --sn-scrim-alpha: ${clampConfigNumber(config.overlayScrimOpacity, 0, 1, 0.06)};`,
+        `  --sn-glow-alpha: ${clampConfigNumber(config.overlayGlowOpacity, 0, 1, 0.35)};`,
+        `  --sn-glow-blur: ${clampConfigNumber(config.overlayGlowBlur, 0, 64, 14)}px;`,
+        `  --sn-inner-glow-alpha: ${clampConfigNumber(config.overlayInnerGlowOpacity, 0, 1, 0.16)};`,
         '  --sn-label-bg: rgba(0, 0, 0, 0.62);',
         '  --sn-label-fg: rgba(255, 255, 255, 0.92);',
         '  --sn-label-muted: rgba(255, 255, 255, 0.72);',
@@ -453,19 +527,19 @@ export function generateShadowCSS(config: SpatialNavConfig): string {
         // Opacity + transform stay transitioned so fade-in / fade-out
         // and the show-scale pop-in remain smooth.
         '  transition: opacity 0.12s ease-out, transform 0.12s ease-out;',
-        `  outline: ${config.outlineWidth}px solid rgb(var(--sn-focus-rgb));`,
-        `  outline-offset: ${config.outlineOffset}px;`,
+        `  outline: ${outlineWidth(config)}px solid rgb(var(--sn-focus-rgb));`,
+        `  outline-offset: ${outlineOffset(config)}px;`,
         `  background-color: rgba(var(--sn-focus-rgb), var(--sn-scrim-alpha));`,
         `  box-shadow: 0 0 var(--sn-glow-blur) rgba(var(--sn-focus-rgb), var(--sn-glow-alpha)), inset 0 0 0 1px rgba(var(--sn-focus-rgb), var(--sn-inner-glow-alpha));`,
         '  border-radius: 8px;',
         '  box-sizing: border-box;',
-        `  z-index: ${overlayZIndex};`,
+        `  z-index: ${zIndex};`,
         '  opacity: 0;',
         '}',
         `#${overlayLabelId} {`,
         '  position: fixed;',
         '  pointer-events: none;',
-        `  z-index: ${overlayZIndex + 2};`,
+        `  z-index: ${zIndex + 2};`,
         '  padding: 4px 8px;',
         '  border-radius: 999px;',
         '  background: var(--sn-label-bg);',
@@ -505,7 +579,7 @@ export function generateShadowCSS(config: SpatialNavConfig): string {
         '  position: fixed;',
         '  pointer-events: none;',
         '  display: none;',
-        `  z-index: ${overlayZIndex + 3};`,
+        `  z-index: ${zIndex + 3};`,
         '  left: 8px;',
         '  top: 8px;',
         '  padding: 4px 8px;',
@@ -564,9 +638,9 @@ export function generateShadowCSS(config: SpatialNavConfig): string {
         '  100% { opacity: 0; transform: translate3d(0, 0, 0) scale(1.08); }',
         '}',
         '@keyframes focusPulse {',
-        '  0% { box-shadow: 0 0 0 0 rgba(var(--focus-color, 255, 193, 7), 0.6); }',
-        '  70% { box-shadow: 0 0 0 12px rgba(var(--focus-color, 255, 193, 7), 0); }',
-        '  100% { box-shadow: 0 0 0 0 rgba(var(--focus-color, 255, 193, 7), 0); }',
+        '  0% { box-shadow: 0 0 0 0 rgba(var(--sn-focus-rgb, 21, 101, 192), 0.6); }',
+        '  70% { box-shadow: 0 0 0 12px rgba(var(--sn-focus-rgb, 21, 101, 192), 0); }',
+        '  100% { box-shadow: 0 0 0 0 rgba(var(--sn-focus-rgb, 21, 101, 192), 0); }',
         '}',
         `#${focusOverlayId}.pulse {`,
         '  animation: focusPulse 0.6s ease-out;',
@@ -649,21 +723,69 @@ export function generateShadowCSS(config: SpatialNavConfig): string {
     ].join('\n');
 }
 
+interface OverlayRenderBox {
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+    fullyOffViewport: boolean;
+}
+
+const MAX_OFFSCREEN_PX = 100_000;
+
+function isFiniteRect(rect: DOMRect): boolean {
+    return (
+        Number.isFinite(rect.left) &&
+        Number.isFinite(rect.top) &&
+        Number.isFinite(rect.right) &&
+        Number.isFinite(rect.bottom) &&
+        Number.isFinite(rect.width) &&
+        Number.isFinite(rect.height)
+    );
+}
+
+/**
+ * Convert a visual rect into bounded viewport-space overlay geometry.
+ *
+ * The edge-flush clamp policy is shared by the initial `showOverlay` write and
+ * ResizeObserver follow-up writes. Keeping it in one place is security-relevant:
+ * the observer path previously bypassed the non-finite/off-screen caps and could
+ * write page-scale geometry (including NaN/Infinity in hostile mock/layout edge
+ * cases) directly into compositor-controlled CSS.
+ */
+function computeOverlayRenderBox(rect: DOMRect, config: SpatialNavConfig): OverlayRenderBox | null {
+    if (!isFiniteRect(rect)) return null;
+
+    const width = outlineWidth(config);
+    const offset = outlineOffset(config);
+    const outlineExtent = width + offset;
+    const clampedLeft = Math.max(-outlineExtent, rect.left);
+    const clampedTop = Math.max(-outlineExtent, rect.top);
+    const clampedRight = Math.min(window.innerWidth + outlineExtent, rect.right);
+    const clampedBottom = Math.min(window.innerHeight + outlineExtent, rect.bottom);
+    const fullyOffViewport = clampedRight <= clampedLeft || clampedBottom <= clampedTop;
+    const clampOffscreen = (value: number): number =>
+        Math.min(Math.max(value, -MAX_OFFSCREEN_PX), MAX_OFFSCREEN_PX);
+
+    return {
+        left: fullyOffViewport ? clampOffscreen(rect.left) : clampedLeft,
+        top: fullyOffViewport ? clampOffscreen(rect.top) : clampedTop,
+        width: fullyOffViewport
+            ? Math.min(Math.max(rect.width, 1), MAX_OFFSCREEN_PX)
+            : clampedRight - clampedLeft,
+        height: fullyOffViewport
+            ? Math.min(Math.max(rect.height, 1), MAX_OFFSCREEN_PX)
+            : clampedBottom - clampedTop,
+        fullyOffViewport,
+    };
+}
+
 /**
  * Position and show the focus overlay on an element.
  * If element is null, hides the overlay.
  */
 export function showOverlay(element: HTMLElement | null, state: SpatialNavState, pulse = false): void {
     if (!state.overlay || !element) {
-        // [diag] log.info survives the debug bundle. Switch the plugin
-        // asset bundle to spatial_navigation.debug.js to capture these
-        // via adb logcat | grep SpatialNav while debugging the
-        // "ring vanishes mid-scroll" bug.
-        log.info('showOverlay(null) — clearing visible class', {
-            hasOverlay: !!state.overlay,
-            hasElement: !!element,
-            overlaySuppressed: state.overlaySuppressed,
-        });
         if (state.overlay) {
             state.overlay.classList.remove('visible');
         }
@@ -680,94 +802,40 @@ export function showOverlay(element: HTMLElement | null, state: SpatialNavState,
     const rect = calculateVisualRect(element);
     const overlay = state.overlay;
 
-    // [diag] Snapshot of the inputs to the position-write inlined in
-    // the message string — Gecko's console pipe stringifies the data
-    // object as `[object Object]`, hiding the values when read via
-    // adb logcat. The inline form survives the pipe.
-    const tag = element.tagName.toLowerCase() + (element.id ? '#' + element.id : '');
-    log.info(
-        `showOverlay(target=${tag}) rect=[L=${rect.left.toFixed(1)} T=${rect.top.toFixed(1)} R=${rect.right.toFixed(1)} B=${rect.bottom.toFixed(1)}] W×H=${rect.width.toFixed(1)}×${rect.height.toFixed(1)} VP=${window.innerWidth}×${window.innerHeight} scrollY=${window.scrollY} prev=(${overlay.style.left || '?'},${overlay.style.top || '?'}) wasVisible=${overlay.classList.contains('visible')} wasSnap=${overlay.classList.contains('snap')}`
-    );
-
     // Match element's border-radius
     const computed = window.getComputedStyle(element);
     const borderRadius = computed.borderRadius || '4px';
     const effectiveRadius = borderRadius && borderRadius !== '0px' ? borderRadius : '8px';
 
     const config = state.config;
-    const outlineOffset = config.outlineOffset || 3;
-    const outlineWidth = config.outlineWidth || 3;
-    // The overlay used to inset by `outlineWidth + outlineOffset + 2 +
-    // safeAreaMargin`, which produced visibly-short rings around content
-    // touching the viewport edge — a hero image flush against the left
-    // side rendered with a 20px gap on its left, looking like the
-    // outline was cropped mid-stroke. The new policy: clamp ONLY to
-    // keep the outline stroke itself visible (outlineWidth + outlineOffset
-    // pixels can extend outside the viewport before the stroke vanishes).
-    // `safeAreaMargin` is intentionally NOT applied to the ring — it
-    // remains a floating-UI inset for chevrons / labels only. Edge-flush
-    // content now renders edge-flush rings, matching user perception.
-    const outlineExtent = outlineWidth + outlineOffset;
-
-    log.debug(`overlay positioned on ${element.tagName.toLowerCase()}${element.id ? '#' + element.id : ''}`, {
-        L: rect.left.toFixed(1),
-        T: rect.top.toFixed(1),
-        W: rect.width.toFixed(1),
-        H: rect.height.toFixed(1),
-    });
-
-    // Clamp only enough to keep the outline visible. CSS `outline` paints
-    // outside the box, so the stroke can extend up to `outlineExtent` px
-    // past the viewport edge and still partially render. Clamping the
-    // box position by `-outlineExtent` keeps a sliver visible at the
-    // hard edge case without insetting away from edge-flush content.
-    const clampedLeft = Math.max(-outlineExtent, rect.left);
-    const clampedTop = Math.max(-outlineExtent, rect.top);
-    const clampedRight = Math.min(window.innerWidth + outlineExtent, rect.right);
-    const clampedBottom = Math.min(window.innerHeight + outlineExtent, rect.bottom);
-
-    // If the clamped box has non-positive dimensions, the focused
-    // element is fully outside the viewport (mid-scroll into an
-    // off-screen navigation target, or page scrolled past the focused
-    // element while focus stayed put).
-    //
-    // Earlier patches tried to handle this by either letting the
-    // negative dimensions produce a CSS 0×0 box (invisible) or
-    // explicitly removing the `visible` class. Both produced the
-    // user-reported "focus ring vanishes after viewport shift" bug
-    // because the ring abruptly disappeared mid-scroll.
-    //
-    // The correct behaviour is to keep the overlay rendered at the
-    // element's REAL viewport-space coordinates (which may be off-
-    // screen) so the browser clips it naturally. As the page scrolls,
-    // the overlay tracks the element off-screen and back on the same
-    // motion path — the user perceives a single smooth slide instead
-    // of a vanish/reappear.
-    const fullyOffViewport = clampedRight <= clampedLeft || clampedBottom <= clampedTop;
-    const renderLeft = fullyOffViewport ? rect.left : clampedLeft;
-    const renderTop = fullyOffViewport ? rect.top : clampedTop;
-    const renderWidth = fullyOffViewport ? Math.max(rect.width, 1) : clampedRight - clampedLeft;
-    const renderHeight = fullyOffViewport ? Math.max(rect.height, 1) : clampedBottom - clampedTop;
-
-    if (fullyOffViewport) {
-        // [diag] Path matters: fully-off-viewport elements used to be
-        // hidden which produced the user-reported vanish. We now render
-        // at raw rect coords and let the browser clip.
-        log.info('showOverlay: fully-off-viewport — render at raw rect (browser clips)', {
-            renderLeft: renderLeft.toFixed(1),
-            renderTop: renderTop.toFixed(1),
-            renderWidth: renderWidth.toFixed(1),
-            renderHeight: renderHeight.toFixed(1),
-            direction:
-                rect.top > window.innerHeight
-                    ? 'below'
-                    : rect.bottom < 0
-                      ? 'above'
-                      : rect.left > window.innerWidth
-                        ? 'right'
-                        : 'left',
-        });
+    const renderBox = computeOverlayRenderBox(rect, config);
+    if (!renderBox) {
+        log.warn('showOverlay: non-finite visual rect — hiding overlay');
+        overlay.classList.remove('visible');
+        updateDebugHud(state);
+        return;
     }
+    const {
+        left: renderLeft,
+        top: renderTop,
+        width: renderWidth,
+        height: renderHeight,
+        fullyOffViewport,
+    } = renderBox;
+
+    debugLog(
+        log,
+        // id sliced before interpolation (R13-03): the template string is
+        // constructed per positioning pass in the shipped debug bundle
+        // before the level check — a multi-megabyte id would copy per call.
+        `overlay positioned on ${safeTagWithId(element)}`,
+        {
+            L: rect.left.toFixed(1),
+            T: rect.top.toFixed(1),
+            W: rect.width.toFixed(1),
+            H: rect.height.toFixed(1),
+        }
+    );
 
     // Big position jumps (cross-viewport navigation, e.g. user pressed
     // Down on the last visible focusable and we navigated to an
@@ -794,14 +862,6 @@ export function showOverlay(element: HTMLElement | null, state: SpatialNavState,
         Math.abs(renderLeft - prevLeft) > SNAP_THRESHOLD_PX ||
         Math.abs(renderTop - prevTop) > SNAP_THRESHOLD_PX;
     if (jumped) {
-        const reason = overlayWasHidden
-            ? 'wasHidden'
-            : fullyOffViewport
-              ? 'fullyOffViewport'
-              : `delta>${SNAP_THRESHOLD_PX}px`;
-        log.info(
-            `showOverlay: snap applied (reason=${reason}, dL=${Math.abs(renderLeft - prevLeft).toFixed(1)}, dT=${Math.abs(renderTop - prevTop).toFixed(1)})`
-        );
         overlay.classList.add('snap');
         // Re-enable the transition on the next frame after the new
         // position has been committed. Using TWO rAF ticks ensures the
@@ -823,6 +883,7 @@ export function showOverlay(element: HTMLElement | null, state: SpatialNavState,
     overlay.style.height = renderHeight + 'px';
     overlay.style.borderRadius = effectiveRadius;
 
+    updateRuntimeLabel(state);
     updateDebugHud(state);
     updateFocusLabel(state, element, {
         left: renderLeft,
@@ -831,17 +892,8 @@ export function showOverlay(element: HTMLElement | null, state: SpatialNavState,
         height: renderHeight,
     });
 
-    // Remove native focus outline
-    try {
-        element.style.setProperty('outline', 'none', 'important');
-        element.style.setProperty('box-shadow', 'none', 'important');
-    } catch {
-        // ignore
-    }
-
-    // The `.pulse` keyframe animation hardcodes the legacy amber
-    // `rgba(255, 193, 7, …)` fallback and clashes with the
-    // Material-Blue-800 default — gated on `enableFocusPulse` so hosts
+    // The `.pulse` keyframe animation uses the configured focus color.
+    // It is gated on `enableFocusPulse` so hosts
     // that customise their ring colour can opt back in.
     if (pulse && state.config.enableFocusPulse) {
         overlay.classList.remove('pulse');
@@ -857,26 +909,25 @@ export function showOverlay(element: HTMLElement | null, state: SpatialNavState,
 
     if (typeof ResizeObserver !== 'undefined') {
         const ro = new ResizeObserver(() => {
+            if (!isCurrentInstall(state.handlerId)) {
+                ro.disconnect();
+                if (state.activeResizeObserver === ro) state.activeResizeObserver = null;
+                return;
+            }
             const currentActive = state.lastFocusedElement;
             if (currentActive === element) {
-                // FIX: Use calculateVisualRect here too to maintain the logo/image expansion
+                // FIX: Use calculateVisualRect here too to maintain the logo/image expansion.
+                // Apply the exact same finite/off-screen clamp as the main
+                // positioning path; ResizeObserver callbacks must not become a
+                // bypass for unbounded compositor geometry.
                 const newRect = calculateVisualRect(element);
+                const renderBox = computeOverlayRenderBox(newRect, state.config);
+                if (!renderBox) return;
 
-                // Use the same edge-flush clamp policy as the main path
-                // (see comment in `showOverlay` above for rationale).
-                const outlineOffset = state.config.outlineOffset || 3;
-                const outlineWidth = state.config.outlineWidth || 3;
-                const outlineExtent = outlineWidth + outlineOffset;
-
-                const left = Math.max(-outlineExtent, newRect.left);
-                const top = Math.max(-outlineExtent, newRect.top);
-                const right = Math.min(window.innerWidth + outlineExtent, newRect.right);
-                const bottom = Math.min(window.innerHeight + outlineExtent, newRect.bottom);
-
-                overlay.style.left = left + 'px';
-                overlay.style.top = top + 'px';
-                overlay.style.width = right - left + 'px';
-                overlay.style.height = bottom - top + 'px';
+                overlay.style.left = renderBox.left + 'px';
+                overlay.style.top = renderBox.top + 'px';
+                overlay.style.width = renderBox.width + 'px';
+                overlay.style.height = renderBox.height + 'px';
             }
         });
         ro.observe(element);
@@ -888,14 +939,6 @@ export function showOverlay(element: HTMLElement | null, state: SpatialNavState,
  * Hide the focus overlay.
  */
 export function hideOverlay(state: SpatialNavState): void {
-    // [diag] Every code path that removes the `visible` class lands here
-    // OR in `showOverlay(null)`. If you're chasing a "ring vanishes"
-    // bug, the call site appears just above this line in the stack.
-    log.info('hideOverlay() — removing visible class', {
-        wasVisible: state.overlay?.classList.contains('visible'),
-        overlaySuppressed: state.overlaySuppressed,
-        stack: new Error('hideOverlay call site').stack?.split('\n').slice(1, 4).join(' | '),
-    });
     if (state.overlay) {
         state.overlay.classList.remove('visible');
     }

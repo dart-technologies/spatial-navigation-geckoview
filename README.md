@@ -16,7 +16,7 @@ A GeckoView web extension providing **WICG-compatible spatial navigation** for A
 - ✅ **Geometric spatial navigation** - Multi-pass scoring algorithm for accurate directional navigation
 - ✅ **Focus groups** - Define navigation regions with `data-focus-group` attributes
 - ✅ **WICG API compatibility** - `window.navigate()`, `Element.spatialNavigationSearch()`, etc.
-- ✅ **Visual focus overlay** - Animated amber outline with directional previews
+- ✅ **Visual focus overlay** - Configurable high-contrast focus outline with directional previews
 - ✅ **Scroll container awareness** - Handles nested scrollable regions
 
 ### Platform Integration
@@ -129,6 +129,16 @@ private fun setupMessageDelegate(extension: WebExtension) {
 }
 ```
 
+**Transport note:** the extension-level delegate above receives messages the
+extension's **background script** sends — which is exactly the path outbound
+messages take by default (content script → background relay → native). If your
+host instead registers a _session-level_ delegate
+(`session.webExtensionController.setMessageDelegate(extension, delegate, "your-host")`),
+direct content-script sends can reach it, but that requires opting the library
+adapter into the session transport (`new GeckoViewMessagingAdapter({ preferDirectNativeTransport: true })`
+or the factory's `preferDirectNativeTransport` option). The documented
+extension-level integration needs no such option.
+
 ### Web Page Configuration
 
 ```html
@@ -159,12 +169,17 @@ private fun setupMessageDelegate(extension: WebExtension) {
 For one-line setup of the most common environments, use `applyPreset()`:
 
 ```html
+<script src="./spatial-navigation.js"></script>
 <script>
-  // Apply BEFORE the extension's content script runs
-  spatialNavigation.applyPreset('tv'); // Android TV / set-top
+  // Runs before the bundle's deferred one-task initialization
+  SpatialNavigation.applyPreset('tv'); // Android TV / set-top
   // or 'phone', 'tablet', 'kiosk'
 </script>
 ```
+
+For the loadable WebExtension, install `window.spatialNavConfig` before the
+content script runs or send a native `configUpdate` afterward; the global API
+cannot exist before the extension bundle itself evaluates.
 
 User-set values in `window.spatialNavConfig` always win over preset defaults.
 See [`docs/PRESETS.md`](docs/PRESETS.md) for what each preset configures.
@@ -198,7 +213,7 @@ All options can be set via `window.spatialNavConfig`:
 | `color`                   | string  | `'#1565C0'`       | Focus highlight color (blue 800, WCAG-compliant) |
 | `outlineWidth`            | number  | `3`               | Outline width in CSS pixels                      |
 | `outlineOffset`           | number  | `3`               | Outline offset in CSS pixels                     |
-| `overlayZIndex`           | number  | `2147483646`      | Overlay z-index                                  |
+| `overlayZIndex`           | number  | `2147483644`      | Overlay z-index                                  |
 | `arrowScale`              | number  | `1.0`             | Directional chevron scale                        |
 | `disabledColor`           | string  | `'128, 128, 128'` | Disabled/boundary indicator RGB string           |
 | `overlayTheme`            | string  | `'default'`       | `'default'` or `'high-contrast'` preset          |
@@ -256,8 +271,28 @@ tables and the per-field validation rules.
 ```
 
 - `boundary`: `exit` (default), `contain`, `wrap`, `stop`
+  - `exit` allows normal spatial navigation into and out of the region.
+  - `contain` confines navigation while focus is inside the region's DOM
+    container. Nested child groups physically inside that container remain
+    reachable; elements outside it are not.
+  - `wrap` wraps within the nearest declaring group's DOM container when a boundary is reached.
+  - `stop` consumes the boundary press without moving or dispatching a focus exit.
 - `enterMode`: `default`, `first`, `last`
-- `remember`: `true` (default), `false`
+  - `first` enters at the first scanned member in document order.
+  - `last` enters at the remembered member when available and falls back to
+    the first member otherwise.
+- `remember`: `true` (default), `false`; `false` disables `enterMode=last` memory.
+- `inheritOptions`: `true` (default), `false`; controls inheritance from
+  parent groups. Explicit parent options fill only fields the child did not
+  explicitly set; explicit child options win. `priority` and `inheritOptions`
+  are group-local and are never inherited.
+
+Attribute input is bounded for hostile pages: oversized ids/options, invalid
+enum values, control characters, excessive hierarchy depth, and pages with more
+than 512 group containers are rejected or clamped rather than being copied into
+unbounded group state. Boundary scoping is structural: a `contain`/`stop`/`wrap`
+declaration on an outer group applies to descendants inside that outer DOM
+container even when nested child groups do not repeat the option.
 
 ## Events
 
@@ -293,12 +328,12 @@ document.addEventListener('spatialNavigationExit', (e) => {
 
 ### Messages from Extension → Native
 
-| Type                  | Payload                                            | Description                                                         |
-| --------------------- | -------------------------------------------------- | ------------------------------------------------------------------- |
-| `spatialNavInit`      | `{ url, version }`                                 | Extension initialized                                               |
-| `focusExit`           | `{ direction, inTrap }`                            | Reached boundary (when `boundaryScrollBehavior: 'exit'`)            |
-| `inputModalityChange` | `{ modality: 'touch' \| 'hardware-nav' }` _(3.1+)_ | User switched between touch and D-pad                               |
-| `simulateClick`       | `{ x, y }` (physical px) _(3.2+)_                  | Request a native MotionEvent tap (activation / menu-close fallback) |
+| Type                  | Payload                                            | Description                                                            |
+| --------------------- | -------------------------------------------------- | ---------------------------------------------------------------------- |
+| `spatialNavInit`      | `{ url, version }`                                 | Extension initialized                                                  |
+| `focusExit`           | `{ direction, inTrap }`                            | Reached boundary (when `boundaryScrollBehavior: 'exit'`)               |
+| `inputModalityChange` | `{ modality: 'touch' \| 'hardware-nav' }` _(3.1+)_ | User switched between touch and D-pad                                  |
+| `simulateClick`       | `{ x, y }` (physical px) _(3.2+)_                  | Request a native MotionEvent tap for activation of the focused element |
 
 ### Messages from Native → Extension
 

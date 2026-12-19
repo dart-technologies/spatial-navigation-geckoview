@@ -54,6 +54,33 @@
     </head>
     <body>
         <section>
+            <h2>Slotted shadow modal (flat-tree membership)</h2>
+            <div class="row">
+                <button data-id="modal-opener">Open Modal</button>
+                <button data-id="modal-bg">Background</button>
+            </div>
+            <x-modal-host>
+                <button data-id="slotted-ok">OK</button>
+                <button data-id="slotted-cancel">Cancel</button>
+            </x-modal-host>
+            <div class="row">
+                <button data-id="inert-modal-opener">Open Inert-Slotted Modal</button>
+            </div>
+            <x-inert-modal-host>
+                <dialog data-id="inert-dialog">
+                    <button data-id="inert-slotted-ok">InertOK</button>
+                    <button data-id="inert-slotted-cancel">InertCancel</button>
+                </dialog>
+            </x-inert-modal-host>
+            <div class="row">
+                <x-group-host>
+                    <button data-id="sfg-second">Second</button>
+                </x-group-host>
+                <button data-id="sfg-outside">Outside</button>
+            </div>
+        </section>
+
+        <section>
             <h2>Plain horizontal row (4 buttons)</h2>
             <div class="row" id="row">
                 <button data-id="r1">R1</button>
@@ -89,6 +116,17 @@
             </div>
         </section>
 
+        <section>
+            <h2>Disabled fieldset (inner button cannot receive focus)</h2>
+            <div class="row">
+                <button data-id="fs-before">FS Before</button>
+                <fieldset disabled style="display: contents; border: none">
+                    <button data-id="fs-inside">FS Inside</button>
+                </fieldset>
+                <button data-id="fs-after">FS After</button>
+            </div>
+        </section>
+
         <div id="last-activated" data-activated="(none)"></div>
 
         <script src="./spatial-navigation.js"></script>
@@ -105,8 +143,64 @@
             window.spatialNavConfig = {
                 scoringMode: 'geometric',
                 useCSSProperties: true,
-                wrapNavigation: false,
+                // The fixture exercises shadow-internal controls (slotted focus
+                // group, shadow modals) — scan the composed tree.
+                traverseShadowDom: true,
+                // Deliberately NON-default (the default is false) so the e2e
+                // test "honors config assigned immediately after load" can
+                // distinguish a honored pre-init config assignment from the
+                // bundle simply falling back to defaults. Interior-movement
+                // assertions in behavior.spec.ts never cross a boundary, so
+                // enabling wrap here does not affect them.
+                wrapNavigation: true,
             };
+
+            // Slotted-modal structure: the dialog lives in the host's open
+            // shadow root and renders the host's light-DOM buttons through a
+            // slot. Browser focus confinement for showModal() is flat-tree —
+            // exactly the semantics under test.
+            const modalHost = document.querySelector('x-modal-host');
+            const modalShadow = modalHost.attachShadow({ mode: 'open' });
+            const modalDialog = document.createElement('dialog');
+            const modalSlot = document.createElement('slot');
+            modalDialog.appendChild(modalSlot);
+            modalShadow.appendChild(modalDialog);
+            document.querySelector('[data-id="modal-opener"]').addEventListener('click', () => {
+                if (!modalDialog.open) modalDialog.showModal();
+            });
+
+            // Inert-slotted modal: the slotted dialog renders INSIDE an inert
+            // shadow wrapper. Platform truth: showModal() escapes inherited
+            // inertness — Chromium can focus the buttons. Regression coverage
+            // for the inertness walk terminating at the active modal.
+            const inertHost = document.querySelector('x-inert-modal-host');
+            const inertShadow = inertHost.attachShadow({ mode: 'open' });
+            const inertWrap = document.createElement('div');
+            inertWrap.setAttribute('inert', '');
+            const inertSlot = document.createElement('slot');
+            inertWrap.appendChild(inertSlot);
+            inertShadow.appendChild(inertWrap);
+            const inertDialog = document.querySelector('[data-id="inert-dialog"]');
+            document.querySelector('[data-id="inert-modal-opener"]').addEventListener('click', () => {
+                if (!inertDialog.open) inertDialog.showModal();
+            });
+
+            // Slotted focus group: the group's shadow tree contains a first
+            // button and a slot rendering the host's light-DOM second button
+            // to its right. Containment must treat the slotted member as a
+            // member — otherwise arrows can escape the boundary from it.
+            const groupHost = document.querySelector('x-group-host');
+            const groupShadow = groupHost.attachShadow({ mode: 'open' });
+            const groupDiv = document.createElement('div');
+            groupDiv.setAttribute('data-focus-group', 'slottedfg;boundary=contain');
+            groupDiv.style.display = 'flex';
+            const sfgFirst = document.createElement('button');
+            sfgFirst.setAttribute('data-id', 'sfg-first');
+            sfgFirst.textContent = 'First';
+            const groupSlot = document.createElement('slot');
+            groupDiv.appendChild(sfgFirst);
+            groupDiv.appendChild(groupSlot);
+            groupShadow.appendChild(groupDiv);
 
             // No auto-focus — tests pick the starting element themselves so
             // there's no race between an automatic focus and keyboard navigation.

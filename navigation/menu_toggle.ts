@@ -9,13 +9,24 @@
  */
 
 import { safeGetAttr } from '../utils/json';
+import {
+    safeIsConnected,
+    intrinsicMatches,
+    intrinsicNodeContains,
+    intrinsicDocumentHitTest,
+    intrinsicComputedStyle,
+    intrinsicStyleProperty,
+} from '../utils/intrinsic';
+import { getShadowAwareParent } from '../utils/dom-walk';
+import { safeGetBoundingClientRect } from '../core/geometry';
+import { INTERACTIVE_DESCENDANT_SELECTOR } from './handlers';
 import { describeElement } from '../utils/dom';
 import { scheduleOverlayUpdate } from '../utils/focus-helpers';
 import { clampToViewport } from './click_utils';
-import { createLogger } from '../utils/logger';
+import { walkElementsBounded } from '../utils/dom-walk';
+import { isCurrentInstall } from '../utils/installation';
+import { createLogger, debugLog } from '../utils/logger';
 import type { SpatialNavState } from '../core/state';
-import type { SimulateClickMessage } from '../messaging/types';
-import type { BrowserRuntime } from '../globals';
 
 const log = createLogger('MenuToggle');
 
@@ -38,14 +49,27 @@ export function isMenuToggleElement(el: Element): boolean {
 
 function isElementVisible(el: HTMLElement | null): boolean {
     if (!el) return false;
-    try {
-        const style = window.getComputedStyle(el);
-        if (style.display === 'none' || style.visibility === 'hidden') return false;
-        if (typeof style.opacity === 'string' && style.opacity.length && parseFloat(style.opacity) <= 0)
-            return false;
-    } catch {
-        // Fall through to geometry checks below.
-    }
+    // R26-03/R28-06: intrinsic classification — this read decides menu-open
+    // state when aria-expanded is absent, and therefore whether the
+    // hover-exit and deferred outside-click fallback fire. A page-replaceable
+    // global getComputedStyle must not participate, and unverifiable reads
+    // fail toward not-visible rather than letting geometry alone prove a
+    // menu open.
+    const style = intrinsicComputedStyle(el);
+    // R28-06: when the whole style read is unverifiable the geometry fallback
+    // must not alone prove open state — visibility classification is the
+    // menu-open signal and geometry cannot corroborate what was never
+    // measured. This matches the eligibility posture (style null → closed).
+    if (style === null) return false;
+    const display = intrinsicStyleProperty(style, 'display');
+    const visibility = intrinsicStyleProperty(style, 'visibility');
+    const opacity = intrinsicStyleProperty(style, 'opacity');
+    // R27-03: unverifiable display/visibility reads (null) must not let
+    // the geometry fallback alone prove open state — a visibility:hidden
+    // submenu has a non-zero rect. Null fails toward not-visible.
+    if (display === null || visibility === null) return false;
+    if (display === 'none' || visibility === 'hidden' || visibility === 'collapse') return false;
+    if (opacity !== null && opacity.length > 0 && parseFloat(opacity) <= 0) return false;
     try {
         const rect = el.getBoundingClientRect();
         return rect.width > 0 && rect.height > 0;
@@ -54,85 +78,182 @@ function isElementVisible(el: HTMLElement | null): boolean {
     }
 }
 
-function looksLikeSubmenu(el: HTMLElement): boolean {
-    const tag = el.tagName.toLowerCase();
+function hasInteractiveDescendant(el: Element, selector: string, budget: { nodes: number }): boolean {
+    let found = false;
+    try {
+        walkElementsBounded(el, budget, (node) => {
+            if (node.matches(selector)) {
+                found = true;
+                return false;
+            }
+            return undefined;
+        });
+    } catch {
+        return false;
+    }
+    return found;
+}
+
+function looksLikeSubmenu(el: HTMLElement, budget: { nodes: number }): boolean {
+    if (budget.nodes <= 0) return false;
+    // Guarded per R18-04: classification reads on page-owned elements degrade
+    // to non-matching rather than escaping the close path.
+    let tag: string;
+    try {
+        tag = typeof el.tagName === 'string' ? el.tagName.toLowerCase() : '';
+    } catch {
+        return false;
+    }
     if (tag === 'ul' || tag === 'ol') return true;
 
     const role = safeGetAttr(el, 'role');
     if (role === 'menu' || role === 'listbox') return true;
 
-    const className = safeGetAttr(el, 'class') || '';
+    // Slice before regex: this runs per sibling/child candidate during
+    // escalation, so an unbounded whitespace/token-heavy class would multiply
+    // a full-string scan across the container's children (R10-05). The regex
+    // is a heuristic — precision-only tradeoff, same as the key/descriptor caps.
+    const className = (safeGetAttr(el, 'class') || '').slice(0, 512);
     if (/(menu|submenu|dropdown|child)/i.test(className)) return true;
 
-    try {
-        return !!el.querySelector?.(
-            'a[href], button, [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]'
-        );
-    } catch {
-        return false;
-    }
+    return hasInteractiveDescendant(
+        el,
+        'a[href], button, [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]',
+        budget
+    );
 }
 
-function findNavigationRoot(start: Element): Element | null {
+function findNavigationRoot(start: Element, budget: { nodes: number }): Element | null {
     let current: Element | null = start;
     let depth = 0;
 
     while (current && depth < NAV_ROOT_DEPTH_LIMIT) {
-        const tagName = current.tagName?.toLowerCase();
+        if (budget.nodes <= 0) return null;
+        // Optional chaining does not contain a throwing own getter or a
+        // non-string return (R18-04) — degrade this node to non-matching.
+        let tagName: string;
+        try {
+            tagName = typeof current.tagName === 'string' ? current.tagName.toLowerCase() : '';
+        } catch {
+            tagName = '';
+        }
         if (tagName === 'nav' || tagName === 'header') return current;
 
         const role = safeGetAttr(current, 'role');
         if (role === 'navigation') return current;
 
+        // Length-gate BEFORE the regex (R11-03): the unguarded test scanned
+        // the full attacker-controlled id on every menu-close before the
+        // 48-char bound could reject it — the guard never bounded anything.
         const id = safeGetAttr(current, 'id') || '';
-        if (id && /nav/i.test(id) && id.length <= 48) {
-            try {
-                if ((current as HTMLElement).querySelector?.('a, [role="menuitem"], [role="link"]')) {
-                    return current;
-                }
-            } catch {
+        if (id && id.length <= 48 && /nav/i.test(id)) {
+            if (hasInteractiveDescendant(current, 'a, [role="menuitem"], [role="link"]', budget)) {
                 return current;
             }
         }
 
-        current = current.parentElement;
+        // Guarded per R20-05: parentElement is attacker-overridable per
+        // element — a throwing ancestor ends the ascent (degrading to
+        // no-nav-root-found) rather than escaping the close path.
+        try {
+            current = current.parentElement;
+        } catch {
+            return null;
+        }
         depth += 1;
     }
 
     return null;
 }
 
-function findAssociatedSubmenu(toggle: Element): HTMLElement | null {
+function findAssociatedSubmenu(
+    toggle: Element,
+    budget: { nodes: number },
+    hint?: HTMLElement | null
+): HTMLElement | null {
     const ariaControls = safeGetAttr(toggle, 'aria-controls');
     if (ariaControls) {
-        const controlled = document.getElementById(ariaControls);
-        if (controlled && controlled.nodeType === 1) return controlled;
+        // nodeType participates in the overridable surface (R21-04) — a
+        // throwing read here escaped the activation path.
+        try {
+            const controlled = document.getElementById(ariaControls);
+            if (controlled && controlled.nodeType === 1) return controlled;
+        } catch {
+            // degrade to the sibling/child search below
+        }
     }
 
-    const nextSibling = (toggle as HTMLElement).nextElementSibling;
-    if (nextSibling && nextSibling.nodeType === 1 && looksLikeSubmenu(nextSibling as HTMLElement)) {
-        return nextSibling as HTMLElement;
+    // Submenu identity rarely changes across the three detection passes of a
+    // single activation (initial, post-hover-exit, deferred fallback) — only
+    // its visibility/expanded state does. Reusing a still-connected hint
+    // avoids repeating the bounded-but-expensive sibling/child search.
+    if (hint && safeIsConnected(hint)) return hint;
+
+    // Sibling/child structural reads are attacker-overridable (R20-05) —
+    // a throwing read degrades to no-associated-submenu rather than escaping
+    // the activation path.
+    let nextSibling: Element | null;
+    try {
+        nextSibling = (toggle as HTMLElement).nextElementSibling;
+    } catch {
+        nextSibling = null;
+    }
+    if (nextSibling) {
+        // nodeType sits inside its own guard too (R22-05) — a throwing own
+        // getter on the sibling escaped even the guarded sibling read.
+        let isElementSibling: boolean;
+        try {
+            isElementSibling = nextSibling.nodeType === 1;
+        } catch {
+            isElementSibling = false;
+        }
+        if (isElementSibling && looksLikeSubmenu(nextSibling as HTMLElement, budget)) {
+            return nextSibling as HTMLElement;
+        }
     }
 
-    // Common wrappers for drop-down menus.
-    const container = (toggle as HTMLElement).closest?.(
-        '.folder-parent, li, nav, header, [role="menuitem"]'
-    ) as HTMLElement | null;
+    // Common wrappers for drop-down menus. The child scan shares ONE node
+    // budget with every other walk in this activation: per-walk caps alone
+    // still allowed ~512 x 1000 node visits per detection (x3 detections per
+    // keypress) — a main-thread stall on low-power TV hardware. The children
+    // cap is also lowered; real menu containers have a handful of children.
+    let container: HTMLElement | null;
+    try {
+        container = (toggle as HTMLElement).closest?.(
+            '.folder-parent, li, nav, header, [role="menuitem"]'
+        ) as HTMLElement | null;
+    } catch {
+        container = null;
+    }
     if (container) {
-        for (const child of Array.from(container.children)) {
-            if (child === toggle) continue;
-            if (child.nodeType === 1 && looksLikeSubmenu(child as HTMLElement)) {
-                return child as HTMLElement;
+        // The children collection is attacker-overridable per element — the
+        // whole scan sits inside one guard, degrading to no-submenu-found.
+        try {
+            const children = container.children;
+            const maxChildren = Math.min(children.length, 64);
+            for (let i = 0; i < maxChildren; i++) {
+                if (budget.nodes <= 0) return null;
+                const child = children[i];
+                if (!child || child === toggle) continue;
+                if (child.nodeType === 1 && looksLikeSubmenu(child as HTMLElement, budget)) {
+                    return child as HTMLElement;
+                }
             }
+        } catch {
+            return null;
         }
     }
 
     return null;
 }
 
-function detectMenuToggleState(toggle: Element): MenuToggleState {
+function detectMenuToggleState(
+    toggle: Element,
+    budget: { nodes: number },
+    hintSubmenu?: HTMLElement | null
+): MenuToggleState {
     const ariaExpanded = safeGetAttr(toggle, 'aria-expanded');
-    const submenu = findAssociatedSubmenu(toggle);
+    const submenu = findAssociatedSubmenu(toggle, budget, hintSubmenu);
 
     if (ariaExpanded === 'true') {
         return { isOpen: true, ariaExpanded, submenu, reason: 'aria-expanded' };
@@ -155,34 +276,57 @@ function isWithinAny(hit: Element | null, roots: Array<Element | null | undefine
     for (const root of roots) {
         if (!root) continue;
         if (hit === root) return true;
+        // Intrinsic containment (R24-03): exclusion verification is a safety
+        // classification for synthetic click delivery — an own contains
+        // =()=>false on the toggle/submenu would steer the fallback INTO the
+        // very regions it must avoid. Unverifiable containment fails toward
+        // exclusion (the point is skipped), never toward clicking blind.
+        const contains = intrinsicNodeContains();
+        let within: boolean | null;
         try {
-            if (root.contains(hit)) return true;
+            within =
+                typeof contains === 'function'
+                    ? contains.call(root, hit) === true
+                    : root.contains(hit) === true;
         } catch {
-            // ignore
+            within = null;
         }
+        if (within === null) return true; // unverifiable — treat as excluded
+        if (within) return true;
     }
     return false;
 }
 
 function looksInteractive(el: Element | null): boolean {
     if (!el) return false;
-    try {
-        const tagName = el.tagName?.toLowerCase();
-        if (!tagName) return false;
-
-        if (tagName === 'a') return safeGetAttr(el, 'href') !== null;
-        if (tagName === 'button' || tagName === 'input' || tagName === 'select' || tagName === 'textarea')
-            return true;
-
-        const role = safeGetAttr(el, 'role');
-        if (role === 'button' || role === 'menuitem' || role === 'link') return true;
-
-        const tabIndex = safeGetAttr(el, 'tabindex');
-        if (tabIndex !== null && tabIndex !== '-1') return true;
-        return false;
-    } catch {
-        return false;
+    // Intrinsic classification throughout (R24-03): this predicate decides
+    // whether a synthetic click may be DELIVERED to the hit — own matches
+    // =()=>false plus closest=()=>null makes a genuinely interactive hit
+    // classify as passive background and RECEIVE the click. Unverifiable
+    // reads fail toward interactive (the click is suppressed), never toward
+    // delivery. The closest() ancestor query is replaced by a bounded
+    // intrinsic-ancestry walk — closest itself is an own read.
+    const MAX_ANCESTORS = 32;
+    let current: Element | null = el;
+    for (let depth = 0; current && depth < MAX_ANCESTORS; depth++) {
+        let interactive: boolean | null;
+        try {
+            interactive = intrinsicMatches(current, INTERACTIVE_DESCENDANT_SELECTOR);
+        } catch {
+            interactive = null;
+        }
+        // true = interactive proven; null = unverifiable — both suppress the
+        // click. Only a verified false descends further.
+        if (interactive !== false) return true;
+        try {
+            current = getShadowAwareParent(current);
+        } catch {
+            return true; // ancestry unverifiable — suppress
+        }
     }
+    // An unterminated chain (depth cap) cannot be proven passive — suppress.
+    if (current) return true;
+    return false;
 }
 
 function pickOutsidePoint(options: {
@@ -238,7 +382,22 @@ function pickOutsidePoint(options: {
 
     for (const point of points) {
         const clamped = clampToViewport(point.x, point.y);
-        const hit = document.elementFromPoint(clamped.x, clamped.y);
+        // Fail-soft hit-tests (R21-04): a throwing elementFromPoint degrades
+        // the point to a null hit (non-interactive, excludable) rather than
+        // escaping the activation path.
+        let hit: Element | null;
+        try {
+            // Intrinsic hit-test (R24-03): the fallback's target acquisition —
+            // an own elementFromPoint steers the synthetic click at
+            // attacker-chosen elements.
+            const hitTest = intrinsicDocumentHitTest();
+            hit =
+                typeof hitTest === 'function'
+                    ? hitTest.call(document, clamped.x, clamped.y)
+                    : document.elementFromPoint(clamped.x, clamped.y);
+        } catch {
+            hit = null;
+        }
         if (isWithinAny(hit, exclusions)) continue;
 
         const candidate = { x: clamped.x, y: clamped.y, label: point.label, hit };
@@ -254,11 +413,21 @@ function pickOutsidePoint(options: {
         toggleRect.left + toggleRect.width / 2,
         toggleRect.top + toggleRect.height / 2
     );
+    let centerHit: Element | null;
+    try {
+        const hitTest = intrinsicDocumentHitTest();
+        centerHit =
+            typeof hitTest === 'function'
+                ? hitTest.call(document, center.x, center.y)
+                : document.elementFromPoint(center.x, center.y);
+    } catch {
+        centerHit = null;
+    }
     return {
         x: center.x,
         y: center.y,
         label: 'toggle-center',
-        hit: document.elementFromPoint(center.x, center.y),
+        hit: centerHit,
     };
 }
 
@@ -295,30 +464,53 @@ export function tryCloseOpenMenuToggle(options: {
     state: SpatialNavState;
     event: KeyboardEvent;
     handlerId: number;
-    runtimeApi: unknown;
-    canRequestNativeClick: boolean;
 }): boolean {
-    const { actionElement, state, event, handlerId, runtimeApi, canRequestNativeClick } = options;
+    const { actionElement, state, event, handlerId } = options;
 
-    const menuState = detectMenuToggleState(actionElement);
+    // One shared node budget for every walk this activation performs —
+    // initial detection, the post-hover-exit recheck, the navigation-root
+    // search, and the deferred fallback. Per-walk caps alone still permitted
+    // roughly half a million element visits per keypress on a hostile page.
+    const searchBudget = { nodes: 4000 };
+
+    const menuState = detectMenuToggleState(actionElement, searchBudget);
     if (!menuState.isOpen) return false;
 
     const closeHandlerId = handlerId;
-    const menuContainer =
-        (actionElement as HTMLElement).closest?.('.folder-parent') ||
-        (actionElement as HTMLElement).parentElement ||
-        (actionElement as HTMLElement);
+    // Fail-soft structural resolution (R21-04): a throwing parentElement or
+    // closest degrades to the action element itself as container rather than
+    // escaping the whole Enter/Space activation — including the untrusted
+    // JS-click fallback the escalation exists to preserve.
+    let parent: HTMLElement | null;
+    let closestFolder: HTMLElement | null;
+    try {
+        parent = (actionElement as HTMLElement).parentElement;
+    } catch {
+        parent = null;
+    }
+    try {
+        closestFolder = ((actionElement as HTMLElement).closest?.('.folder-parent') ||
+            null) as HTMLElement | null;
+    } catch {
+        closestFolder = null;
+    }
+    const parentContainer =
+        parent && parent !== document.body && parent !== document.documentElement ? parent : null;
+    const menuContainer = closestFolder || parentContainer || actionElement;
 
-    const navRoot = findNavigationRoot(actionElement);
+    const navRoot = findNavigationRoot(actionElement, searchBudget);
     const exclusions = [menuContainer, menuState.submenu, actionElement, navRoot].filter(
         Boolean
     ) as Element[];
 
-    const submenuRect = menuState.submenu ? menuState.submenu.getBoundingClientRect() : null;
-    const toggleRect = actionElement.getBoundingClientRect();
+    // Safe rect reads (R17-05): throwing own getters here escaped the close
+    // path entirely — an unclosable menu trap. Zero rects degrade the
+    // outside-point geometry instead.
+    const submenuRect = menuState.submenu ? safeGetBoundingClientRect(menuState.submenu) : null;
+    const toggleRect = safeGetBoundingClientRect(actionElement);
     const outside = pickOutsidePoint({ toggleRect, submenuRect, exclusions });
 
-    log.debug(`menu toggle OPEN (${menuState.reason}) — closing via hover-exit + outside click`, {
+    debugLog(log, `menu toggle OPEN (${menuState.reason}) — closing via hover-exit + outside click`, {
         toggle: describeElement(actionElement),
         ariaExpanded: menuState.ariaExpanded,
         submenu: menuState.submenu ? describeElement(menuState.submenu) : null,
@@ -334,9 +526,9 @@ export function tryCloseOpenMenuToggle(options: {
 
     // 2. If hover-exit closed the menu, skip the outside click entirely.
     //    Outside clicks can steal focus or accidentally trigger nav chrome.
-    const afterHover = detectMenuToggleState(actionElement);
+    const afterHover = detectMenuToggleState(actionElement, searchBudget, menuState.submenu);
     if (!afterHover.isOpen) {
-        log.debug(`menu closed via hover-exit (${menuState.reason}) — skipping outside click`);
+        debugLog(log, `menu closed via hover-exit (${menuState.reason}) — skipping outside click`);
         state.dirty = true;
         try {
             (actionElement as HTMLElement).focus?.();
@@ -352,21 +544,22 @@ export function tryCloseOpenMenuToggle(options: {
     // 3. Still open — synthetic outside click as fallback. Defer to a later
     //    task to let any close transitions settle and avoid re-entrancy.
     setTimeout(() => {
-        const currentDomHandlerId = document.documentElement.getAttribute('data-spatnav-handler-id');
-        if (String(closeHandlerId) !== currentDomHandlerId) return;
+        // Latch-aware staleness guard — a raw stamp compare would re-validate
+        // on replay of this world's own recorded id after supersession.
+        if (!isCurrentInstall(closeHandlerId)) return;
 
-        const stillOpen = detectMenuToggleState(actionElement);
+        const stillOpen = detectMenuToggleState(actionElement, searchBudget, menuState.submenu);
         if (!stillOpen.isOpen) return;
 
-        const toggleRectNow = actionElement.getBoundingClientRect();
-        const submenuRectNow = stillOpen.submenu ? stillOpen.submenu.getBoundingClientRect() : submenuRect;
+        const toggleRectNow = safeGetBoundingClientRect(actionElement);
+        const submenuRectNow = stillOpen.submenu ? safeGetBoundingClientRect(stillOpen.submenu) : submenuRect;
         const outsideNow = pickOutsidePoint({
             toggleRect: toggleRectNow,
             submenuRect: submenuRectNow,
             exclusions,
         });
 
-        log.debug('menu still open — outside-click fallback', {
+        debugLog(log, 'menu still open — outside-click fallback', {
             toggle: describeElement(actionElement),
             outside: {
                 label: outsideNow.label,
@@ -376,37 +569,22 @@ export function tryCloseOpenMenuToggle(options: {
             },
         });
 
-        const runtime = runtimeApi as BrowserRuntime | null;
-        // Native injection produces a Trusted MotionEvent — many sites only
-        // close menus on real input. Falls back to JS click otherwise.
-        if (canRequestNativeClick && runtime && typeof runtime.sendMessage === 'function') {
-            const dpr = window.devicePixelRatio || 1;
-            const physicalX = outsideNow.x * dpr;
-            const physicalY = outsideNow.y * dpr;
-            try {
-                log.debug('closing menu toggle via NATIVE outside click', {
-                    css: { x: outsideNow.x, y: outsideNow.y, point: outsideNow.label },
-                    dpr,
-                    final: { x: physicalX, y: physicalY },
-                });
-                const message: SimulateClickMessage = {
-                    type: 'simulateClick',
-                    x: physicalX,
-                    y: physicalY,
-                    debug: {
-                        cssX: outsideNow.x,
-                        cssY: outsideNow.y,
-                        point: outsideNow.label,
-                        hit: describeElement(outsideNow.hit),
-                        context: 'menuToggleClose',
-                    },
-                };
-                runtime.sendMessage(message);
-            } catch (e) {
-                log.warn('native outside-click failed, using JS fallback', e);
-            }
+        // SECURITY: never spend a trusted native click on an arbitrary "outside"
+        // coordinate. Unlike activation of the focused element, the user did not
+        // intend to activate whatever happens to be there; a hostile page could
+        // use that trusted user activation as a popup/fullscreen/permission
+        // oracle. The fallback below is deliberately untrusted. It is also
+        // skipped when the hit is interactive or inside an excluded menu root,
+        // because even an untrusted `.click()` on an occluder could navigate or
+        // submit something the user did not focus.
+        const hit = outsideNow.hit;
+        const safeOutsideHit = !looksInteractive(hit) && !isWithinAny(hit, exclusions);
+        if (!safeOutsideHit) {
+            log.warn('outside-click fallback suppressed: no safe non-interactive hit', {
+                hit: describeElement(hit),
+                point: outsideNow.label,
+            });
         } else {
-            const hit = outsideNow.hit;
             try {
                 if (hit && typeof hit.dispatchEvent === 'function') {
                     hit.dispatchEvent(
@@ -445,8 +623,7 @@ export function tryCloseOpenMenuToggle(options: {
         // Restore focus to the toggle after the outside-click has propagated.
         // Native injection typically moves focus to the clicked element.
         setTimeout(() => {
-            const currentId2 = document.documentElement.getAttribute('data-spatnav-handler-id');
-            if (String(closeHandlerId) !== currentId2) return;
+            if (!isCurrentInstall(closeHandlerId)) return;
             try {
                 (actionElement as HTMLElement).focus?.();
                 scheduleOverlayUpdate(actionElement as HTMLElement, state);

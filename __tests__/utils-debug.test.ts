@@ -179,7 +179,7 @@ describe('previewTargets()', () => {
             }
         ).spatialNavDebug;
         const out = dbg.previewTargets();
-        assert.match(out.up, /button#target/);
+        assert.match(out.up!, /button#target/);
         assert.equal(out.down, '[blocked]');
     });
 });

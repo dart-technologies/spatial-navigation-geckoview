@@ -26,7 +26,8 @@
 import type { SpatialNavState } from './state';
 import { hideOverlay } from './overlay';
 import { hidePreviewElements } from './preview';
-import { createLogger } from '../utils/logger';
+import { createLogger, debugLog } from '../utils/logger';
+import { isCurrentInstall } from '../utils/installation';
 
 const log = createLogger('Main');
 
@@ -54,15 +55,22 @@ export function buildDefaultModalityPostback(
     postToNative: (msg: { type: 'inputModalityChange'; modality: 'touch' | 'hardware-nav' }) => void,
     documentRef: Document | undefined = typeof document !== 'undefined' ? document : undefined
 ): ModalityPostback {
+    let titleWriteGeneration = 0;
     return (modality) => {
         postToNative({ type: 'inputModalityChange', modality });
         if (!documentRef) return;
         try {
             const prev = documentRef.title;
-            documentRef.title = `${MODALITY_TITLE_PREFIX}${modality}`;
+            const controlTitle = `${MODALITY_TITLE_PREFIX}${modality}`;
+            const generation = ++titleWriteGeneration;
+            documentRef.title = controlTitle;
             setTimeout(() => {
                 try {
-                    documentRef.title = prev;
+                    // Do not clobber a title written by the page or by a newer
+                    // modality postback after this control pulse was queued.
+                    if (generation === titleWriteGeneration && documentRef.title === controlTitle) {
+                        documentRef.title = prev;
+                    }
                 } catch {
                     // ignore title-write failures on detached docs
                 }
@@ -73,12 +81,17 @@ export function buildDefaultModalityPostback(
     };
 }
 
+const watchedDocuments = new WeakSet<Document>();
+
 /**
  * Install the `pointerdown` / `touchstart` watcher on `document`.
  *
- * Idempotent: subsequent calls against the same document are no-ops (guarded
- * by `window.__spatnavModalityWatcherAttached`). Callers re-clear the marker
- * before re-invocation when a BFCache restore swaps the document.
+ * Idempotent: subsequent calls against the same document are no-ops. The
+ * guard is a module-local WeakSet rather than a page-writable window marker,
+ * so library-mode pages cannot pre-set the marker and silently disable trusted
+ * modality reporting. A genuine document swap naturally uses a new Document
+ * key; isolated-world duplicates remain present but inert through handler-id
+ * checks inside the listener.
  *
  * @returns `true` if the watcher was newly attached, `false` if a prior
  *   install was detected (no-op).
@@ -96,8 +109,8 @@ export function setupInputModalityWatcher(
     const doc = options.documentRef ?? (typeof document !== 'undefined' ? document : undefined);
     if (!doc || !win) return false;
 
-    if (win.__spatnavModalityWatcherAttached === true) return false;
-    win.__spatnavModalityWatcherAttached = true;
+    if (watchedDocuments.has(doc)) return false;
+    watchedDocuments.add(doc);
 
     const handlePointer = (e: Event): void => {
         // Synthetic events from `dispatchEvent` are stamped `isTrusted:
@@ -107,6 +120,7 @@ export function setupInputModalityWatcher(
         // rewrite the synthetic events' `pointerType` because page-side
         // tap handlers inspect it to recognise a touch activation.
         if (e.isTrusted === false) return;
+        if (!isCurrentInstall(state.handlerId)) return;
         if (state.lastReportedModality === 'touch') return;
         state.lastReportedModality = 'touch';
         // Belt-and-braces: hide ring + preview chevrons directly via the
@@ -133,6 +147,6 @@ export function setupInputModalityWatcher(
     doc.addEventListener('pointerdown', handlePointer, { passive: true, capture: true });
     doc.addEventListener('touchstart', handlePointer, { passive: true, capture: true });
 
-    log.debug('input modality watcher installed');
+    debugLog(log, 'input modality watcher installed');
     return true;
 }

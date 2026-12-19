@@ -144,7 +144,7 @@ describe('sendBridgeMessage — Chrome callback path', () => {
         removeAllBridges();
         installChromeBridge({
             sendMessage: (_msg, cb) => {
-                const g = globalThis as { chrome?: { runtime: { lastError?: Error } } };
+                const g = globalThis as { chrome?: { runtime: { lastError?: Error | undefined } } };
                 g.chrome!.runtime.lastError = new Error('disconnected');
                 cb?.(undefined);
                 // Clear lastError after to mimic chrome semantics.
@@ -245,10 +245,11 @@ describe('sendFocusExit', () => {
     beforeEach(() => setupDomEnv());
     afterEach(() => {
         removeAllBridges();
+        delete (globalThis as { alert?: unknown }).alert;
         teardownDomEnv();
     });
 
-    test('falls back to alert() when no bridge and useFallback default', async () => {
+    test('never falls back to modal alert() when no bridge, even with legacy useFallback default', async () => {
         removeAllBridges();
         const alerts: string[] = [];
         (globalThis as { alert?: (msg: string) => void }).alert = (msg: string) => {
@@ -257,10 +258,10 @@ describe('sendFocusExit', () => {
 
         const result = await sendFocusExit('up', false);
         assert.equal(result.success, false);
-        assert.deepEqual(alerts, ['__FOCUS_EXIT__:up']);
+        assert.deepEqual(alerts, [], 'modal alert fallback removed as a DoS hardening measure');
     });
 
-    test('skips alert when useFallback explicitly false', async () => {
+    test('does not alert when useFallback explicitly false', async () => {
         removeAllBridges();
         const alerts: string[] = [];
         (globalThis as { alert?: (msg: string) => void }).alert = (msg: string) => {
@@ -272,14 +273,16 @@ describe('sendFocusExit', () => {
         assert.equal(alerts.length, 0);
     });
 
-    test('swallows alert throw silently', async () => {
+    test('does not invoke even a throwing alert handler when no bridge exists', async () => {
         removeAllBridges();
+        let called = false;
         (globalThis as { alert?: (msg: string) => void }).alert = () => {
+            called = true;
             throw new Error('blocked');
         };
-        // Must not throw.
         const result = await sendFocusExit('left', true);
         assert.equal(result.success, false);
+        assert.equal(called, false);
     });
 
     test('sends focusExit message via bridge when available', async () => {

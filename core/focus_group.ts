@@ -22,6 +22,8 @@
  */
 
 import type { FocusableEntry } from './state';
+import { safeIsConnected } from '../utils/intrinsic';
+import { containsShadowAware, getShadowAwareParent } from '../utils/dom-walk';
 
 export type BoundaryMode = 'exit' | 'contain' | 'wrap' | 'stop';
 export type EnterMode = 'default' | 'last' | 'first';
@@ -130,21 +132,90 @@ export class FocusGroup {
     /** Child groups */
     children: Map<string, FocusGroup> = new Map();
 
+    /**
+     * Options explicitly supplied for this group, after constructor validation.
+     * The public `options` object is fully defaulted, so it cannot distinguish
+     * "not specified" from an explicit local default. Inheritance must use
+     * this sparse copy: parent values fill gaps, while explicit child values win.
+     */
+    private readonly specifiedOptions: Partial<FocusGroupOptions>;
+
     /** Cached depth for performance */
     private _depth: number;
+
+    /**
+     * Element-keyed membership index mirroring `members`. The array keeps
+     * document order for enterMode/tie-break semantics; this set makes the
+     * duplicate guard O(1). Without it the includes() scan was O(members) per
+     * add — quadratic per scan for one large group (the same class as the
+     * round-5 IntersectionObserver fix), and it could never even fire for
+     * scan-built groups because entries are fresh objects every scan.
+     */
+    private readonly memberElements: Set<Element> = new Set();
 
     constructor(id: string, element: HTMLElement, options: Partial<FocusGroupOptions> = {}) {
         this.id = id;
         this.element = element;
         this.members = [];
+        const boundary =
+            options.boundary === 'exit' ||
+            options.boundary === 'contain' ||
+            options.boundary === 'wrap' ||
+            options.boundary === 'stop'
+                ? options.boundary
+                : 'exit';
+        const enterMode =
+            options.enterMode === 'default' || options.enterMode === 'last' || options.enterMode === 'first'
+                ? options.enterMode
+                : 'default';
+        const priority =
+            typeof options.priority === 'number' && Number.isFinite(options.priority)
+                ? Math.max(-1000, Math.min(1000, options.priority))
+                : 0;
         this.options = {
-            boundary: options.boundary || 'exit',
-            rememberLast: options.rememberLast !== false,
-            enterMode: options.enterMode || 'default',
-            priority: options.priority ?? 0,
-            inheritOptions: options.inheritOptions !== false,
             ...options,
+            boundary,
+            rememberLast: options.rememberLast !== false,
+            enterMode,
+            priority,
+            inheritOptions: options.inheritOptions !== false,
         };
+        const specified = Object.create(null) as Partial<FocusGroupOptions>;
+        for (const key of Object.keys(options) as Array<keyof FocusGroupOptions>) {
+            const raw = options[key];
+            if (raw === undefined) continue;
+
+            // Invalid standard values fall back to local defaults but must not
+            // masquerade as explicit local choices that block inheritance.
+            if (key === 'boundary') {
+                if (raw === 'exit' || raw === 'contain' || raw === 'wrap' || raw === 'stop') {
+                    specified.boundary = boundary;
+                }
+                continue;
+            }
+            if (key === 'enterMode') {
+                if (raw === 'default' || raw === 'last' || raw === 'first') {
+                    specified.enterMode = enterMode;
+                }
+                continue;
+            }
+            if (key === 'rememberLast') {
+                if (typeof raw === 'boolean') specified.rememberLast = raw;
+                continue;
+            }
+            if (key === 'priority') {
+                if (typeof raw === 'number' && Number.isFinite(raw)) specified.priority = priority;
+                continue;
+            }
+            if (key === 'inheritOptions') {
+                if (typeof raw === 'boolean') specified.inheritOptions = raw;
+                continue;
+            }
+
+            // Free-form extras have no schema; copy them verbatim for inheritance.
+            (specified as Record<string, unknown>)[key] = raw;
+        }
+        this.specifiedOptions = specified;
         this.lastFocused = null;
         this._depth = GroupPath.depth(id);
     }
@@ -178,20 +249,58 @@ export class FocusGroup {
             return this.options;
         }
 
-        const parentOptions = this.parent.getEffectiveOptions();
+        // Iterative root→leaf merge with a cycle guard. The recursive form can
+        // overflow/loop forever if a consumer manually wires a bad parent chain.
+        const chain: FocusGroup[] = [];
+        const seen = new Set<FocusGroup>([this]);
+        let current: FocusGroup | null = this.parent;
+        let cycleDetected = false;
+        while (current) {
+            if (seen.has(current)) {
+                cycleDetected = true;
+                break;
+            }
+            seen.add(current);
+            chain.unshift(current);
+            if (!current.options.inheritOptions) break;
+            current = current.parent;
+        }
+        if (cycleDetected) {
+            return this.options; // fail closed to local options
+        }
 
-        return {
-            ...parentOptions,
-            ...this.options,
-            // Don't inherit ID-specific options
-            priority: this.options.priority,
-        };
+        const merged = Object.create(null) as FocusGroupOptions;
+        Object.assign(merged, {
+            boundary: 'exit',
+            rememberLast: true,
+            enterMode: 'default',
+            priority: 0,
+            inheritOptions: true,
+        });
+        // Parent values fill gaps; nearer groups override farther ancestors;
+        // explicit local options override everything inherited. Using sparse
+        // specified-options is essential because `options` contains constructor
+        // defaults for every standard key.
+        for (const ancestor of chain) {
+            Object.assign(merged, ancestor.specifiedOptions);
+        }
+        Object.assign(merged, this.specifiedOptions);
+
+        // Identity/scoping options are never inherited.
+        merged.priority = this.options.priority;
+        merged.inheritOptions = this.options.inheritOptions;
+        return merged;
     }
 
     /**
      * Set the parent group reference.
      */
     setParent(parent: FocusGroup): void {
+        // Parents must be strictly shallower. Besides being the hierarchy
+        // invariant, this prevents cycles in consumers that manually wire groups.
+        if (parent === this || parent.depth >= this.depth) return;
+        if (this.parent === parent) return;
+        this.removeFromParent();
         this.parent = parent;
         parent.children.set(this.id, this);
     }
@@ -207,8 +316,43 @@ export class FocusGroup {
     }
 
     addMember(entry: FocusableEntry): void {
-        if (!this.members.includes(entry)) {
-            this.members.push(entry);
+        if (!this.memberElements.has(entry.element)) {
+            // Members represent document/composed-tree order because enterMode=first
+            // and deterministic tie-breaks depend on scan order. Incremental
+            // insertion used to append late-arriving elements even when they were
+            // earlier in the document.
+            let insertAt = this.members.length;
+            let orderedAppend = false;
+            const lastMember = this.members[this.members.length - 1];
+            if (lastMember) {
+                try {
+                    // Full scans visit members in document/composed-tree order.
+                    // DOCUMENT_POSITION_PRECEDING (2) means the existing last
+                    // member precedes the new entry, so the common path is O(1)
+                    // rather than quadratic for large groups.
+                    orderedAppend = (entry.element.compareDocumentPosition(lastMember.element) & 2) !== 0;
+                } catch {
+                    orderedAppend = false;
+                }
+            }
+            if (!orderedAppend) {
+                for (let i = 0; i < this.members.length; i++) {
+                    const existing = this.members[i];
+                    if (!existing) continue;
+                    try {
+                        // DOCUMENT_POSITION_FOLLOWING (4) means `existing` follows
+                        // `entry.element`, so the new entry belongs before it.
+                        if ((entry.element.compareDocumentPosition(existing.element) & 4) !== 0) {
+                            insertAt = i;
+                            break;
+                        }
+                    } catch {
+                        // Detached/cross-document mock nodes fall back to append order.
+                    }
+                }
+            }
+            this.members.splice(insertAt, 0, entry);
+            this.memberElements.add(entry.element);
             entry.groupId = this.id;
         }
     }
@@ -218,6 +362,13 @@ export class FocusGroup {
         if (index > -1) {
             this.members.splice(index, 1);
         }
+        this.memberElements.delete(entry.element);
+        if (this.lastFocused === entry) {
+            // A member removed because it became hidden/ineligible must not
+            // remain the enterMode=last target merely because it is still
+            // connected to the document.
+            this.lastFocused = null;
+        }
         if (entry.groupId === this.id) {
             entry.groupId = null;
         }
@@ -225,15 +376,21 @@ export class FocusGroup {
 
     updateLastFocused(entry: FocusableEntry): void {
         if (this.members.includes(entry)) {
-            this.lastFocused = entry;
+            // rememberLast=false means this group deliberately has no memory:
+            // enterMode=last falls back to the first member on the next entry.
+            if (this.getEffectiveOptions().rememberLast) {
+                this.lastFocused = entry;
+            }
 
             // Also update ancestors' lastFocused if they don't have their own
             let ancestor = this.parent;
-            while (ancestor) {
-                if (!ancestor.lastFocused || !document.body.contains(ancestor.lastFocused.element)) {
+            const seenAncestors = new Set<FocusGroup>();
+            while (ancestor && !seenAncestors.has(ancestor)) {
+                seenAncestors.add(ancestor);
+                if (!ancestor.lastFocused || !safeIsConnected(ancestor.lastFocused.element)) {
                     // Find the member in ancestor that contains this entry
-                    const memberInAncestor = ancestor.members.find(
-                        (m) => m.element.contains(entry.element) || m.element === entry.element
+                    const memberInAncestor = ancestor.members.find((m) =>
+                        containsShadowAware(m.element, entry.element)
                     );
                     if (memberInAncestor) {
                         ancestor.lastFocused = memberInAncestor;
@@ -249,8 +406,9 @@ export class FocusGroup {
 
         if (
             effectiveOptions.enterMode === 'last' &&
+            effectiveOptions.rememberLast &&
             this.lastFocused &&
-            document.body.contains(this.lastFocused.element)
+            safeIsConnected(this.lastFocused.element)
         ) {
             return this.lastFocused;
         }
@@ -267,9 +425,14 @@ export class FocusGroup {
      */
     getAllDescendants(): FocusGroup[] {
         const result: FocusGroup[] = [];
-        for (const child of this.children.values()) {
+        const seen = new Set<FocusGroup>();
+        const pending = [...this.children.values()];
+        while (pending.length > 0) {
+            const child = pending.pop() as FocusGroup;
+            if (seen.has(child)) continue;
+            seen.add(child);
             result.push(child);
-            result.push(...child.getAllDescendants());
+            pending.push(...child.children.values());
         }
         return result;
     }
@@ -279,8 +442,8 @@ export class FocusGroup {
      */
     getAllMembers(): FocusableEntry[] {
         const result = [...this.members];
-        for (const child of this.children.values()) {
-            result.push(...child.getAllMembers());
+        for (const descendant of this.getAllDescendants()) {
+            result.push(...descendant.members);
         }
         return result;
     }
@@ -298,8 +461,11 @@ export class FocusGroup {
      * Check if navigation can exit this group in a given direction.
      */
     canExit(): boolean {
-        const effectiveOptions = this.getEffectiveOptions();
-        return effectiveOptions.boundary === 'exit' || effectiveOptions.boundary === 'wrap';
+        // A contain/stop declaration anywhere in the ancestor chain is a hard
+        // scoped boundary. Wrap is still exit-compatible because it provides
+        // a recovery path when wrapping is impossible (for example a
+        // one-member group).
+        return findBoundaryScopedGroup(this, ['contain', 'stop']) === null;
     }
 
     /**
@@ -309,6 +475,31 @@ export class FocusGroup {
         const effectiveOptions = this.getEffectiveOptions();
         return effectiveOptions.boundary === 'wrap';
     }
+}
+
+/**
+ * Find the nearest group in this group's ancestor chain that locally declares
+ * one of the requested boundary modes.
+ *
+ * Boundary modes are DOM-scoping rules, not ordinary inheritable preferences:
+ * when an outer group says `boundary=contain`, descendants must be confined to
+ * the outer group's element even if their nearest child group did not repeat
+ * the option. Looking at the child's *inherited* effective boundary instead
+ * would incorrectly shrink the scope to the child container. Cycle-guarded
+ * because consumers can manually wire pathological hierarchies.
+ */
+export function findBoundaryScopedGroup(
+    group: FocusGroup | null | undefined,
+    modes: readonly BoundaryMode[]
+): FocusGroup | null {
+    const seen = new Set<FocusGroup>();
+    let current: FocusGroup | null | undefined = group;
+    while (current && !seen.has(current)) {
+        seen.add(current);
+        if (modes.includes(current.options.boundary)) return current;
+        current = current.parent;
+    }
+    return null;
 }
 
 /**
@@ -327,6 +518,14 @@ export function buildGroupHierarchy(groups: Record<string, FocusGroup>): void {
     }
 }
 
+function hasControlCharacter(value: string): boolean {
+    for (let i = 0; i < value.length; i++) {
+        const code = value.charCodeAt(i);
+        if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return true;
+    }
+    return false;
+}
+
 /**
  * Parse focus group options from data-focus-group attribute.
  * Format: "id;options" or just "id"
@@ -335,14 +534,32 @@ export function buildGroupHierarchy(groups: Record<string, FocusGroup>): void {
 export function parseFocusGroupAttribute(attrValue: string | null): ParsedFocusGroup | null {
     if (!attrValue) return null;
 
+    // data-* attributes are page-controlled. Bounding total length, depth, and
+    // option count prevents pathological attributes from becoming memory/CPU
+    // amplification on every focusable refresh.
+    const MAX_ATTR_LENGTH = 512;
+    const MAX_ID_LENGTH = 128;
+    const MAX_DEPTH = 8;
+    const MAX_OPTIONS = 8;
+    if (attrValue.length > MAX_ATTR_LENGTH) return null;
+
     const parts = attrValue.split(';');
-    const id = parts[0].trim();
-    const options: Record<string, unknown> = {};
+    const id = parts[0]?.trim() ?? '';
+    if (!id || id.length > MAX_ID_LENGTH) return null;
+    const segments = id.split('.');
+    if (
+        segments.length > MAX_DEPTH ||
+        segments.some((segment) => segment.length === 0 || /\s/.test(segment) || hasControlCharacter(segment))
+    ) {
+        return null;
+    }
+
+    const options: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
 
     if (parts.length > 1) {
-        parts.slice(1).forEach((part) => {
+        parts.slice(1, MAX_OPTIONS + 1).forEach((part) => {
             const [key, value] = part.split('=').map((s) => s.trim());
-            if (key && value) {
+            if (key && value && key.length <= 32 && value.length <= 64) {
                 if (value === 'true') options[key] = true;
                 else if (value === 'false') options[key] = false;
                 else options[key] = value;
@@ -350,25 +567,62 @@ export function parseFocusGroupAttribute(attrValue: string | null): ParsedFocusG
         });
     }
 
-    // Map attribute keys to internal options
+    // Map attribute keys to internal options, validating enums instead of
+    // casting attacker-controlled strings into the FocusGroupOptions type.
     const mappedOptions: Partial<FocusGroupOptions> = {};
-    if (options.boundary) mappedOptions.boundary = options.boundary as BoundaryMode;
-    if (options.remember !== undefined) mappedOptions.rememberLast = options.remember as boolean;
-    if (options.enter) mappedOptions.enterMode = options.enter as EnterMode;
+    if (
+        options.boundary === 'exit' ||
+        options.boundary === 'contain' ||
+        options.boundary === 'wrap' ||
+        options.boundary === 'stop'
+    ) {
+        mappedOptions.boundary = options.boundary;
+    }
+    if (typeof options.remember === 'boolean') {
+        mappedOptions.rememberLast = options.remember;
+    }
+    if (typeof options.inheritOptions === 'boolean') {
+        mappedOptions.inheritOptions = options.inheritOptions;
+    }
+    const enterOption = options.enter ?? options.enterMode;
+    if (enterOption === 'default' || enterOption === 'last' || enterOption === 'first') {
+        mappedOptions.enterMode = enterOption;
+    }
+    if (typeof options.priority === 'string') {
+        const priority = Number(options.priority);
+        if (Number.isFinite(priority)) mappedOptions.priority = priority;
+    }
 
     return { id, options: mappedOptions };
 }
 
 /**
  * Find the nearest focus group container for an element.
+ *
+ * Used only for incremental (mutation-observer) insertion: full scans resolve
+ * membership exactly at scan time via depth-aware container tracking in
+ * utils/dom, with no depth limit. The ancestor walk here is capped because a
+ * burst of mutation insertions is unbounded in depth — but only one walk is
+ * ever performed per inserted element, so 256 trivial parent hops is trivial
+ * cost, and real-world component trees rarely exceed ~30 deep. Elements nested
+ * deeper than the cap on mutation-insertion-only paths resolve ungrouped until
+ * the next full scan; accepting that residual is inherent to ANY cap, and the
+ * alternative (an unbounded walk) lets a hostile deep DOM multiply insertion
+ * cost without limit.
  */
 export function findFocusGroupContainer(element: HTMLElement): HTMLElement | null {
-    let current: HTMLElement | null = element;
-    while (current && current !== document.body) {
+    let current: Element | null = element;
+    const MAX_ANCESTORS = 256;
+    for (let depth = 0; current && depth < MAX_ANCESTORS; depth++) {
         if (current.hasAttribute('data-focus-group')) {
-            return current;
+            return current as HTMLElement;
         }
-        current = current.parentElement;
+        // body is checked BEFORE the climb stops — a page-level group declared
+        // on body is a legitimate container. Nothing above body participates.
+        // This termination must match the full-scan membership resolver
+        // exactly: one ancestry definition, one bound, everywhere.
+        if (current === document.body) break;
+        current = getShadowAwareParent(current);
     }
     return null;
 }

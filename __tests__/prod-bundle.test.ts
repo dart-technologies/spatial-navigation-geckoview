@@ -31,6 +31,19 @@ describe('production bundle — debug API stripped (M2)', () => {
         'focusDebugMove',
         'focusInstrumentation',
         'focusPreviewToggle',
+        // Verbose hot-path log payloads. These are compile-time stripped via
+        // debugLog/infoLog pure functions so release keypresses do not evaluate
+        // element descriptors or allocation-heavy template strings.
+        'rapid repeat blocked',
+        'scroll listener: update',
+        'childList mutation → full refresh',
+        'keydown #',
+        'click strategy',
+        'moveInDirection(',
+        'debugLog',
+        'infoLog',
+        'hideOverlay() — removing visible class',
+        'hideOverlay call site',
     ];
 
     for (const symbol of bannedSymbols) {

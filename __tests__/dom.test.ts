@@ -35,7 +35,7 @@ describe('insertEntry / removeEntry', () => {
         insertEntry(button, state);
 
         assert.equal(state.focusables.length, 1);
-        assert.equal(state.focusables[0].index, 0);
+        assert.equal(state.focusables[0]!.index, 0);
         assert.equal(state.focusableElements[0], button);
         assert.deepEqual(observed, [button]);
     });
@@ -64,8 +64,8 @@ describe('insertEntry / removeEntry', () => {
         removeEntry(0, state);
 
         assert.equal(state.focusables.length, 1);
-        assert.equal(state.focusables[0].element, second);
-        assert.equal(state.focusables[0].index, 0);
+        assert.equal(state.focusables[0]!.element, second);
+        assert.equal(state.focusables[0]!.index, 0);
         assert.equal(state.currentIndex, 0);
         assert.deepEqual(unobserved, [first]);
     });
@@ -88,6 +88,45 @@ describe('refreshFocusables', () => {
         assert.equal(state.focusables.length, 3);
         const tags = state.focusableElements.map((el) => el.tagName.toLowerCase()).sort();
         assert.deepEqual(tags, ['a', 'button', 'div']);
+    });
+
+    test('excludes focusables injected into extension-owned overlay and announcer roots', () => {
+        attachElement(
+            createElement({ tagName: 'button', id: 'page-button', rect: { width: 80, height: 30 } })
+        );
+        const overlayHost = attachElement(createElement({ tagName: 'div', id: 'spatnav-focus-host' }));
+        const announcer = attachElement(createElement({ tagName: 'div', id: 'spatnav-announcer' }));
+        const overlayInjected = createElement({ tagName: 'button', rect: { width: 80, height: 30 } });
+        const announcerInjected = createElement({ tagName: 'button', rect: { width: 80, height: 30 } });
+        overlayHost.appendChild(overlayInjected);
+        announcer.appendChild(announcerInjected);
+
+        const state = createTestState();
+        state.overlayHost = overlayHost;
+        state.announcer = announcer;
+        refreshFocusables(state);
+
+        assert.deepEqual(
+            state.focusableElements.map((el) => el.id),
+            ['page-button'],
+            'extension chrome contents are not page navigation candidates'
+        );
+    });
+
+    test('completed full scan invalidates directional caches and clears dirty state', () => {
+        attachElement(createElement({ tagName: 'button', rect: { width: 80, height: 30 } }));
+        const state = createTestState();
+        state.precomputedTargets = { up: null, down: null, left: null, right: null };
+        state.precomputedForIndex = 0;
+        state.precomputedTimestamp = Date.now();
+        state.dirty = true;
+
+        refreshFocusables(state);
+
+        assert.equal(state.precomputedTargets, null);
+        assert.equal(state.precomputedForIndex, -1);
+        assert.equal(state.precomputedTimestamp, 0);
+        assert.equal(state.dirty, false);
     });
 
     test('skips disabled buttons and aria-hidden subtrees', () => {
@@ -113,7 +152,7 @@ describe('refreshFocusables', () => {
         refreshFocusables(state);
 
         assert.equal(state.focusables.length, 1);
-        assert.equal(state.focusables[0].element, enabledBtn);
+        assert.equal(state.focusables[0]!.element, enabledBtn);
     });
 });
 
@@ -129,6 +168,17 @@ describe('describeElement', () => {
     test('appends truncated textContent', () => {
         const el = createElement({ tagName: 'span', text: 'hello world this is long' });
         assert.match(describeElement(el), /^span \("hello world this is/);
+    });
+
+    test('bounds attacker-controlled id and class attribute copies', () => {
+        const el = createElement({
+            tagName: 'button',
+            id: 'i'.repeat(500),
+            className: `${'a'.repeat(100)} ${'b'.repeat(100)}`,
+        });
+        const description = describeElement(el);
+        assert.ok(description.length < 150, `unexpectedly long descriptor: ${description.length}`);
+        assert.equal(description.includes('i'.repeat(65)), false, 'id is capped');
     });
 
     test('returns empty string for null', () => {

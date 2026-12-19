@@ -19,7 +19,7 @@ import {
     setActiveElement,
     createVisibleButton,
 } from './helpers/dom_env';
-import type { Direction, SpatialNavConfig } from '../core/config';
+import type { Direction, PartialSpatialNavConfig } from '../core/config';
 
 const RIGHT: Direction = { axis: 'x', sign: 1, name: 'right' };
 const LEFT: Direction = { axis: 'x', sign: -1, name: 'left' };
@@ -30,10 +30,10 @@ function btn(x: number, y: number, w = 80, h = 30): HTMLElement {
     return createVisibleButton({ x, y, width: w, height: h });
 }
 
-// findDirectionalCandidate reads wrapNavigation via getConfig() which pulls
-// from globalThis.spatialNavConfig — set there, not on the state config.
+// wrapNavigation is read from the initialized state config. The global is
+// manipulated in selected tests only to prove it is no longer authoritative.
 declare global {
-    var spatialNavConfig: Partial<SpatialNavConfig> | undefined;
+    var spatialNavConfig: PartialSpatialNavConfig | undefined;
 }
 
 describe('wrapNavigation (findWrapCandidate via moveInDirection)', () => {
@@ -84,6 +84,36 @@ describe('wrapNavigation (findWrapCandidate via moveInDirection)', () => {
         const moved = moveInDirection(UP, null, state);
         assert.equal(moved, true);
         assert.equal(window.document.activeElement, bottom);
+    });
+
+    test('state config is authoritative for wrapNavigation even when the global differs', () => {
+        globalThis.spatialNavConfig = { wrapNavigation: false };
+        const left = btn(50, 100);
+        const right = btn(800, 100);
+        setActiveElement(right);
+        const state = createTestState([left, right], {}, { wrapNavigation: true });
+
+        const moved = moveInDirection(RIGHT, null, state);
+
+        assert.equal(moved, true, 'native/state config must drive scoring after initialization');
+        assert.equal(window.document.activeElement, left);
+    });
+
+    test('state wrapNavigation=false wins even when the mutable global enables wrap', () => {
+        globalThis.spatialNavConfig = { wrapNavigation: true };
+        const left = btn(50, 100);
+        const right = btn(800, 100);
+        setActiveElement(right);
+        const state = createTestState([left, right], {}, { wrapNavigation: false });
+
+        const moved = moveInDirection(RIGHT, null, state, { notifyOnBoundary: false });
+
+        assert.equal(
+            moved,
+            false,
+            'post-init global mutation must not override the initialized state config'
+        );
+        assert.equal(window.document.activeElement, right);
     });
 
     test('grid-mode wrap: aligned candidate beats unaligned closer one', () => {

@@ -24,6 +24,7 @@ import {
     setActiveElement,
     installBrowserBridge,
     removeBrowserBridge,
+    setElementFromPointHook,
 } from './helpers/dom_env';
 import {
     handleKeyDown,
@@ -31,6 +32,11 @@ import {
     attachHandlers,
     attachScrollListener,
 } from '../navigation/handlers';
+
+/** happy-dom has no layout hit-testing; force a verified in-target hit for native-click tests. */
+function mockHitTarget(target: Element): void {
+    setElementFromPointHook(() => target);
+}
 
 // ---------------------------------------------------------------------------
 // Click strategy: native injection vs JS .click()
@@ -51,6 +57,7 @@ describe('handleKeyDown: click strategy', () => {
         el.click = () => clickCount++;
 
         setActiveElement(el);
+        mockHitTarget(el);
         setRootAttr('data-spatnav-handler-id', '1');
         const capture = installBrowserBridge();
 
@@ -107,6 +114,7 @@ describe('handleKeyDown: click strategy', () => {
             createElement({ tagName: 'button', rect: { x: 0, y: 0, width: 100, height: 50 } })
         );
         setActiveElement(el);
+        mockHitTarget(el);
         setRootAttr('data-spatnav-handler-id', '1');
         const capture = installBrowserBridge();
 
@@ -117,11 +125,29 @@ describe('handleKeyDown: click strategy', () => {
         assert.equal(capture.count, 1);
     });
 
+    test('click feedback preserves a pre-existing spatnav-pressed class', async () => {
+        const el = attachElement(
+            createElement({ tagName: 'a', href: '/page', rect: { x: 100, y: 100, width: 100, height: 50 } })
+        );
+        el.classList.add('spatnav-pressed');
+        el.click = () => {};
+        const overlay = document.createElement('div');
+        const state = createTestState([el], { handlerId: 1, overlay });
+
+        setActiveElement(el);
+        setRootAttr('data-spatnav-handler-id', '1');
+        handleKeyDown(createKeyboardEvent({ key: 'Enter', timeStamp: 987 }), state);
+
+        await new Promise((resolve) => setTimeout(resolve, 170));
+        assert.equal(el.classList.contains('spatnav-pressed'), true);
+    });
+
     test('div with role=button uses native injection', () => {
         const el = attachElement(
             createElement({ tagName: 'div', role: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
         );
         setActiveElement(el);
+        mockHitTarget(el);
         setRootAttr('data-spatnav-handler-id', '1');
         const capture = installBrowserBridge();
 
@@ -130,6 +156,111 @@ describe('handleKeyDown: click strategy', () => {
             createTestState([el], { handlerId: 1 })
         );
         assert.equal(capture.count, 1);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// Trusted-click confused-deputy defenses
+// ---------------------------------------------------------------------------
+
+describe('handleKeyDown: trusted-click hardening', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => {
+        removeBrowserBridge();
+        teardownDomEnv();
+    });
+
+    test('occluded target suppresses native injection and JS-clicks only the intended target', () => {
+        const target = attachElement(
+            createElement({ tagName: 'button', rect: { x: 100, y: 100, width: 100, height: 50 } })
+        );
+        const occluder = attachElement(
+            createElement({ tagName: 'div', rect: { x: 0, y: 0, width: 500, height: 500 } })
+        );
+        let targetClicks = 0;
+        let occluderClicks = 0;
+        target.click = () => targetClicks++;
+        occluder.click = () => occluderClicks++;
+
+        setActiveElement(target);
+        setElementFromPointHook(() => occluder);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const capture = installBrowserBridge();
+
+        handleKeyDown(
+            createKeyboardEvent({ key: 'Enter', timeStamp: 801 }),
+            createTestState([target], { handlerId: 1 })
+        );
+
+        assert.equal(capture.count, 0, 'trusted native click must not hit an occluder');
+        assert.equal(occluderClicks, 0, 'fallback must not click the occluder either');
+        assert.equal(targetClicks, 1, 'untrusted fallback activates the focused target');
+    });
+
+    test('menu-toggle markup does not bypass occluder suppression', () => {
+        const target = attachElement(
+            createElement({
+                tagName: 'button',
+                attrs: { 'aria-haspopup': 'menu', 'aria-expanded': 'false' },
+                rect: { x: 100, y: 100, width: 100, height: 50 },
+            })
+        );
+        const occluder = attachElement(
+            createElement({ tagName: 'div', rect: { x: 0, y: 0, width: 500, height: 500 } })
+        );
+        let targetClicks = 0;
+        let occluderClicks = 0;
+        target.click = () => targetClicks++;
+        occluder.click = () => occluderClicks++;
+        setActiveElement(target);
+        setElementFromPointHook(() => occluder);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const capture = installBrowserBridge();
+
+        handleKeyDown(
+            createKeyboardEvent({ key: 'Enter', timeStamp: 804 }),
+            createTestState([target], { handlerId: 1 })
+        );
+
+        assert.equal(capture.count, 0, 'trusted native click must remain target-verified for menu toggles');
+        assert.equal(occluderClicks, 0);
+        assert.equal(targetClicks, 1);
+    });
+
+    test('page-dispatched untrusted Enter keydown is ignored completely', () => {
+        const el = attachElement(
+            createElement({ tagName: 'button', rect: { x: 0, y: 0, width: 100, height: 50 } })
+        );
+        let clickCount = 0;
+        el.click = () => clickCount++;
+        setActiveElement(el);
+        mockHitTarget(el);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const capture = installBrowserBridge();
+
+        const event = createKeyboardEvent({ key: 'Enter', timeStamp: 802 });
+        Object.defineProperty(event, 'isTrusted', { value: false, configurable: true });
+        const state = createTestState([el], { handlerId: 1, lastReportedModality: 'touch' });
+        handleKeyDown(event, state);
+
+        assert.equal(capture.count, 0, 'untrusted keydown must not become a native click');
+        assert.equal(clickCount, 0);
+        assert.equal(event.preventDefaultCalled, false);
+        assert.equal(state.lastReportedModality, 'touch');
+    });
+
+    test('ordinary typing keys are not stopImmediatePropagation-blocked', () => {
+        const input = attachElement(
+            createElement({ tagName: 'input', type: 'text', rect: { width: 100, height: 30 } })
+        );
+        setActiveElement(input);
+        setRootAttr('data-spatnav-handler-id', '1');
+
+        const event = createKeyboardEvent({ key: 'a', timeStamp: 803 });
+        handleKeyDown(event, createTestState([input], { handlerId: 1 }));
+
+        assert.equal(event.stopImmediatePropagationCalled, false);
+        assert.equal(event.preventDefaultCalled, false);
     });
 });
 
@@ -144,7 +275,7 @@ describe('handleKeyDown: menu toggle (open → close)', () => {
         teardownDomEnv();
     });
 
-    test('open menu (aria-expanded=true) sends an outside-click via native injection', async () => {
+    test('open menu never spends a trusted native click on an outside coordinate', async () => {
         const el = attachElement(
             createElement({
                 tagName: 'a',
@@ -164,9 +295,7 @@ describe('handleKeyDown: menu toggle (open → close)', () => {
         // Outside-click runs in setTimeout(_, 0) — wait one task.
         await new Promise((resolve) => setTimeout(resolve, 5));
 
-        assert.ok(capture.count >= 1, 'should send at least one simulateClick');
-        const msg = capture.messages[capture.messages.length - 1] as { type: string };
-        assert.equal(msg.type, 'simulateClick');
+        assert.equal(capture.count, 0, 'outside menu-close clicks must remain untrusted and local');
     });
 
     test('open menu falls back to JS document.body.click() when no bridge', async () => {
@@ -225,6 +354,7 @@ describe('handleKeyDown: defensive guards', () => {
             createElement({ tagName: 'button', rect: { x: 0, y: 0, width: 50, height: 30 } })
         );
         setActiveElement(el);
+        mockHitTarget(el);
         setRootAttr('data-spatnav-handler-id', '1');
         const capture = installBrowserBridge();
 
@@ -246,24 +376,41 @@ describe('handleKeyDown: defensive guards', () => {
         assert.equal(capture.count, 2, 'second Enter should not be blocked by a sticky lock');
     });
 
+    test('rapid repeated typing keys are not swallowed by the navigation duplicate guard', async () => {
+        const input = attachElement(createElement({ tagName: 'input', type: 'text' }));
+        setActiveElement(input);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const state = createTestState([input], { handlerId: 1 });
+
+        handleKeyDown(createKeyboardEvent({ key: 'l', timeStamp: 100 }), state);
+        await new Promise((resolve) => setTimeout(resolve, 2));
+        const second = createKeyboardEvent({ key: 'l', timeStamp: 100 });
+        handleKeyDown(second, state);
+
+        assert.equal(second.preventDefaultCalled, false, 'fast double-letter typing must reach the page');
+    });
+
     test('rapid same-key repeats within 50ms are dropped', async () => {
         const el = attachElement(createElement({ tagName: 'a', tabindex: '0' }));
         setActiveElement(el);
+        mockHitTarget(el);
         setRootAttr('data-spatnav-handler-id', '1');
         const capture = installBrowserBridge();
 
-        handleKeyDown(
-            createKeyboardEvent({ key: 'Enter', timeStamp: 100 }),
-            createTestState([el], { handlerId: 1 })
-        );
-        // Wait one tick so Date.now() advances at least 1ms (production guard
+        // R29-03 harness migration: suppression state is per-installation
+        // (state-scoped), matching production — one state object across the
+        // pair of presses. The window-global era let this test cheat with
+        // two disconnected states.
+        const state = createTestState([el], { handlerId: 1 });
+        handleKeyDown(createKeyboardEvent({ key: 'Enter', timeStamp: 100 }), state);
+        // Wait one tick so the intrinsic clock advances at least 1ms (production guard
         // requires `timeSinceLast > 0`, otherwise it's likely the same dispatched event).
         await new Promise((resolve) => setTimeout(resolve, 2));
         await Promise.resolve();
 
         // Second Enter within 50ms (same lastKey) is treated as a duplicate.
         const event2 = createKeyboardEvent({ key: 'Enter', timeStamp: 100 });
-        handleKeyDown(event2, createTestState([el], { handlerId: 1 }));
+        handleKeyDown(event2, state);
 
         assert.equal(capture.count, 1, 'second rapid Enter should be dropped');
         assert.equal(event2.preventDefaultCalled, true);
@@ -463,6 +610,7 @@ describe('devicePixelRatio scaling', () => {
             createElement({ tagName: 'button', rect: { x: 100, y: 200, width: 100, height: 100 } })
         );
         setActiveElement(el);
+        mockHitTarget(el);
         setRootAttr('data-spatnav-handler-id', '1');
         const capture = installBrowserBridge();
 
@@ -510,22 +658,169 @@ describe('attachHandlers', () => {
         assert.equal(state.handlersAttached, true);
     });
 
-    test('keydown listener no-ops when stamped handler-id has been bumped', () => {
+    test('focus on an already-known element does not force a focusables rescan', () => {
         const el = attachElement(createElement({ tagName: 'button', rect: { width: 100, height: 50 } }));
+        const state = createTestState([el]);
+        attachHandlers(state);
+
+        el.dispatchEvent(new window.FocusEvent('focus'));
+
+        assert.equal(state.lastRefreshTime, 0, 'known focus target must not trigger refreshFocusables');
+    });
+
+    test('focus inside an open shadow root resolves and caches the deepest active element', () => {
+        const host = attachElement(createElement({ tagName: 'div', tabindex: '0' }));
+        const shadow = host.attachShadow({ mode: 'open' });
+        const inner = document.createElement('button');
+        inner.setAttribute('tabindex', '0');
+        inner.getBoundingClientRect = () =>
+            ({ x: 10, y: 10, left: 10, top: 10, right: 90, bottom: 50, width: 80, height: 40 }) as DOMRect;
+        shadow.appendChild(inner);
+
+        const state = createTestState([], {}, { traverseShadowDom: true });
+        attachHandlers(state);
+        inner.focus();
+
+        assert.equal(state.focusableElements.includes(inner), true);
+        assert.equal(state.currentIndex, state.focusableElements.indexOf(inner));
+    });
+
+    test('focus on an unknown element triggers a throttled recovery rescan', () => {
+        const el = attachElement(createElement({ tagName: 'button', rect: { width: 100, height: 50 } }));
+        const state = createTestState([]);
+        attachHandlers(state);
+
+        el.dispatchEvent(new window.FocusEvent('focus'));
+
+        assert.ok(state.lastRefreshTime > 0, 'unknown focus target triggers recovery refresh');
+        assert.equal(state.focusableCount, 1);
+    });
+
+    test('repeated focus on the same ineligible unknown element does not force repeated rescans', () => {
+        const ineligible = attachElement(
+            createElement({
+                tagName: 'button',
+                rect: { width: 0, height: 0 },
+            })
+        );
+        const state = createTestState([]);
+        attachHandlers(state);
+        let fakeNow = 3_000_000;
+        (globalThis as unknown as { __spatialTestNowHook?: () => number }).__spatialTestNowHook = () =>
+            fakeNow;
+        try {
+            ineligible.dispatchEvent(new window.FocusEvent('focus'));
+            const firstRefresh = state.lastRefreshTime;
+            assert.ok(firstRefresh > 0, 'first unknown focus attempts one recovery scan');
+            assert.equal(state.focusableElements.includes(ineligible), false);
+
+            fakeNow += 500;
+            ineligible.dispatchEvent(new window.FocusEvent('focus'));
+            assert.equal(
+                state.lastRefreshTime,
+                firstRefresh,
+                'same permanently ineligible element must not become a focus-driven scan pump'
+            );
+
+            state.dirty = true;
+            fakeNow += 500;
+            ineligible.dispatchEvent(new window.FocusEvent('focus'));
+            assert.ok(
+                state.lastRefreshTime > firstRefresh,
+                'a dirty/mutated DOM permits one fresh eligibility attempt'
+            );
+        } finally {
+            delete (globalThis as unknown as { __spatialTestNowHook?: unknown }).__spatialTestNowHook;
+        }
+    });
+
+    test('rapid page-initiated focus cycling throttles expensive directional preview computation', async () => {
+        const first = attachElement(
+            createElement({
+                tagName: 'button',
+                id: 'preview-first',
+                rect: { x: 100, y: 100, width: 100, height: 40 },
+            })
+        );
+        const second = attachElement(
+            createElement({
+                tagName: 'button',
+                id: 'preview-second',
+                rect: { x: 300, y: 100, width: 100, height: 40 },
+            })
+        );
+        const previewLayer = document.createElement('div');
+        document.body.appendChild(previewLayer);
+        const state = createTestState(
+            [first, second],
+            { previewEnabled: true, previewLayer },
+            { precomputeCandidates: true }
+        );
+        attachHandlers(state);
+        let fakeNow = 2_000_000;
+        (globalThis as unknown as { __spatialTestNowHook?: () => number }).__spatialTestNowHook = () =>
+            fakeNow;
+        try {
+            first.dispatchEvent(new window.FocusEvent('focus'));
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            const firstIndex = state.focusableElements.indexOf(first);
+            const secondIndex = state.focusableElements.indexOf(second);
+            assert.equal(state.precomputedForIndex, firstIndex, 'initial focus computes preview cache');
+
+            second.dispatchEvent(new window.FocusEvent('focus'));
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            assert.equal(
+                state.precomputedForIndex,
+                firstIndex,
+                'same-tick focus cycling must not immediately compute another full preview'
+            );
+
+            fakeNow += 251;
+            second.dispatchEvent(new window.FocusEvent('focus'));
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            assert.equal(
+                state.precomputedForIndex,
+                secondIndex,
+                'preview recomputes after throttle interval'
+            );
+        } finally {
+            delete (globalThis as unknown as { __spatialTestNowHook?: unknown }).__spatialTestNowHook;
+        }
+    });
+
+    test('untrusted synthetic focus events cannot force a focusables rescan', () => {
+        const el = attachElement(createElement({ tagName: 'button', rect: { width: 100, height: 50 } }));
+        const state = createTestState([]);
+        attachHandlers(state);
+
+        const syntheticFocus = new window.FocusEvent('focus');
+        Object.defineProperty(syntheticFocus, 'isTrusted', { value: false });
+        el.dispatchEvent(syntheticFocus);
+
+        assert.equal(
+            state.focusableCount,
+            0,
+            'page-dispatched focus event must not trigger refreshFocusables'
+        );
+    });
+
+    test('keydown listener no-ops when stamped handler-id has been bumped', () => {
+        const el = attachElement(
+            createElement({ tagName: 'a', href: '/x', rect: { width: 100, height: 50 } })
+        );
+        let clicks = 0;
+        el.click = () => clicks++;
+        setActiveElement(el);
         const state = createTestState([el]);
         attachHandlers(state);
         const myId = state.handlerId!;
         // Bump the DOM handler-id — captured listener should self-disable.
         document.documentElement.setAttribute('data-spatnav-handler-id', String(myId + 999));
 
-        const e = new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
-        const refreshCountBefore = state.lastRefreshTime;
-        window.dispatchEvent(e);
-        const processed = state.lastRefreshTime !== refreshCountBefore;
-        // Either the listener self-disabled (no processing) or it processed; both are OK,
-        // but the contract is "self-disable" — the captured listener returns early
-        // when the DOM handler-id no longer matches its captured id.
-        assert.equal(typeof processed, 'boolean');
+        window.dispatchEvent(
+            new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+        );
+        assert.equal(clicks, 0, 'stale captured listener must not activate the focused element');
     });
 });
 
@@ -547,6 +842,83 @@ describe('attachScrollListener', () => {
         const state = createTestState([], {}, { observeScroll: true });
         attachScrollListener(state);
         assert.equal(state.scrollListenerAttached, true);
+    });
+
+    test('first observed scroll movement updates active geometry immediately', async () => {
+        const scroller = attachElement(createElement({ tagName: 'div', rect: { width: 200, height: 200 } }));
+        const active = createElement({ tagName: 'button', rect: { x: 10, y: 20, width: 100, height: 50 } });
+        scroller.appendChild(active);
+        setActiveElement(active);
+        const state = createTestState([active], { handlerId: 1 }, { observeScroll: true });
+        state.currentIndex = 0;
+        setRootAttr('data-spatnav-handler-id', '1');
+        attachScrollListener(state);
+
+        state.focusables[0]!.top = 999;
+        scroller.scrollTop = 25;
+        scroller.dispatchEvent(new window.Event('scroll', { bubbles: true }));
+        await new Promise((resolve) => setTimeout(resolve, 10));
+
+        assert.equal(
+            state.focusables[0]!.top,
+            20,
+            'first scroll event must not be swallowed merely because no baseline exists'
+        );
+    });
+
+    test('scroll movement never writes active geometry into a mismatched focusable entry', async () => {
+        const scroller = attachElement(createElement({ tagName: 'div', rect: { width: 200, height: 200 } }));
+        const indexed = createElement({
+            tagName: 'button',
+            rect: { x: 200, y: 200, width: 100, height: 50 },
+        });
+        const active = createElement({ tagName: 'button', rect: { x: 10, y: 20, width: 100, height: 50 } });
+        scroller.appendChild(indexed);
+        scroller.appendChild(active);
+        setActiveElement(active);
+        const state = createTestState([indexed], { handlerId: 1 }, { observeScroll: true });
+        state.currentIndex = 0;
+        setRootAttr('data-spatnav-handler-id', '1');
+        attachScrollListener(state);
+
+        state.focusables[0]!.top = 999;
+        scroller.scrollTop = 25;
+        scroller.dispatchEvent(new window.Event('scroll', { bubbles: true }));
+        await new Promise((resolve) => setTimeout(resolve, 10));
+
+        assert.equal(state.focusables[0]!.top, 999, 'mismatched entry geometry remains untouched');
+    });
+
+    test('is idempotent and stale handler ids stay inert', async () => {
+        const scroller = attachElement(createElement({ tagName: 'div', rect: { width: 200, height: 200 } }));
+        const active = createElement({ tagName: 'button', rect: { x: 10, y: 20, width: 100, height: 50 } });
+        scroller.appendChild(active);
+        setActiveElement(active);
+        const state = createTestState([active], { handlerId: 1 }, { observeScroll: true });
+        state.currentIndex = 0;
+        setRootAttr('data-spatnav-handler-id', '1');
+        attachScrollListener(state);
+        attachScrollListener(state);
+        assert.equal(state.scrollListenerAttached, true);
+
+        // Establish the listener's scroll-position baseline while it is current.
+        scroller.scrollTop = 5;
+        scroller.dispatchEvent(new window.Event('scroll', { bubbles: true }));
+        await new Promise((resolve) => setTimeout(resolve, 10));
+
+        // Simulate a newer isolated world taking over while THIS state's id
+        // remains the old one (cross-world closures have separate state objects).
+        // The stale listener must stay inert.
+        setRootAttr('data-spatnav-handler-id', '2');
+        state.focusables[0]!.top = 999;
+        scroller.scrollTop = 25;
+        scroller.dispatchEvent(new window.Event('scroll', { bubbles: true }));
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        assert.equal(
+            state.focusables[0]!.top,
+            999,
+            'stale scroll listener must not perform per-frame geometry/overlay work'
+        );
     });
 });
 

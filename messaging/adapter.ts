@@ -122,7 +122,11 @@ export abstract class BaseMessagingAdapter implements MessagingAdapter {
                 log.error('callback error', error);
             }
         }
-        this.eventHandlers.onMessage?.(message);
+        try {
+            this.eventHandlers.onMessage?.(message);
+        } catch (error) {
+            log.error('event handler error', error);
+        }
     }
 
     /**

@@ -95,8 +95,8 @@ describe('boundary scroll behavior — reduced motion', () => {
 
         moveInDirection(directionByName.down, null, state);
         assert.equal(captured.fired, 1, 'scrollBy fired once');
-        assert.equal(captured.calls[0].behavior, 'auto', 'reduced-motion → auto');
-        assert.ok(typeof captured.calls[0].top === 'number' && captured.calls[0].top > 0);
+        assert.equal(captured.calls[0]!.behavior, 'auto', 'reduced-motion → auto');
+        assert.ok(typeof captured.calls[0]!.top === 'number' && captured.calls[0]!.top > 0);
     });
 
     test('normal motion → scrollBy with behavior:"smooth"', () => {
@@ -113,7 +113,7 @@ describe('boundary scroll behavior — reduced motion', () => {
 
         moveInDirection(directionByName.down, null, state);
         assert.equal(captured.fired, 1);
-        assert.equal(captured.calls[0].behavior, 'smooth');
+        assert.equal(captured.calls[0]!.behavior, 'smooth');
     });
 
     test('up direction at scrollY=0 → no scroll room → falls through to focusExit bridge call', async () => {

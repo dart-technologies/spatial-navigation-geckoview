@@ -20,6 +20,7 @@ import {
 } from './helpers/dom_env';
 import { ensureValidFocus, moveInDirection } from '../navigation/movement';
 import type { Direction } from '../core/config';
+import { FocusGroup } from '../core/focus_group';
 
 const UP: Direction = { axis: 'y', sign: -1, name: 'up' };
 const DOWN: Direction = { axis: 'y', sign: 1, name: 'down' };
@@ -118,7 +119,7 @@ describe('ensureValidFocus: position hint', () => {
                 top: 195,
                 left: 105,
                 elementDesc: 'button#recycled',
-                timestamp: Date.now(),
+                timestamp: performance.now(),
             },
         });
 
@@ -143,7 +144,7 @@ describe('ensureValidFocus: position hint', () => {
                 top: 200,
                 left: 100,
                 elementDesc: 'button#old',
-                timestamp: Date.now() - 3000,
+                timestamp: performance.now() - 3000,
             },
         });
 
@@ -169,7 +170,7 @@ describe('ensureValidFocus: position hint', () => {
                 top: 100,
                 left: 100,
                 elementDesc: 'button#target',
-                timestamp: Date.now(),
+                timestamp: performance.now(),
             },
         });
 
@@ -205,7 +206,7 @@ describe('ensureValidFocus: position hint', () => {
                 top: 295,
                 left: 95,
                 elementDesc: 'button#recycled',
-                timestamp: Date.now(),
+                timestamp: performance.now(),
             },
         });
 
@@ -289,21 +290,22 @@ describe('moveInDirection: boundary', () => {
         assert.equal(dispatched.find((d) => d.type === 'spatialNavigationExit')?.detail.direction, 'up');
     });
 
-    test('falls back to alert("__FOCUS_EXIT__:up") when no bridge', () => {
+    test('does not fall back to modal alert when no bridge', () => {
         const button = attachElement(createElement({ tagName: 'button', id: 'only' }));
         setActiveElement(button);
         const state = createTestState([button]);
 
         (globalThis as { browser?: unknown }).browser = undefined;
-        let lastAlert: string | undefined;
-        (globalThis as { alert?: (m: string) => void }).alert = (m: string) => {
-            lastAlert = m;
+        let alertCalls = 0;
+        (globalThis as { alert?: (m: string) => void }).alert = () => {
+            alertCalls++;
         };
 
         const moved = moveInDirection(UP, null, state);
 
         assert.equal(moved, false);
-        assert.equal(lastAlert, '__FOCUS_EXIT__:up');
+        assert.equal(alertCalls, 0, 'modal alert fallback removed as a DoS hardening measure');
+        delete (globalThis as { alert?: unknown }).alert;
     });
 
     test(
@@ -528,7 +530,7 @@ describe('moveInDirection: boundary', () => {
             };
 
             // Spy on window.scrollBy — must be called for `down`.
-            const scrollCalls: Array<{ top?: number; behavior?: string }> = [];
+            const scrollCalls: Array<{ top?: number | undefined; behavior?: string | undefined }> = [];
             const origScrollBy = window.scrollBy;
             // The boundary-scroll branch calls `scrollBy({top, behavior})` —
             // patch with a no-op spy that captures the arg.
@@ -561,7 +563,7 @@ describe('moveInDirection: boundary', () => {
                     'overlay must NOT be suppressed in scroll mode — focus stays in-document'
                 );
                 assert.equal(scrollCalls.length, 1, 'window.scrollBy must be called once');
-                assert.ok((scrollCalls[0].top ?? 0) > 0, 'down boundary scrolls by positive delta');
+                assert.ok((scrollCalls[0]!.top ?? 0) > 0, 'down boundary scrolls by positive delta');
             } finally {
                 document.dispatchEvent = origDispatch;
                 (window as { scrollBy: typeof origScrollBy }).scrollBy = origScrollBy;
@@ -1013,5 +1015,158 @@ describe('navbeforefocus event', () => {
         const moved = moveInDirection(DOWN, null, state);
         assert.equal(moved, false, 'cancelled by navbeforefocus');
         assert.equal(window.document.activeElement, source);
+    });
+});
+
+describe('moveInDirection: focus-group boundary suppression', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => teardownDomEnv());
+
+    for (const boundary of ['contain', 'stop'] as const) {
+        test(`boundary=${boundary} suppresses spatialNavigationExit when no in-group target exists`, () => {
+            const groupContainer = attachElement(createElement({ tagName: 'div' }));
+            const inside = createElement({
+                tagName: 'button',
+                rect: { x: 100, y: 100, width: 100, height: 40 },
+            });
+            const outside = attachElement(
+                createElement({
+                    tagName: 'button',
+                    rect: { x: 100, y: 220, width: 100, height: 40 },
+                })
+            );
+            groupContainer.appendChild(inside);
+            setActiveElement(inside);
+
+            const state = createTestState([inside, outside], {}, { boundaryScrollBehavior: 'exit' });
+            state.focusGroups = Object.create(null) as typeof state.focusGroups;
+            state.focusGroups.sidebar = new FocusGroup('sidebar', groupContainer, { boundary });
+            state.focusables[0]!.groupId = 'sidebar';
+            state.currentIndex = 0;
+
+            let exitEvents = 0;
+            document.addEventListener('spatialNavigationExit', () => exitEvents++);
+            const moved = moveInDirection(DOWN, null, state);
+
+            assert.equal(moved, false);
+            assert.equal(exitEvents, 0, `${boundary} must not emit the host/page focus-exit signal`);
+            assert.equal(document.activeElement, inside);
+        });
+    }
+});
+
+describe('moveInDirection: precomputed directional cache', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => teardownDomEnv());
+
+    test('cached null boundary is honored instead of re-scanning and moving', () => {
+        const first = attachElement(
+            createElement({
+                tagName: 'button',
+                id: 'first',
+                rect: { x: 100, y: 100, width: 100, height: 40 },
+            })
+        );
+        attachElement(
+            createElement({
+                tagName: 'button',
+                id: 'second',
+                rect: { x: 100, y: 200, width: 100, height: 40 },
+            })
+        );
+        setActiveElement(first);
+        const state = createTestState(
+            [first, document.getElementById('second') as HTMLElement],
+            {},
+            {
+                precomputeCandidates: true,
+            }
+        );
+        state.currentIndex = 0;
+        state.precomputedForIndex = 0;
+        state.precomputedTimestamp = Date.now();
+        state.dirty = false;
+        state.precomputedTargets = { up: null, down: null, left: null, right: null };
+
+        const moved = moveInDirection(DOWN, null, state, { notifyOnBoundary: false });
+
+        assert.equal(moved, false, 'cached null must be treated as a boundary cache hit');
+        assert.equal(document.activeElement, first, 'fresh scoring must not override the null cache entry');
+    });
+
+    test('precomputeCandidates=false bypasses even a fresh populated directional cache', () => {
+        const first = attachElement(
+            createElement({
+                tagName: 'button',
+                id: 'uncached-first',
+                rect: { x: 100, y: 300, width: 100, height: 40 },
+            })
+        );
+        const second = attachElement(
+            createElement({
+                tagName: 'button',
+                id: 'uncached-second',
+                rect: { x: 100, y: 400, width: 100, height: 40 },
+            })
+        );
+        setActiveElement(first);
+        const state = createTestState([first, second], {}, { precomputeCandidates: false });
+        state.currentIndex = 0;
+        state.precomputedForIndex = 0;
+        state.precomputedTimestamp = Date.now();
+        state.dirty = false;
+        state.precomputedTargets = { up: null, down: null, left: null, right: null };
+
+        const moved = moveInDirection(DOWN, null, state, { notifyOnBoundary: false });
+
+        assert.equal(moved, true, 'disabled precompute cache must fall through to fresh scoring');
+        assert.equal(document.activeElement, second);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// shadow-focus-apply-verification-mismatch (muse round 4 regression)
+// ---------------------------------------------------------------------------
+
+describe('shadow focus verification', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => teardownDomEnv());
+
+    test('successful shadow-DOM focus is not misreported as failure', () => {
+        // A candidate inside an open shadow root: document.activeElement is the
+        // HOST, never the target. Verification through the raw document property
+        // reported every successful shadow focus as failure — spurious retries,
+        // skipped targets, and boundary focusExit mis-fires.
+        const host = attachElement(
+            createElement({ tagName: 'div', rect: { x: 0, y: 0, width: 100, height: 30 } })
+        );
+        const shadow = host.attachShadow({ mode: 'open' });
+        const inner = document.createElement('button');
+        inner.setAttribute('tabindex', '0');
+        shadow.appendChild(inner);
+
+        setActiveElement(null);
+        const state = createTestState([inner], { lastFocusedElement: inner });
+
+        const recovered = ensureValidFocus(state);
+        assert.equal(recovered, inner, 'shadow focus recovery must succeed');
+        assert.equal(shadow.activeElement, inner, 'sanity: focus physically moved');
+    });
+
+    test('shadow focus does not get mutated with tabindex=-1 when already focusable', () => {
+        const host = attachElement(
+            createElement({ tagName: 'div', rect: { x: 0, y: 0, width: 100, height: 30 } })
+        );
+        const shadow = host.attachShadow({ mode: 'open' });
+        const inner = document.createElement('button');
+        shadow.appendChild(inner);
+        // Native shadow button: no tabindex attribute at all. The failed
+        // verification used to add tabindex="-1" during the futile retry.
+        setActiveElement(null);
+        const state = createTestState([inner], { lastFocusedElement: inner });
+
+        const recovered = ensureValidFocus(state);
+        assert.equal(recovered, inner);
+        assert.equal(inner.hasAttribute('tabindex'), false, 'no needless tabindex mutation on success');
     });
 });

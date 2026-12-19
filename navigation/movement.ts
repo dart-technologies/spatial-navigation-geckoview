@@ -7,8 +7,6 @@
 
 import { updateEntryGeometry, isRectVisible } from '../core/geometry';
 import { findDirectionalCandidate, type NavigationCandidate } from '../core/scoring';
-import { hidePreviewElements } from '../core/preview';
-import { hideOverlay } from '../core/overlay';
 import {
     getActiveElement,
     simulatePointerEvents,
@@ -19,8 +17,12 @@ import {
 import { dispatchNavEvent } from '../utils/events';
 import { directionByName, type Direction, type DirectionMap, type SpatialNavConfig } from '../core/config';
 import { sendFocusExit } from '../utils/bridge';
-import { clearOverlaySuppression } from '../utils/focus-helpers';
-import { createLogger } from '../utils/logger';
+import { clearOverlaySuppression, suppressOverlay } from '../utils/focus-helpers';
+import { intrinsicNow } from '../utils/intrinsic';
+import { createLogger, DEBUG, debugLog, infoLog, warnThrottled } from '../utils/logger';
+import { isCurrentInstall } from '../utils/installation';
+import { containsShadowAware, walkElementsFlatBounded, closestShadowAware } from '../utils/dom-walk';
+import { markInternalAttributeMutation } from '../utils/observer';
 import type {
     SpatialNavState,
     FocusableEntry,
@@ -48,7 +50,7 @@ interface FocusTrapInfo {
  * @param config - Configuration object
  * @returns Trap info or null
  */
-function detectFocusTrap(element: Element, config: Partial<SpatialNavConfig>): FocusTrapInfo | null {
+export function detectFocusTrap(element: Element, config: Partial<SpatialNavConfig>): FocusTrapInfo | null {
     if (!config || !config.focusTrapDetection) {
         return null;
     }
@@ -64,23 +66,54 @@ function detectFocusTrap(element: Element, config: Partial<SpatialNavConfig>): F
         '.chakra-modal__content', // Chakra UI
     ];
 
+    // Close-button search budget. Trap containers are commonly dialog roots
+    // wrapping very large application subtrees, and detection runs on every
+    // boundary keypress — an unbounded querySelector over a hostile subtree
+    // turns ordinary arrow input into sustained main-thread stalls. The
+    // bounded lazy walk preserves first-in-document-order match semantics
+    // and simply finds no close button past the cap.
+    const CLOSE_BUTTON_SEARCH_BUDGET = 2000;
+    const CLOSE_BUTTON_SELECTOR =
+        '[data-dismiss], [aria-label*="close" i], [aria-label*="Close" i], ' +
+        'button[class*="close" i], .close-button, [data-testid*="close" i]';
+
     for (const selector of trapSelectors) {
         try {
-            const trap = element.closest(selector);
+            // Flat-tree membership proof (slot coherence): a member rendering
+            // inside the trap through slot assignment is inside it by every
+            // user-visible measure — DOM-tree closest() silently drops trap
+            // semantics for exactly the compositional dialogs that need them.
+            const trap = closestShadowAware(element, selector);
             if (trap) {
-                // Find escape mechanism
-                const closeButton = trap.querySelector(
-                    '[data-dismiss], [aria-label*="close" i], [aria-label*="Close" i], ' +
-                        'button[class*="close" i], .close-button, [data-testid*="close" i]'
-                );
+                // Find escape mechanism — budget-bounded rather than raw
+                // querySelector over the trap's whole subtree.
+                let closeButton: Element | null = null;
+                const budget = { nodes: CLOSE_BUTTON_SEARCH_BUDGET };
+                // Rendered-descendant search (flat tree): the trap itself is
+                // found through slot-aware ancestry, so its visible close
+                // control may equally arrive through a slot — the DOM-tree
+                // walk would report the slot's UNRENDERED fallback content
+                // and miss the visible slotted control entirely (Devin
+                // Review round 4 — same coherence class as the trap
+                // membership proof above).
+                walkElementsFlatBounded(trap, budget, (node) => {
+                    if (node.matches?.(CLOSE_BUTTON_SELECTOR)) {
+                        closeButton = node;
+                        return false;
+                    }
+                    return undefined;
+                });
 
-                const escapeKey = (trap as HTMLElement).dataset.escapeKey || 'Escape';
+                // Attacker-controlled strings interpolated into ARIA
+                // announcements on every boundary hit — bound at the source
+                // (R11-02), consistent with the label/class/id caps elsewhere.
+                const escapeKey = ((trap as HTMLElement).dataset.escapeKey || 'Escape').slice(0, 64);
 
                 return {
                     trap,
                     escapeKey,
                     closeButton,
-                    trapId: trap.id || trap.getAttribute('aria-labelledby') || 'dialog',
+                    trapId: (trap.id || trap.getAttribute('aria-labelledby') || 'dialog').slice(0, 128),
                 };
             }
         } catch {
@@ -117,6 +150,7 @@ export function precomputeCandidates(state: SpatialNavState): void {
     };
 
     schedulePrecompute(() => {
+        if (!isCurrentInstall(state.handlerId)) return;
         const active = getActiveElement();
         // active may be Element, but state.focusableElements is HTMLElement[]
         const currentIndex =
@@ -141,10 +175,10 @@ export function precomputeCandidates(state: SpatialNavState): void {
         // runtime targets shape always covers all four directions.
         state.precomputedTargets = targets as unknown as PrecomputedTargets_State;
         state.precomputedForIndex = currentIndex;
-        state.precomputedTimestamp = Date.now();
-        state.dirty = false;
-
-        log.debug(`pre-computed candidates for index ${currentIndex}`);
+        state.precomputedTimestamp = intrinsicNow() ?? 0;
+        // Candidate computation is not a DOM scan. `dirty` remains owned by
+        // refreshFocusables so a mutation cannot be hidden by an idle cache fill.
+        debugLog(log, `pre-computed candidates for index ${currentIndex}`);
     });
 }
 
@@ -162,22 +196,29 @@ function getCachedOrComputeCandidate(
     state: SpatialNavState
 ): NavigationCandidate | null {
     const config = state.config;
-    const cacheTimeout = config.precomputeCacheTimeout || 500;
+    const cacheTimeout = config.precomputeCacheTimeout ?? 500;
 
-    const cacheAge = Date.now() - (state.precomputedTimestamp || 0);
+    // R28-02: cache freshness arithmetic runs on the intrinsic clock —
+    // the same domain as the writes. A null reading treats the cache as
+    // stale (recompute), never as fresh.
+    const cacheNow = intrinsicNow();
+    const cacheAge = cacheNow === null ? Infinity : cacheNow - (state.precomputedTimestamp || 0);
     const cacheValid =
+        config.precomputeCandidates !== false &&
         state.precomputedForIndex === currentIndex &&
         !state.dirty &&
         cacheAge < cacheTimeout &&
         state.precomputedTargets;
 
-    if (
-        cacheValid &&
-        state.precomputedTargets &&
-        (state.precomputedTargets[direction.name] as NavigationCandidate)
-    ) {
-        log.debug(`using cached candidate for ${direction.name}`);
-        return state.precomputedTargets[direction.name];
+    if (cacheValid && state.precomputedTargets) {
+        const cached = state.precomputedTargets[direction.name];
+        // Null is a meaningful cache entry: it means this direction was
+        // already scored as a boundary. Treating null as a cache miss used
+        // to make boundary keys re-scan the entire candidate list.
+        if (cached !== undefined) {
+            debugLog(log, `using cached candidate for ${direction.name}`);
+            return cached;
+        }
     }
 
     return findDirectionalCandidate(currentIndex, direction, state);
@@ -253,6 +294,9 @@ export function moveInDirection(
     }
 
     const currentEntry = state.focusables[currentIndex];
+    if (!currentEntry) {
+        return false;
+    }
     updateEntryGeometry(currentEntry, state);
 
     // Use cached candidate if available and fresh
@@ -270,13 +314,40 @@ export function moveInDirection(
         const trapInfo = detectFocusTrap(currentEntry.element, config);
 
         // Dispatch navnotarget event with trap info
-        dispatchNavEvent('navnotarget', currentEntry.element, {
+        const navEventDetails: {
+            dir: string;
+            inTrap: boolean;
+            trapElement?: Element;
+            escapeElement?: Element | null;
+            escapeKey?: string;
+        } = {
             dir: direction.name,
             inTrap: !!trapInfo,
-            trapElement: trapInfo?.trap,
-            escapeElement: trapInfo?.closeButton ?? undefined,
-            escapeKey: trapInfo?.escapeKey,
-        });
+        };
+        if (trapInfo?.trap) navEventDetails.trapElement = trapInfo.trap;
+        if (trapInfo?.closeButton) navEventDetails.escapeElement = trapInfo.closeButton;
+        if (trapInfo?.escapeKey !== undefined) navEventDetails.escapeKey = trapInfo.escapeKey;
+        dispatchNavEvent('navnotarget', currentEntry.element, navEventDetails);
+
+        // Focus-group containment is part of the boundary decision, not just
+        // candidate scoring. Otherwise a `boundary=contain` or `boundary=stop`
+        // group would filter every outside candidate and then paradoxically
+        // emit the very focus-exit notification the boundary mode exists to
+        // prevent. `boundary=wrap` still reports canExit=true: when wrapping
+        // is impossible (for example a one-member group), normal exit remains
+        // available as a recovery path.
+        const currentGroup = currentEntry.groupId ? state.focusGroups[currentEntry.groupId] : undefined;
+        if (currentGroup && !currentGroup.canExit()) {
+            if (state.nextTargets) {
+                state.nextTargets[direction.name] = null;
+            }
+            state.currentTrap = trapInfo;
+            debugLog(
+                log,
+                `boundary ${direction.name}: focus group ${currentGroup.id} mode ${currentGroup.getEffectiveOptions().boundary} suppresses exit`
+            );
+            return false;
+        }
 
         if (notifyOnBoundary) {
             // `boundaryScrollBehavior` controls what happens here:
@@ -320,9 +391,9 @@ export function moveInDirection(
                             top: delta,
                             behavior: reducedMotion ? 'auto' : 'smooth',
                         });
-                        log.debug(`boundary scroll: ${direction.name} by ${delta}px`);
+                        debugLog(log, `boundary scroll: ${direction.name} by ${delta}px`);
                     } catch (e) {
-                        log.debug('boundary scroll failed', e);
+                        debugLog(log, 'boundary scroll failed', e);
                     }
                     if (state.nextTargets) {
                         state.nextTargets[direction.name] = null;
@@ -335,7 +406,7 @@ export function moveInDirection(
                 // address bar above the WebView). Mark the fall-through
                 // so we skip the local overlay suppress below.
                 fellThroughFromScroll = true;
-                log.debug(`boundary ${direction.name}: no scroll room, falling through to exit`);
+                debugLog(log, `boundary ${direction.name}: no scroll room, falling through to exit`);
             }
 
             if (boundaryBehavior === 'none') {
@@ -359,15 +430,15 @@ export function moveInDirection(
                 }
             }
 
-            log.debug(`boundary reached, notifying native: ${direction.name}`);
+            debugLog(log, `boundary reached, notifying native: ${direction.name}`);
             sendFocusExit(direction.name, !!trapInfo)
                 .then((result) => {
                     if (!result.success) {
-                        log.debug('focusExit relay error', result.error);
+                        debugLog(log, 'focusExit relay error', result.error);
                     }
                 })
                 .catch((e) => {
-                    log.debug('focusExit error', e);
+                    debugLog(log, 'focusExit error', e);
                 });
 
             if (!fellThroughFromScroll) {
@@ -391,16 +462,15 @@ export function moveInDirection(
                 }
 
                 // Hide overlay & previews while focus exits to native UI.
-                // Without suppression, mutation/scroll observers can re-show the overlay.
-                state.overlaySuppressed = true;
-                if (state.updateTimer) {
-                    cancelAnimationFrame(state.updateTimer);
-                    state.updateTimer = null;
-                }
-                hideOverlay(state);
-                hidePreviewElements(state);
+                // This is deliberately an internal call rather than a listener
+                // on the outbound CustomEvent: page scripts can dispatch that
+                // event type themselves, so it must not be an unauthenticated
+                // command channel back into overlay state. The helper also
+                // starts the bounded auto-recovery timer for real exits.
+                suppressOverlay(state, 'spatialNavigationExit');
             } else {
-                log.debug(
+                debugLog(
+                    log,
                     'scroll-fall-through exit — skipping local overlay suppress; ' +
                         'host handler decides whether focus actually leaves'
                 );
@@ -425,7 +495,7 @@ export function moveInDirection(
 
     if (!canMove) {
         // Web app called preventDefault() on navbeforefocus — cancel navigation.
-        log.debug('navigation cancelled by navbeforefocus handler');
+        debugLog(log, 'navigation cancelled by navbeforefocus handler');
         if (event) {
             event.preventDefault();
             event.stopPropagation();
@@ -443,7 +513,12 @@ export function moveInDirection(
         toIndex: target.index,
         direction: direction.name,
         passIndex: typeof target.passIndex === 'number' ? target.passIndex : 0,
-        timestamp: Date.now(),
+        // R29-02: intrinsic clock — isNavigationDrivenFocus measures age in
+        // the monotonic domain; an epoch stamp reads as permanently fresh,
+        // bypassing the expensive-preview interval for the target forever.
+        // Null clock stamps 0, which reads as maximally stale — the safe
+        // direction for a freshness proof.
+        timestamp: intrinsicNow() ?? 0,
     };
 
     // log.info (stripped from prod bundle) so debug builds show which
@@ -451,9 +526,12 @@ export function moveInDirection(
     // logcat at navigation rate. Switch to the .debug.js bundle to
     // capture these via adb when diagnosing "DOWN went somewhere
     // unexpected" reports.
-    log.info(
-        `moveInDirection(${direction.name}) from=${describeElement(currentEntry.element)} to=${describeElement(target.data.element)} passIndex=${target.passIndex ?? 0}`
-    );
+    if (DEBUG) {
+        infoLog(
+            log,
+            `moveInDirection(${direction.name}) from=${describeElement(currentEntry.element)} to=${describeElement(target.data.element)} passIndex=${target.passIndex ?? 0}`
+        );
+    }
 
     simulatePointerEvents(currentEntry.element, target.data.element);
 
@@ -466,6 +544,12 @@ export function moveInDirection(
     // FIX: Update state.currentIndex immediately so scroll listeners and other logic
     // see the correct active element.
     state.currentIndex = target.index;
+
+    // Keep focus-group enterMode=last memory current without waiting for the
+    // next full/incremental scan to observe the focus change.
+    if (target.data.groupId) {
+        state.focusGroups[target.data.groupId]?.updateLastFocused(target.data);
+    }
 
     // Clear trap state when successfully moving
     state.currentTrap = null;
@@ -489,6 +573,7 @@ export function moveInDirection(
     precomputeCandidates(state);
 
     requestAnimationFrame(function () {
+        if (!isCurrentInstall(state.handlerId)) return;
         try {
             const style = window.getComputedStyle(target.data.element);
             const snapAlign = style.scrollSnapAlign;
@@ -527,6 +612,11 @@ export function moveInDirection(
             const SCROLL_BUFFER = '16px';
             const prevScrollMargin = el.style.scrollMargin;
             try {
+                // This temporary implementation detail is not a page-driven
+                // visibility mutation. Mark it before assignment so the
+                // extension's own observer does not turn every successful
+                // move into a trailing full DOM rescan.
+                markInternalAttributeMutation(el, 'style');
                 el.style.scrollMargin = SCROLL_BUFFER;
                 el.scrollIntoView({ block: block, inline: inline });
             } finally {
@@ -579,7 +669,7 @@ export function ensureValidFocus(state: SpatialNavState): Element | null {
         }
     }
 
-    log.debug('focus lost, attempting recovery');
+    debugLog(log, 'focus lost, attempting recovery');
 
     // 1. Recover via stored element description from the last overlay update.
     const lastOverlay = state.instrumentation?.lastOverlay;
@@ -588,7 +678,7 @@ export function ensureValidFocus(state: SpatialNavState): Element | null {
             return describeElement(entry.element) === lastOverlay;
         });
         if (recovered?.element && applyFocus(recovered.element, state)) {
-            log.debug(`recovered via lastOverlay: ${lastOverlay}`);
+            debugLog(log, `recovered via lastOverlay: ${lastOverlay}`);
             state.currentIndex = state.focusableElements.indexOf(recovered.element);
             return recovered.element;
         }
@@ -597,10 +687,11 @@ export function ensureValidFocus(state: SpatialNavState): Element | null {
     // 2. Position-based recovery using a stored geometric hint.
     // Prevents "popping to top" when virtual scroll recycles the focused element.
     const positionHint = state.lastFocusPosition;
-    const hintAgeMs = positionHint ? Date.now() - positionHint.timestamp : Infinity;
+    const hintNow = intrinsicNow();
+    const hintAgeMs = positionHint && hintNow !== null ? hintNow - positionHint.timestamp : Infinity;
 
     if (positionHint && hintAgeMs < POSITION_HINT_EXPIRY_MS && state.focusables.length > 0) {
-        log.debug(`using position hint (${hintAgeMs}ms old)`);
+        debugLog(log, `using position hint (${hintAgeMs}ms old)`);
 
         let bestEntry: FocusableEntry | null = null;
         let bestDistance = Infinity;
@@ -618,7 +709,8 @@ export function ensureValidFocus(state: SpatialNavState): Element | null {
         }
 
         if (bestEntry?.element && applyFocus(bestEntry.element, state)) {
-            log.debug(
+            debugLog(
+                log,
                 `position-based recovery: ${describeElement(bestEntry.element)} at ${bestDistance.toFixed(0)}px`
             );
             state.currentIndex = state.focusableElements.indexOf(bestEntry.element);
@@ -636,12 +728,29 @@ export function ensureValidFocus(state: SpatialNavState): Element | null {
               state.focusables[0];
 
     if (fallbackEntry?.element && applyFocus(fallbackEntry.element, state)) {
-        log.debug(`fallback recovery: ${describeElement(fallbackEntry.element)}`);
+        debugLog(log, `fallback recovery: ${describeElement(fallbackEntry.element)}`);
         state.currentIndex = state.focusableElements.indexOf(fallbackEntry.element);
         return fallbackEntry.element;
     }
 
     return null;
+}
+
+/**
+ * Focus-verification success check. `getActiveElement` resolves through open
+ * shadow roots, so a plain equality check would misreport two legitimate
+ * outcomes: focus landing on the target itself, and focus delegated INTO the
+ * target's own shadow tree (delegatesFocus hosts) — both mean the target
+ * received focus in composed terms.
+ */
+function isFocusWithin(active: Element | null, element: Element): boolean {
+    if (!active) return false;
+    if (active === element) return true;
+    try {
+        return containsShadowAware(element, active);
+    } catch {
+        return false;
+    }
 }
 
 function applyFocus(element: Element, state: SpatialNavState): Element | null {
@@ -650,9 +759,12 @@ function applyFocus(element: Element, state: SpatialNavState): Element | null {
     }
 
     const htmlEl = element as HTMLElement;
-    const tagName = (htmlEl.tagName || '').toLowerCase();
-
+    // Read inside the guard (R17-03): tagName is attacker-overridable and this
+    // sat before the try, letting a throwing focus target escape applyFocus.
+    let tagName: string;
     try {
+        tagName = typeof htmlEl.tagName === 'string' ? htmlEl.tagName.toLowerCase() : '';
+
         // Handle IFrames separately
         if (tagName === 'iframe' && state.config?.iframeSupport?.enabled) {
             const iframeEl = htmlEl as HTMLIFrameElement;
@@ -684,32 +796,40 @@ function applyFocus(element: Element, state: SpatialNavState): Element | null {
         // Standard focus call
         focusWithFallback();
 
-        // Verify focus was accepted
-        if (document.activeElement !== htmlEl) {
+        // Verify focus was accepted. Verification must use the shadow-aware
+        // active-element resolution: for a candidate inside an open shadow
+        // root, document.activeElement is the HOST, never the target — raw
+        // comparison would report every successful shadow focus as failure
+        // (and needlessly mutate native shadow buttons with tabindex="-1").
+        if (!isFocusWithin(getActiveElement(), htmlEl)) {
             // Attempt to make it focusable if it's not
             if (!htmlEl.hasAttribute('tabindex')) {
-                log.debug(`element not accepting focus, setting tabindex="-1": ${describeElement(htmlEl)}`);
+                debugLog(
+                    log,
+                    `element not accepting focus, setting tabindex="-1": ${describeElement(htmlEl)}`
+                );
                 htmlEl.setAttribute('tabindex', '-1');
                 focusWithFallback();
             }
         }
 
-        if (document.activeElement === htmlEl) {
+        if (isFocusWithin(getActiveElement(), htmlEl)) {
             state.lastFocusedElement = htmlEl;
             return element;
         }
-        log.debug(
+        debugLog(
+            log,
             `focus call failed to change activeElement for ${describeElement(htmlEl)}; current=${describeElement(document.activeElement)}`
         );
     } catch (e) {
-        log.warn('error during applyFocus', e);
+        warnThrottled(log, 'apply-focus-error', 10_000, 'error during applyFocus', e);
     }
 
     // Fallback: update state anyway if we're sure this is what we want?
     // Usually it's better to NOT update state if focus didn't move,
     // but some apps manage focus manually on click/keydown.
     // For now, only update if it's actually active.
-    if (document.activeElement === htmlEl) {
+    if (isFocusWithin(getActiveElement(), htmlEl)) {
         state.lastFocusedElement = htmlEl;
         return element;
     }

@@ -65,7 +65,14 @@ const terserPlugin = (reserved = []) => ({
                 // Drop low-severity logging in production; keep warn/error so real problems
                 // still surface in the host app's console.
                 drop_console: ['log', 'info', 'debug', 'trace'],
-                pure_funcs: ['console.log', 'console.info', 'console.debug', 'console.trace'],
+                pure_funcs: [
+                    'console.log',
+                    'console.info',
+                    'console.debug',
+                    'console.trace',
+                    'debugLog',
+                    'infoLog',
+                ],
             },
             mangle: {
                 reserved: [

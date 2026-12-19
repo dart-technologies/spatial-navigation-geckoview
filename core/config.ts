@@ -12,7 +12,7 @@
  *   - {@link SCORING_CONSTANTS} — score weights used by the scoring algorithm
  */
 
-import { createLogger } from '../utils/logger';
+import { createLogger, infoLog } from '../utils/logger';
 
 const log = createLogger('Config');
 
@@ -111,11 +111,9 @@ export interface SpatialNavConfig {
     visibilityMode: OverlayVisibilityMode;
     /**
      * Enable the legacy `.pulse` keyframe animation on the focus ring
-     * (a small expanding box-shadow ripple). Default `false` — the
-     * animation hardcoded amber `rgba(255, 193, 7, …)` from the
-     * pre-WCAG-migration era and clashes with the Material Blue 800
-     * default focus colour. Enable only if your config sets a custom
-     * `color` AND you want the pulse.
+     * (a small expanding box-shadow ripple in the configured focus color).
+     * Default `false` because the extra motion is decorative and can be
+     * distracting on TV/UI surfaces. Enable only if your host wants the pulse.
      */
     enableFocusPulse: boolean;
     /**
@@ -182,7 +180,7 @@ export interface SpatialNavConfig {
     minElementSize: number;
 }
 
-export type PartialSpatialNavConfig = Partial<SpatialNavConfig> & {
+export type PartialSpatialNavConfig = Omit<Partial<SpatialNavConfig>, 'iframeSupport' | 'focusGroups'> & {
     iframeSupport?: Partial<IframeSupportConfig>;
     focusGroups?: Partial<FocusGroupsConfig>;
 };
@@ -268,14 +266,14 @@ export const SCORING_CONSTANTS = {
 
 declare global {
     interface Window {
-        spatialNavConfig?: PartialSpatialNavConfig;
-        flutterSpatialNavConfig?: PartialSpatialNavConfig;
+        spatialNavConfig?: PartialSpatialNavConfig | undefined;
+        flutterSpatialNavConfig?: PartialSpatialNavConfig | undefined;
     }
 }
 
 const globalScope: typeof globalThis & {
-    spatialNavConfig?: PartialSpatialNavConfig;
-    flutterSpatialNavConfig?: PartialSpatialNavConfig;
+    spatialNavConfig?: PartialSpatialNavConfig | undefined;
+    flutterSpatialNavConfig?: PartialSpatialNavConfig | undefined;
 } = typeof window !== 'undefined' ? window : globalThis;
 
 /**
@@ -316,7 +314,7 @@ export function getConfig(): SpatialNavConfig {
         color: userConfig.color || DEFAULT_FOCUS_COLOR,
         outlineWidth: clampNumber(userConfig.outlineWidth, 1, 20, 3),
         outlineOffset: clampNumber(userConfig.outlineOffset, 0, 50, 3),
-        overlayZIndex: clampNumber(userConfig.overlayZIndex, 1, 2147483646, 2147483646),
+        overlayZIndex: clampNumber(userConfig.overlayZIndex, 1, 2147483644, 2147483644),
         arrowScale: clampNumber(userConfig.arrowScale, 0.1, 4, 1.0),
         disabledColor: userConfig.disabledColor || '128, 128, 128',
         overlayTheme: userConfig.overlayTheme === 'high-contrast' ? 'high-contrast' : 'default',
@@ -341,8 +339,8 @@ export function getConfig(): SpatialNavConfig {
         // Dynamic content observation
         observeMutations: userConfig.observeMutations !== false,
         observeScroll: userConfig.observeScroll !== false,
-        mutationDebounce: userConfig.mutationDebounce || 100,
-        scrollThreshold: userConfig.scrollThreshold || 8,
+        mutationDebounce: userConfig.mutationDebounce ?? 100,
+        scrollThreshold: userConfig.scrollThreshold ?? 8,
 
         // Intersection observer (lazy-load support)
         observeIntersection: userConfig.observeIntersection === true,
@@ -364,7 +362,7 @@ export function getConfig(): SpatialNavConfig {
         },
 
         focusGroups: {
-            enabled: userConfig.focusGroups?.enabled ?? false,
+            enabled: userConfig.focusGroups?.enabled ?? true,
             defaultRules: userConfig.focusGroups?.defaultRules ?? {},
             boundaryBehavior: userConfig.focusGroups?.boundaryBehavior ?? 'exit',
         },
@@ -384,7 +382,7 @@ export function getConfig(): SpatialNavConfig {
             'ytd-rich-grid-renderer',
             '[data-testid="primaryColumn"]',
         ],
-        virtualScrollDebounce: userConfig.virtualScrollDebounce || 150,
+        virtualScrollDebounce: userConfig.virtualScrollDebounce ?? 150,
 
         // Accessibility / ARIA announcements
         enableAria: userConfig.enableAria === true,
@@ -400,7 +398,7 @@ export function getConfig(): SpatialNavConfig {
 
         // Candidate pre-computation
         precomputeCandidates: userConfig.precomputeCandidates !== false,
-        precomputeCacheTimeout: userConfig.precomputeCacheTimeout || 500,
+        precomputeCacheTimeout: userConfig.precomputeCacheTimeout ?? 500,
 
         // Scoring algorithm mode
         scoringMode: userConfig.scoringMode || 'geometric',
@@ -425,17 +423,55 @@ export function getConfig(): SpatialNavConfig {
 }
 
 /**
- * Update configuration at runtime.
+ * Validate and merge a config patch into the global config slot.
  *
- * Validates the input first; invalid keys are dropped (with a warning) rather
- * than silently corrupting state.
+ * This is primarily a pre-initialization/library-configuration primitive.
+ * Already-initialized extension instances treat their validated state config
+ * as authoritative; runtime host-driven changes should use the native
+ * `configUpdate` channel, which additionally refreshes state, overlay styles,
+ * and focusable scan membership.
+ *
+ * Invalid keys are dropped (with a warning) rather than silently corrupting state.
  */
-export function updateConfig(newConfig: PartialSpatialNavConfig): void {
+export function updateConfig(newConfig: PartialSpatialNavConfig): PartialSpatialNavConfig {
     const validated = validateUserConfig(newConfig as Record<string, unknown>);
     const existing = globalScope.spatialNavConfig || globalScope.flutterSpatialNavConfig || {};
-    const merged = { ...existing, ...validated };
+    // Nested objects merge one level deep. This matters for runtime native
+    // patches such as { focusGroups: { enabled: true } }: replacing the whole
+    // focusGroups object would erase sibling user/default rules.
+    const merged: PartialSpatialNavConfig = mergeValidatedConfig(
+        { ...existing } as PartialSpatialNavConfig,
+        validated
+    );
     globalScope.spatialNavConfig = merged;
     globalScope.flutterSpatialNavConfig = merged;
+    return validated;
+}
+
+/**
+ * Merge an already-validated partial config into a complete runtime config.
+ *
+ * Nested config objects are merged one level deep. A runtime/native patch such
+ * as `{ focusGroups: { enabled: true } }` must not discard the sibling
+ * `defaultRules`/`boundaryBehavior` defaults — `validateUserConfig`
+ * intentionally emits only the fields present in the patch.
+ */
+export function mergeValidatedConfig<T extends PartialSpatialNavConfig>(
+    target: T,
+    patch: PartialSpatialNavConfig
+): T {
+    for (const key of Object.keys(patch)) {
+        const value = (patch as Record<string, unknown>)[key];
+        if ((key === 'iframeSupport' || key === 'focusGroups') && value && typeof value === 'object') {
+            (target as unknown as Record<string, unknown>)[key] = {
+                ...(target as unknown as Record<string, Record<string, unknown>>)[key],
+                ...(value as Record<string, unknown>),
+            };
+        } else {
+            (target as unknown as Record<string, unknown>)[key] = value;
+        }
+    }
+    return target;
 }
 
 // =============================================================================
@@ -443,6 +479,14 @@ export function updateConfig(newConfig: PartialSpatialNavConfig): void {
 // =============================================================================
 
 const STRING_KEYS = new Set(['color', 'disabledColor', 'intersectionRootMargin']);
+const STRING_MAX_LENGTH = 512;
+function hasConfigControlCharacters(value: string): boolean {
+    for (let i = 0; i < value.length; i++) {
+        const code = value.charCodeAt(i);
+        if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return true;
+    }
+    return false;
+}
 const NUMBER_KEYS = new Set([
     'outlineWidth',
     'outlineOffset',
@@ -524,7 +568,7 @@ const NUMBER_RANGES: Record<string, { min: number; max: number }> = Object.assig
         // Visual styling
         outlineWidth: { min: 1, max: 20 },
         outlineOffset: { min: 0, max: 50 },
-        overlayZIndex: { min: 1, max: 2147483646 },
+        overlayZIndex: { min: 1, max: 2147483644 },
         arrowScale: { min: 0.1, max: 4 },
         safeAreaMargin: { min: 0, max: 200 },
         overlayScrimOpacity: { min: 0, max: 1 },
@@ -546,6 +590,67 @@ const NUMBER_RANGES: Record<string, { min: number; max: number }> = Object.assig
 );
 
 /**
+ * Copy a bounded JSON-like value for freeform nested config maps. Class
+ * instances, functions, cycles, and deep/oversized structures are rejected;
+ * object copies use null prototypes so page-controlled `__proto__` keys cannot
+ * mutate the copy's prototype.
+ */
+const CONFIG_UNSUPPORTED = Symbol('unsupported-config-value');
+const MAX_CONFIG_DEPTH = 3;
+const MAX_CONFIG_KEYS = 32;
+const MAX_CONFIG_ARRAY_ITEMS = 32;
+const MAX_CONFIG_STRING_LENGTH = 256;
+
+function boundedConfigValue(value: unknown, depth: number, seen: Set<unknown>): unknown {
+    if (value === null || typeof value === 'boolean') return value;
+    if (typeof value === 'number') return Number.isFinite(value) ? value : CONFIG_UNSUPPORTED;
+    if (typeof value === 'string') {
+        return value.length <= MAX_CONFIG_STRING_LENGTH && !hasConfigControlCharacters(value)
+            ? value
+            : CONFIG_UNSUPPORTED;
+    }
+    if (depth >= MAX_CONFIG_DEPTH || seen.has(value)) return CONFIG_UNSUPPORTED;
+
+    if (Array.isArray(value)) {
+        if (value.length > MAX_CONFIG_ARRAY_ITEMS) return CONFIG_UNSUPPORTED;
+        seen.add(value);
+        const copy: unknown[] = [];
+        for (const item of value) {
+            const copied = boundedConfigValue(item, depth + 1, seen);
+            if (copied === CONFIG_UNSUPPORTED) {
+                seen.delete(value);
+                return CONFIG_UNSUPPORTED;
+            }
+            copy.push(copied);
+        }
+        seen.delete(value);
+        return copy;
+    }
+
+    // null cannot reach here — it returns at the primitive guard above —
+    // so the null disjunct CodeQL flagged as inconvertible is gone.
+    if (typeof value !== 'object') return CONFIG_UNSUPPORTED;
+    const keys = Object.keys(value as Record<string, unknown>);
+    if (keys.length > MAX_CONFIG_KEYS) return CONFIG_UNSUPPORTED;
+    seen.add(value);
+    const copy = Object.create(null) as Record<string, unknown>;
+    for (const key of keys) {
+        if (key.length > MAX_CONFIG_STRING_LENGTH || hasConfigControlCharacters(key)) {
+            seen.delete(value);
+            return CONFIG_UNSUPPORTED;
+        }
+        const copied = boundedConfigValue((value as Record<string, unknown>)[key], depth + 1, seen);
+        if (copied === CONFIG_UNSUPPORTED) {
+            seen.delete(value);
+            return CONFIG_UNSUPPORTED;
+        }
+        copy[key] = copied;
+    }
+    seen.delete(value);
+    return copy;
+}
+
+/**
  * Per-key schemas for nested-object config values. Each validator strips
  * unknown fields and clamps each known field to its declared type/enum.
  *
@@ -554,13 +659,81 @@ const NUMBER_RANGES: Record<string, { min: number; max: number }> = Object.assig
  * object would land verbatim in `state.config`. The shallow object-shape
  * check in OBJECT_KEYS handling is not enough.
  */
+/**
+ * Relational/structural pseudo-classes turn per-element matches() into
+ * subtree evaluation: a selector like `*:has(>*)` makes a 100k-node scan
+ * effectively superlinear at every refresh (R11-04). Length caps alone do
+ * not price this — reject the complexity outright.
+ *
+ * Hardening history:
+ * - R12-01: CSS identifier escapes (`:h\61s(>*)` IS `:has(>*)` to the
+ *   engine) and nested functional parens evaded literal spelling checks.
+ *   Backslashes and comments are rejected outright — nothing legitimate
+ *   needs either in these configs.
+ * - R13-01: `[^)]*` regex classes terminate at the first `)` even inside a
+ *   quoted attribute string (`:is(div[title=")"] span)`), and whitespace
+ *   inside quoted strings is not a combinator. Solved by masking every
+ *   quoted character to an inert alphanumeric BEFORE any scan — after
+ *   masking, paren depth, pseudo names, and combinators are exactly the
+ *   structural ones. Backslashes are already rejected, so escapes cannot
+ *   smuggle quote boundaries.
+ * - R13-02: `:nth-child(2 of div span)` — the Selectors-4 `of` clause
+ *   re-evaluates a selector list across the sibling set per matches() call,
+ *   quadratic on flat sibling lists. No legitimate iframe/virtual-container
+ *   selector needs the of-form: rejected outright.
+ */
+function maskQuotedSegments(selector: string): string {
+    let out = '';
+    let quote: string | null = null;
+    for (const ch of selector) {
+        if (quote) {
+            if (ch === quote) quote = null;
+            out += '0';
+        } else if (ch === '"' || ch === "'") {
+            quote = ch;
+            out += '0';
+        } else {
+            out += ch;
+        }
+    }
+    return out;
+}
+
+function hasHighComplexitySelector(selector: string): boolean {
+    if (selector.includes('\\')) return true;
+    if (selector.includes('/*')) return true;
+    const masked = maskQuotedSegments(selector);
+    if (/:has\s*\(/i.test(masked)) return true;
+    let depth = 0;
+    for (const ch of masked) {
+        if (ch === '(') {
+            depth++;
+            if (depth > 1) return true;
+        } else if (ch === ')') {
+            depth = Math.max(0, depth - 1);
+        }
+    }
+    // On the masked string, `[^)]*` spans exactly one full argument list —
+    // quoted parens/whitespace can neither truncate nor inject combinators.
+    if (/:is\s*\([^)]*[\s>+~][^)]*\)/i.test(masked)) return true;
+    if (/:not\s*\([^)]*[\s>+~][^)]*\)/i.test(masked)) return true;
+    if (/:where\s*\([^)]*[\s>+~][^)]*\)/i.test(masked)) return true;
+    if (/:nth(?:-last)?-(?:child|of-type)\s*\([^)]*\sof\s/i.test(masked)) return true;
+    return false;
+}
+
 const NESTED_VALIDATORS: Record<string, (raw: Record<string, unknown>) => Record<string, unknown>> =
     Object.assign(Object.create(null) as Record<string, never>, {
         iframeSupport: (raw: Record<string, unknown>) => {
             const allowedFocusMethods = new Set(['element', 'contentWindow']);
             const cleaned: Record<string, unknown> = {};
             if (typeof raw.enabled === 'boolean') cleaned.enabled = raw.enabled;
-            if (typeof raw.selector === 'string' && raw.selector.length <= ARRAY_ITEM_MAX_LENGTH) {
+            if (
+                typeof raw.selector === 'string' &&
+                raw.selector.length <= ARRAY_ITEM_MAX_LENGTH &&
+                !hasConfigControlCharacters(raw.selector) &&
+                !hasHighComplexitySelector(raw.selector)
+            ) {
                 cleaned.selector = raw.selector;
             }
             if (typeof raw.focusMethod === 'string' && allowedFocusMethods.has(raw.focusMethod)) {
@@ -575,18 +748,53 @@ const NESTED_VALIDATORS: Record<string, (raw: Record<string, unknown>) => Record
             if (typeof raw.boundaryBehavior === 'string' && allowedBoundary.has(raw.boundaryBehavior)) {
                 cleaned.boundaryBehavior = raw.boundaryBehavior;
             }
-            // defaultRules is a freeform map; pass through only if it's a
-            // plain object (no Array, no null), without touching keys.
+            // defaultRules is a freeform map, but it still crosses the
+            // page/native → extension boundary. Copy bounded JSON-like data
+            // rather than retaining attacker object identity/prototypes.
             if (
                 raw.defaultRules &&
                 typeof raw.defaultRules === 'object' &&
                 !Array.isArray(raw.defaultRules)
             ) {
-                cleaned.defaultRules = raw.defaultRules;
+                const copied = boundedConfigValue(raw.defaultRules, 0, new Set());
+                if (
+                    copied !== CONFIG_UNSUPPORTED &&
+                    copied &&
+                    typeof copied === 'object' &&
+                    !Array.isArray(copied)
+                ) {
+                    cleaned.defaultRules = copied;
+                }
             }
             return cleaned;
         },
     });
+
+function boundedLogPreview(value: unknown): string {
+    let text: string;
+    try {
+        text = JSON.stringify(value) ?? String(value);
+    } catch {
+        text = '[unserializable]';
+    }
+    let clean = '';
+    const bounded = text.slice(0, 128);
+    for (let i = 0; i < bounded.length; i++) {
+        const code = bounded.charCodeAt(i);
+        clean += code <= 0x1f || (code >= 0x7f && code <= 0x9f) ? ' ' : bounded[i];
+    }
+    return clean;
+}
+
+function boundedLogKey(key: string): string {
+    let clean = '';
+    const bounded = key.slice(0, 64);
+    for (let i = 0; i < bounded.length; i++) {
+        const code = bounded.charCodeAt(i);
+        clean += code <= 0x1f || (code >= 0x7f && code <= 0x9f) ? ' ' : bounded[i];
+    }
+    return clean;
+}
 
 /**
  * Sanitize an arbitrary user-provided config object.
@@ -603,14 +811,29 @@ export function validateUserConfig(input: unknown): PartialSpatialNavConfig {
     }
 
     const obj = input as Record<string, unknown>;
-    for (const key of Object.keys(obj)) {
+    // The schema has only a few dozen legitimate keys. Bound both iteration
+    // and per-key logging so a hostile config object cannot turn validation
+    // into a console/log amplification primitive.
+    const MAX_TOP_LEVEL_KEYS = 64;
+    const keys = Object.keys(obj);
+    if (keys.length > MAX_TOP_LEVEL_KEYS) {
+        log.warn(
+            `config: ignoring ${keys.length - MAX_TOP_LEVEL_KEYS} keys beyond the ${MAX_TOP_LEVEL_KEYS}-key cap`
+        );
+    }
+    for (const key of keys.slice(0, MAX_TOP_LEVEL_KEYS)) {
         const value = obj[key];
+        const logKey = boundedLogKey(key);
 
         if (STRING_KEYS.has(key)) {
-            if (typeof value === 'string') {
+            if (
+                typeof value === 'string' &&
+                value.length <= STRING_MAX_LENGTH &&
+                !hasConfigControlCharacters(value)
+            ) {
                 (out as Record<string, unknown>)[key] = value;
             } else {
-                log.warn(`config.${key}: expected string, got ${typeof value} — ignored`);
+                log.warn(`config.${logKey}: expected bounded control-free string — ignored`);
             }
             continue;
         }
@@ -622,7 +845,7 @@ export function validateUserConfig(input: unknown): PartialSpatialNavConfig {
                     ? Math.min(Math.max(value, range.min), range.max)
                     : value;
             } else {
-                log.warn(`config.${key}: expected finite number, got ${typeof value} — ignored`);
+                log.warn(`config.${logKey}: expected finite number, got ${typeof value} — ignored`);
             }
             continue;
         }
@@ -631,18 +854,20 @@ export function validateUserConfig(input: unknown): PartialSpatialNavConfig {
             if (typeof value === 'boolean') {
                 (out as Record<string, unknown>)[key] = value;
             } else {
-                log.warn(`config.${key}: expected boolean, got ${typeof value} — ignored`);
+                log.warn(`config.${logKey}: expected boolean, got ${typeof value} — ignored`);
             }
             continue;
         }
 
         if (key in ENUM_KEYS) {
-            if (typeof value === 'string' && ENUM_KEYS[key].has(value)) {
+            const enumValues = ENUM_KEYS[key];
+            if (!enumValues) continue;
+            if (typeof value === 'string' && enumValues.has(value)) {
                 (out as Record<string, unknown>)[key] = value;
             } else {
-                const allowed = Array.from(ENUM_KEYS[key]).join(', ');
+                const allowed = Array.from(enumValues).join(', ');
                 log.warn(
-                    `config.${key}: must be one of [${allowed}] — got ${JSON.stringify(value)}, ignored`
+                    `config.${logKey}: must be one of [${allowed}] — got ${boundedLogPreview(value)}, ignored`
                 );
             }
             continue;
@@ -656,15 +881,15 @@ export function validateUserConfig(input: unknown): PartialSpatialNavConfig {
                 // / complex-selector perf attacks via querySelectorAll.
                 const capped = (value as string[])
                     .slice(0, ARRAY_MAX_ITEMS)
-                    .filter((s) => s.length <= ARRAY_ITEM_MAX_LENGTH);
+                    .filter((s) => s.length <= ARRAY_ITEM_MAX_LENGTH && !hasHighComplexitySelector(s));
                 if (capped.length !== value.length) {
                     log.warn(
-                        `config.${key}: truncated from ${value.length} to ${capped.length} items (caps: ${ARRAY_MAX_ITEMS} items, ${ARRAY_ITEM_MAX_LENGTH} chars each)`
+                        `config.${logKey}: truncated from ${value.length} to ${capped.length} items (caps: ${ARRAY_MAX_ITEMS} items, ${ARRAY_ITEM_MAX_LENGTH} chars each)`
                     );
                 }
                 (out as Record<string, unknown>)[key] = capped;
             } else {
-                log.warn(`config.${key}: expected string[], got ${typeof value} — ignored`);
+                log.warn(`config.${logKey}: expected string[], got ${typeof value} — ignored`);
             }
             continue;
         }
@@ -672,16 +897,21 @@ export function validateUserConfig(input: unknown): PartialSpatialNavConfig {
         if (OBJECT_KEYS.has(key)) {
             if (value && typeof value === 'object' && !Array.isArray(value)) {
                 const validator = NESTED_VALIDATORS[key];
-                (out as Record<string, unknown>)[key] = validator
-                    ? validator(value as Record<string, unknown>)
-                    : value;
+                if (validator) {
+                    (out as Record<string, unknown>)[key] = validator(value as Record<string, unknown>);
+                } else {
+                    // OBJECT_KEYS and NESTED_VALIDATORS are expected to stay in
+                    // lockstep. If a future key is added without a schema, fail
+                    // closed rather than copying attacker-controlled object identity.
+                    log.warn(`config.${logKey}: no nested validator registered — ignored`);
+                }
             } else {
-                log.warn(`config.${key}: expected object, got ${typeof value} — ignored`);
+                log.warn(`config.${logKey}: expected object, got ${typeof value} — ignored`);
             }
             continue;
         }
 
-        log.warn(`config.${key}: unknown key — ignored`);
+        log.warn(`config.${logKey}: unknown key — ignored`);
     }
 
     return out;
@@ -701,70 +931,75 @@ export function validateUserConfig(input: unknown): PartialSpatialNavConfig {
  *   tablet  — Mid-density tablet; balanced settings.
  *   kiosk   — Locked-down kiosk: wraps at boundaries, ARIA on, no exit events.
  */
-export const CONFIG_PRESETS: Record<PresetName, PartialSpatialNavConfig> = {
-    tv: {
-        scoringMode: 'grid',
-        gridAlignmentTolerance: 40,
-        overlapThreshold: 8,
-        outlineWidth: 4,
-        outlineOffset: 4,
-        arrowScale: 1.25,
-        safeAreaMargin: 24,
-        observeVirtualContainers: true,
-        focusTrapDetection: true,
-    },
-    phone: {
-        scoringMode: 'geometric',
-        gridAlignmentTolerance: 12,
-        overlapThreshold: 0,
-        outlineWidth: 2,
-        outlineOffset: 2,
-        arrowScale: 0.85,
-        safeAreaMargin: 8,
-    },
-    tablet: {
-        scoringMode: 'geometric',
-        gridAlignmentTolerance: 24,
-        overlapThreshold: 4,
-        outlineWidth: 3,
-        outlineOffset: 3,
-        arrowScale: 1.0,
-        safeAreaMargin: 16,
-    },
-    kiosk: {
-        scoringMode: 'grid',
-        gridAlignmentTolerance: 32,
-        wrapNavigation: true,
-        enableAria: true,
-        announceNavigation: true,
-        announceBoundaries: true,
-        outlineWidth: 4,
-        outlineOffset: 4,
-        arrowScale: 1.15,
-        safeAreaMargin: 20,
-    },
-} as const;
+const freezePreset = <T extends PartialSpatialNavConfig>(preset: T): Readonly<T> => Object.freeze(preset);
+
+export const CONFIG_PRESETS: Record<PresetName, Readonly<PartialSpatialNavConfig>> = Object.freeze(
+    Object.assign(Object.create(null) as Record<PresetName, Readonly<PartialSpatialNavConfig>>, {
+        tv: freezePreset({
+            scoringMode: 'grid',
+            gridAlignmentTolerance: 40,
+            overlapThreshold: 8,
+            outlineWidth: 4,
+            outlineOffset: 4,
+            arrowScale: 1.25,
+            safeAreaMargin: 24,
+            observeVirtualContainers: true,
+            focusTrapDetection: true,
+        }),
+        phone: freezePreset({
+            scoringMode: 'geometric',
+            gridAlignmentTolerance: 12,
+            overlapThreshold: 0,
+            outlineWidth: 2,
+            outlineOffset: 2,
+            arrowScale: 0.85,
+            safeAreaMargin: 8,
+        }),
+        tablet: freezePreset({
+            scoringMode: 'geometric',
+            gridAlignmentTolerance: 24,
+            overlapThreshold: 4,
+            outlineWidth: 3,
+            outlineOffset: 3,
+            arrowScale: 1.0,
+            safeAreaMargin: 16,
+        }),
+        kiosk: freezePreset({
+            scoringMode: 'grid',
+            gridAlignmentTolerance: 32,
+            wrapNavigation: true,
+            enableAria: true,
+            announceNavigation: true,
+            announceBoundaries: true,
+            outlineWidth: 4,
+            outlineOffset: 4,
+            arrowScale: 1.15,
+            safeAreaMargin: 20,
+        }),
+    })
+);
 
 /**
  * Apply a named preset to the global config slot.
  *
  * Existing user-set values win — the preset only fills in fields the user
- * hasn't already specified. Call before the content script initializes (e.g.,
- * inline before the extension script runs) for the preset to take effect.
+ * hasn't already specified. Call before the first authoritative config snapshot;
+ * browser/module initialization is deferred one task so following inline or
+ * top-level caller code can still apply a preset.
  */
 export function applyPreset(name: PresetName, overrides: PartialSpatialNavConfig = {}): void {
     const preset = CONFIG_PRESETS[name];
     if (!preset) {
         log.warn(
-            `applyPreset: unknown preset "${name}" — must be one of ${Object.keys(CONFIG_PRESETS).join(', ')}`
+            `applyPreset: unknown preset "${boundedLogPreview(name)}" — must be one of ${Object.keys(CONFIG_PRESETS).join(', ')}`
         );
         return;
     }
     const existing = globalScope.spatialNavConfig || globalScope.flutterSpatialNavConfig || {};
-    const merged = { ...preset, ...existing, ...overrides };
+    const merged = { ...preset, ...existing, ...overrides } as PartialSpatialNavConfig;
     globalScope.spatialNavConfig = merged;
     globalScope.flutterSpatialNavConfig = merged;
-    log.info(`applied preset "${name}"`, merged);
+    infoLog(log, `applied preset "${name}"`, merged);
 }
 
 // =============================================================================
@@ -776,21 +1011,26 @@ export function applyPreset(name: PresetName, overrides: PartialSpatialNavConfig
 // yields `undefined` rather than walking up to `Object.prototype` — the
 // caller's `if (map[dir])` guard then correctly short-circuits instead of
 // silently passing a function object into downstream handlers.
-export const directionByKey: Record<string, Direction> = Object.freeze(
-    Object.assign(Object.create(null) as Record<string, Direction>, {
-        ArrowDown: { axis: 'y', sign: 1, name: 'down' } as Direction,
-        ArrowUp: { axis: 'y', sign: -1, name: 'up' } as Direction,
-        ArrowRight: { axis: 'x', sign: 1, name: 'right' } as Direction,
-        ArrowLeft: { axis: 'x', sign: -1, name: 'left' } as Direction,
+const DOWN_DIRECTION: Direction = Object.freeze({ axis: 'y', sign: 1, name: 'down' });
+const UP_DIRECTION: Direction = Object.freeze({ axis: 'y', sign: -1, name: 'up' });
+const RIGHT_DIRECTION: Direction = Object.freeze({ axis: 'x', sign: 1, name: 'right' });
+const LEFT_DIRECTION: Direction = Object.freeze({ axis: 'x', sign: -1, name: 'left' });
+
+export const directionByKey: Readonly<Record<string, Direction | undefined>> = Object.freeze(
+    Object.assign(Object.create(null) as Record<string, Direction | undefined>, {
+        ArrowDown: DOWN_DIRECTION,
+        ArrowUp: UP_DIRECTION,
+        ArrowRight: RIGHT_DIRECTION,
+        ArrowLeft: LEFT_DIRECTION,
     })
 );
 
 export const directionByName: DirectionMap = Object.freeze(
     Object.assign(Object.create(null) as DirectionMap, {
-        down: directionByKey.ArrowDown,
-        up: directionByKey.ArrowUp,
-        right: directionByKey.ArrowRight,
-        left: directionByKey.ArrowLeft,
+        down: DOWN_DIRECTION,
+        up: UP_DIRECTION,
+        right: RIGHT_DIRECTION,
+        left: LEFT_DIRECTION,
     })
 );
 

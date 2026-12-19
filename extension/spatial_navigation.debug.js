@@ -2,6 +2,89 @@ var SpatialNavigation = (function (exports) {
     'use strict';
 
     /**
+     * Intrinsic monotonic clock (split from intrinsic.ts).
+     *
+     * This module is deliberately standalone and tiny: warnThrottled lives in
+     * logger.ts, which peripheral bundles (extension background, messaging)
+     * include — importing the full capture module would drag the DOM capture
+     * machinery into bundles that never walk the DOM, because the eager
+     * module-load captures defeat tree-shaking. The clock capture stands alone
+     * so those bundles pay only for what they use.
+     *
+     * Capture is keyed on the window instance existing: in browsers
+     * window.performance.constructor IS the realm's Performance (same object as
+     * the global), while in Node-based test harnesses a global Performance
+     * constructor exists at module-eval time that belongs to NODE's realm, not
+     * the harness window's — capturing it would latch the wrong clock
+     * implementation permanently. The lazy resolver reads the performance
+     * instance's own constructor, correct in both environments.
+     */
+    const captureMethodAtLoad$1 = (ctor, key) => {
+        if (typeof ctor !== 'function')
+            return undefined;
+        try {
+            const v = ctor.prototype[key];
+            return typeof v === 'function' ? v : undefined;
+        }
+        catch {
+            return undefined;
+        }
+    };
+    const moduleLoadPerformanceNow = typeof window !== 'undefined' && typeof Performance !== 'undefined'
+        ? captureMethodAtLoad$1(Performance, 'now')
+        : undefined;
+    let lazyPerformanceNow = null;
+    /**
+     * Intrinsic Performance.now (R27-02) — TTL bookkeeping for security-relevant
+     * caches must not consult a page-redefinable clock. Returns a finite
+     * monotonic timestamp, or null when the intrinsic method is missing or its
+     * reading is non-finite — callers treat null as expired-but-bounded.
+     */
+    function intrinsicNow() {
+        const fn = moduleLoadPerformanceNow ?? lazyPerformanceNowResolve();
+        if (typeof fn !== 'function') {
+            // R28-05: no capture — return null rather than reading the direct
+            // clock. A page-installed own performance.now would otherwise
+            // recreate exactly the clock-control problem this function exists to
+            // close; security TTL callers keep cached verdicts in place on null,
+            // which is strictly safer than trusting a replaceable clock. Non-DOM
+            // embeddings that genuinely lack performance capture must shim the
+            // Performance constructor, not rely on a fallible fallback.
+            return null;
+        }
+        try {
+            const v = fn.call(performance);
+            if (typeof v === 'number' && Number.isFinite(v) && v >= 0)
+                return v;
+        }
+        catch {
+            // fall through to null
+        }
+        return null;
+    }
+    function lazyPerformanceNowResolve() {
+        if (lazyPerformanceNow == null) {
+            let captured;
+            try {
+                if (typeof performance !== 'undefined') {
+                    const ctor = performance.constructor;
+                    if (typeof ctor === 'function') {
+                        captured = captureMethodAtLoad$1(ctor, 'now');
+                    }
+                }
+            }
+            catch {
+                captured = undefined;
+            }
+            if (!captured && typeof window !== 'undefined' && typeof Performance !== 'undefined') {
+                captured = captureMethodAtLoad$1(Performance, 'now');
+            }
+            lazyPerformanceNow = captured ?? null;
+        }
+        return lazyPerformanceNow ?? undefined;
+    }
+
+    /**
      * Tree-shakeable Logging System for Spatial Navigation
      *
      * Provides structured logging with:
@@ -37,6 +120,23 @@ var SpatialNavigation = (function (exports) {
      * In production builds this is `false`, allowing Terser to eliminate
      * debug-only code via dead-code elimination.
      */
+    /**
+     * Runtime debug flag — checked on every log call, but ONLY in debug builds.
+     *
+     * In debug bundles (`DEBUG === true`) a developer can set
+     * `window.SPATIAL_NAV_DEBUG = true` (or the legacy `flutterSpatialNavDebug`)
+     * to turn on verbose logging. In production bundles the build-time
+     * `DEBUG` constant is `false`, so this function unconditionally returns
+     * false and the call is dead-code-eliminated by Terser along with the
+     * surrounding `console.log` — pages cannot re-enable verbose logging by
+     * poking a page-visible global.
+     */
+    function isRuntimeDebugEnabled() {
+        if (typeof window === 'undefined')
+            return false;
+        const w = window;
+        return w.SPATIAL_NAV_DEBUG === true || w.flutterSpatialNavDebug === true;
+    }
     const LOG_LEVEL_ORDER = {
         debug: 0,
         info: 1,
@@ -44,9 +144,13 @@ var SpatialNavigation = (function (exports) {
         error: 3,
         silent: 4,
     };
-    let currentLevel = 'debug' ;
+    // Default to warning-level output even in debug bundles. Verbose debug/info
+    // output is enabled either explicitly through setLogLevel('debug') or, in
+    // debug builds only, through the runtime SPATIAL_NAV_DEBUG opt-in.
+    let currentLevel = 'warn';
     function shouldLog(level) {
-        return LOG_LEVEL_ORDER[level] >= LOG_LEVEL_ORDER[currentLevel];
+        const effectiveLevel = isRuntimeDebugEnabled() ? 'debug' : currentLevel;
+        return LOG_LEVEL_ORDER[level] >= LOG_LEVEL_ORDER[effectiveLevel];
     }
     function formatMessage(namespace, message) {
         return `[SpatialNav:${namespace}] ${message}`;
@@ -121,6 +225,51 @@ var SpatialNavigation = (function (exports) {
                 console.groupEnd();
             },
         };
+    }
+    /**
+     * Indirection used for compile-time removal of verbose logging in production.
+     *
+     * Terser cannot prove that `log.debug(...)` method calls are side-effect-free,
+     * so their arguments (including template strings and element descriptors) were
+     * still evaluated in release bundles even though console output was suppressed.
+     * Build config marks these two free functions as pure; a statement such as
+     * `debugLog(log, expensive())` is therefore removed before `expensive()` can
+     * run. Debug/development bundles do not run that production Terser pass and
+     * retain normal logging behavior.
+     */
+    function debugLog(log, message, data) {
+        log.debug(message, data);
+    }
+    /** Compile-time-removable counterpart for verbose informational logging. */
+    function infoLog(log, message, data) {
+        log.info(message, data);
+    }
+    const throttledWarningAt = new Map();
+    /**
+     * Rate-limit a production-retained warning by a fixed callsite key.
+     *
+     * Several warnings sit inside attacker-influenced scan/observer paths. Without
+     * throttling, a hostile page can combine a pathological DOM with mutation
+     * traffic to turn those diagnostics into continuous console I/O. Keys must be
+     * fixed literals chosen by the caller, never page-controlled values.
+     */
+    function warnThrottled(log, key, minIntervalMs, message, data) {
+        // R29-04: warning throttles are security-relevant interval arithmetic —
+        // they exist specifically to stop a hostile page turning diagnostics into
+        // console-I/O flooding, so they cannot run on the page-redefinable wall
+        // clock. Null clock: stay throttled (suppress), consistent with the
+        // round-28/29 null policy.
+        const now = intrinsicNow();
+        if (now === null)
+            return;
+        // Monotonic clocks start near zero at time origin, so a missing entry
+        // must mean never-warned — reading it as warns-at-zero would suppress
+        // every first warning issued in the first seconds of process time.
+        const last = throttledWarningAt.get(key);
+        if (last !== undefined && now - last < minIntervalMs)
+            return;
+        throttledWarningAt.set(key, now);
+        log.warn(message, data);
     }
 
     /**
@@ -233,7 +382,7 @@ var SpatialNavigation = (function (exports) {
             color: userConfig.color || DEFAULT_FOCUS_COLOR,
             outlineWidth: clampNumber(userConfig.outlineWidth, 1, 20, 3),
             outlineOffset: clampNumber(userConfig.outlineOffset, 0, 50, 3),
-            overlayZIndex: clampNumber(userConfig.overlayZIndex, 1, 2147483646, 2147483646),
+            overlayZIndex: clampNumber(userConfig.overlayZIndex, 1, 2147483644, 2147483644),
             arrowScale: clampNumber(userConfig.arrowScale, 0.1, 4, 1.0),
             disabledColor: userConfig.disabledColor || '128, 128, 128',
             overlayTheme: userConfig.overlayTheme === 'high-contrast' ? 'high-contrast' : 'default',
@@ -256,8 +405,8 @@ var SpatialNavigation = (function (exports) {
             // Dynamic content observation
             observeMutations: userConfig.observeMutations !== false,
             observeScroll: userConfig.observeScroll !== false,
-            mutationDebounce: userConfig.mutationDebounce || 100,
-            scrollThreshold: userConfig.scrollThreshold || 8,
+            mutationDebounce: userConfig.mutationDebounce ?? 100,
+            scrollThreshold: userConfig.scrollThreshold ?? 8,
             // Intersection observer (lazy-load support)
             observeIntersection: userConfig.observeIntersection === true,
             intersectionRootMargin: userConfig.intersectionRootMargin || '200px',
@@ -274,7 +423,7 @@ var SpatialNavigation = (function (exports) {
                 focusMethod: userConfig.iframeSupport?.focusMethod || 'element',
             },
             focusGroups: {
-                enabled: userConfig.focusGroups?.enabled ?? false,
+                enabled: userConfig.focusGroups?.enabled ?? true,
                 defaultRules: userConfig.focusGroups?.defaultRules ?? {},
                 boundaryBehavior: userConfig.focusGroups?.boundaryBehavior ?? 'exit',
             },
@@ -292,7 +441,7 @@ var SpatialNavigation = (function (exports) {
                 'ytd-rich-grid-renderer',
                 '[data-testid="primaryColumn"]',
             ],
-            virtualScrollDebounce: userConfig.virtualScrollDebounce || 150,
+            virtualScrollDebounce: userConfig.virtualScrollDebounce ?? 150,
             // Accessibility / ARIA announcements
             enableAria: userConfig.enableAria === true,
             announceNavigation: userConfig.announceNavigation === true,
@@ -304,7 +453,7 @@ var SpatialNavigation = (function (exports) {
             frameworkAwareRefresh: userConfig.frameworkAwareRefresh !== false,
             // Candidate pre-computation
             precomputeCandidates: userConfig.precomputeCandidates !== false,
-            precomputeCacheTimeout: userConfig.precomputeCacheTimeout || 500,
+            precomputeCacheTimeout: userConfig.precomputeCacheTimeout ?? 500,
             // Scoring algorithm mode
             scoringMode: userConfig.scoringMode || 'geometric',
             distanceFunction: userConfig.distanceFunction || 'euclidean',
@@ -320,10 +469,64 @@ var SpatialNavigation = (function (exports) {
             minElementSize: typeof userConfig.minElementSize === 'number' ? userConfig.minElementSize : 1,
         };
     }
+    /**
+     * Validate and merge a config patch into the global config slot.
+     *
+     * This is primarily a pre-initialization/library-configuration primitive.
+     * Already-initialized extension instances treat their validated state config
+     * as authoritative; runtime host-driven changes should use the native
+     * `configUpdate` channel, which additionally refreshes state, overlay styles,
+     * and focusable scan membership.
+     *
+     * Invalid keys are dropped (with a warning) rather than silently corrupting state.
+     */
+    function updateConfig(newConfig) {
+        const validated = validateUserConfig(newConfig);
+        const existing = globalScope.spatialNavConfig || globalScope.flutterSpatialNavConfig || {};
+        // Nested objects merge one level deep. This matters for runtime native
+        // patches such as { focusGroups: { enabled: true } }: replacing the whole
+        // focusGroups object would erase sibling user/default rules.
+        const merged = mergeValidatedConfig({ ...existing }, validated);
+        globalScope.spatialNavConfig = merged;
+        globalScope.flutterSpatialNavConfig = merged;
+        return validated;
+    }
+    /**
+     * Merge an already-validated partial config into a complete runtime config.
+     *
+     * Nested config objects are merged one level deep. A runtime/native patch such
+     * as `{ focusGroups: { enabled: true } }` must not discard the sibling
+     * `defaultRules`/`boundaryBehavior` defaults — `validateUserConfig`
+     * intentionally emits only the fields present in the patch.
+     */
+    function mergeValidatedConfig(target, patch) {
+        for (const key of Object.keys(patch)) {
+            const value = patch[key];
+            if ((key === 'iframeSupport' || key === 'focusGroups') && value && typeof value === 'object') {
+                target[key] = {
+                    ...target[key],
+                    ...value,
+                };
+            }
+            else {
+                target[key] = value;
+            }
+        }
+        return target;
+    }
     // =============================================================================
     // Validation
     // =============================================================================
     const STRING_KEYS = new Set(['color', 'disabledColor', 'intersectionRootMargin']);
+    const STRING_MAX_LENGTH = 512;
+    function hasConfigControlCharacters(value) {
+        for (let i = 0; i < value.length; i++) {
+            const code = value.charCodeAt(i);
+            if (code <= 0x1f || (code >= 0x7f && code <= 0x9f))
+                return true;
+        }
+        return false;
+    }
     const NUMBER_KEYS = new Set([
         'outlineWidth',
         'outlineOffset',
@@ -398,7 +601,7 @@ var SpatialNavigation = (function (exports) {
         // Visual styling
         outlineWidth: { min: 1, max: 20 },
         outlineOffset: { min: 0, max: 50 },
-        overlayZIndex: { min: 1, max: 2147483646 },
+        overlayZIndex: { min: 1, max: 2147483644 },
         arrowScale: { min: 0.1, max: 4 },
         safeAreaMargin: { min: 0, max: 200 },
         overlayScrimOpacity: { min: 0, max: 1 },
@@ -418,6 +621,69 @@ var SpatialNavigation = (function (exports) {
         minElementSize: { min: 0, max: 4096 },
     });
     /**
+     * Copy a bounded JSON-like value for freeform nested config maps. Class
+     * instances, functions, cycles, and deep/oversized structures are rejected;
+     * object copies use null prototypes so page-controlled `__proto__` keys cannot
+     * mutate the copy's prototype.
+     */
+    const CONFIG_UNSUPPORTED = Symbol('unsupported-config-value');
+    const MAX_CONFIG_DEPTH = 3;
+    const MAX_CONFIG_KEYS = 32;
+    const MAX_CONFIG_ARRAY_ITEMS = 32;
+    const MAX_CONFIG_STRING_LENGTH = 256;
+    function boundedConfigValue(value, depth, seen) {
+        if (value === null || typeof value === 'boolean')
+            return value;
+        if (typeof value === 'number')
+            return Number.isFinite(value) ? value : CONFIG_UNSUPPORTED;
+        if (typeof value === 'string') {
+            return value.length <= MAX_CONFIG_STRING_LENGTH && !hasConfigControlCharacters(value)
+                ? value
+                : CONFIG_UNSUPPORTED;
+        }
+        if (depth >= MAX_CONFIG_DEPTH || seen.has(value))
+            return CONFIG_UNSUPPORTED;
+        if (Array.isArray(value)) {
+            if (value.length > MAX_CONFIG_ARRAY_ITEMS)
+                return CONFIG_UNSUPPORTED;
+            seen.add(value);
+            const copy = [];
+            for (const item of value) {
+                const copied = boundedConfigValue(item, depth + 1, seen);
+                if (copied === CONFIG_UNSUPPORTED) {
+                    seen.delete(value);
+                    return CONFIG_UNSUPPORTED;
+                }
+                copy.push(copied);
+            }
+            seen.delete(value);
+            return copy;
+        }
+        // null cannot reach here — it returns at the primitive guard above —
+        // so the null disjunct CodeQL flagged as inconvertible is gone.
+        if (typeof value !== 'object')
+            return CONFIG_UNSUPPORTED;
+        const keys = Object.keys(value);
+        if (keys.length > MAX_CONFIG_KEYS)
+            return CONFIG_UNSUPPORTED;
+        seen.add(value);
+        const copy = Object.create(null);
+        for (const key of keys) {
+            if (key.length > MAX_CONFIG_STRING_LENGTH || hasConfigControlCharacters(key)) {
+                seen.delete(value);
+                return CONFIG_UNSUPPORTED;
+            }
+            const copied = boundedConfigValue(value[key], depth + 1, seen);
+            if (copied === CONFIG_UNSUPPORTED) {
+                seen.delete(value);
+                return CONFIG_UNSUPPORTED;
+            }
+            copy[key] = copied;
+        }
+        seen.delete(value);
+        return copy;
+    }
+    /**
      * Per-key schemas for nested-object config values. Each validator strips
      * unknown fields and clamps each known field to its declared type/enum.
      *
@@ -426,13 +692,89 @@ var SpatialNavigation = (function (exports) {
      * object would land verbatim in `state.config`. The shallow object-shape
      * check in OBJECT_KEYS handling is not enough.
      */
+    /**
+     * Relational/structural pseudo-classes turn per-element matches() into
+     * subtree evaluation: a selector like `*:has(>*)` makes a 100k-node scan
+     * effectively superlinear at every refresh (R11-04). Length caps alone do
+     * not price this — reject the complexity outright.
+     *
+     * Hardening history:
+     * - R12-01: CSS identifier escapes (`:h\61s(>*)` IS `:has(>*)` to the
+     *   engine) and nested functional parens evaded literal spelling checks.
+     *   Backslashes and comments are rejected outright — nothing legitimate
+     *   needs either in these configs.
+     * - R13-01: `[^)]*` regex classes terminate at the first `)` even inside a
+     *   quoted attribute string (`:is(div[title=")"] span)`), and whitespace
+     *   inside quoted strings is not a combinator. Solved by masking every
+     *   quoted character to an inert alphanumeric BEFORE any scan — after
+     *   masking, paren depth, pseudo names, and combinators are exactly the
+     *   structural ones. Backslashes are already rejected, so escapes cannot
+     *   smuggle quote boundaries.
+     * - R13-02: `:nth-child(2 of div span)` — the Selectors-4 `of` clause
+     *   re-evaluates a selector list across the sibling set per matches() call,
+     *   quadratic on flat sibling lists. No legitimate iframe/virtual-container
+     *   selector needs the of-form: rejected outright.
+     */
+    function maskQuotedSegments(selector) {
+        let out = '';
+        let quote = null;
+        for (const ch of selector) {
+            if (quote) {
+                if (ch === quote)
+                    quote = null;
+                out += '0';
+            }
+            else if (ch === '"' || ch === "'") {
+                quote = ch;
+                out += '0';
+            }
+            else {
+                out += ch;
+            }
+        }
+        return out;
+    }
+    function hasHighComplexitySelector(selector) {
+        if (selector.includes('\\'))
+            return true;
+        if (selector.includes('/*'))
+            return true;
+        const masked = maskQuotedSegments(selector);
+        if (/:has\s*\(/i.test(masked))
+            return true;
+        let depth = 0;
+        for (const ch of masked) {
+            if (ch === '(') {
+                depth++;
+                if (depth > 1)
+                    return true;
+            }
+            else if (ch === ')') {
+                depth = Math.max(0, depth - 1);
+            }
+        }
+        // On the masked string, `[^)]*` spans exactly one full argument list —
+        // quoted parens/whitespace can neither truncate nor inject combinators.
+        if (/:is\s*\([^)]*[\s>+~][^)]*\)/i.test(masked))
+            return true;
+        if (/:not\s*\([^)]*[\s>+~][^)]*\)/i.test(masked))
+            return true;
+        if (/:where\s*\([^)]*[\s>+~][^)]*\)/i.test(masked))
+            return true;
+        if (/:nth(?:-last)?-(?:child|of-type)\s*\([^)]*\sof\s/i.test(masked))
+            return true;
+        return false;
+    }
     const NESTED_VALIDATORS = Object.assign(Object.create(null), {
         iframeSupport: (raw) => {
             const allowedFocusMethods = new Set(['element', 'contentWindow']);
             const cleaned = {};
             if (typeof raw.enabled === 'boolean')
                 cleaned.enabled = raw.enabled;
-            if (typeof raw.selector === 'string' && raw.selector.length <= ARRAY_ITEM_MAX_LENGTH) {
+            if (typeof raw.selector === 'string' &&
+                raw.selector.length <= ARRAY_ITEM_MAX_LENGTH &&
+                !hasConfigControlCharacters(raw.selector) &&
+                !hasHighComplexitySelector(raw.selector)) {
                 cleaned.selector = raw.selector;
             }
             if (typeof raw.focusMethod === 'string' && allowedFocusMethods.has(raw.focusMethod)) {
@@ -448,16 +790,48 @@ var SpatialNavigation = (function (exports) {
             if (typeof raw.boundaryBehavior === 'string' && allowedBoundary.has(raw.boundaryBehavior)) {
                 cleaned.boundaryBehavior = raw.boundaryBehavior;
             }
-            // defaultRules is a freeform map; pass through only if it's a
-            // plain object (no Array, no null), without touching keys.
+            // defaultRules is a freeform map, but it still crosses the
+            // page/native → extension boundary. Copy bounded JSON-like data
+            // rather than retaining attacker object identity/prototypes.
             if (raw.defaultRules &&
                 typeof raw.defaultRules === 'object' &&
                 !Array.isArray(raw.defaultRules)) {
-                cleaned.defaultRules = raw.defaultRules;
+                const copied = boundedConfigValue(raw.defaultRules, 0, new Set());
+                if (copied !== CONFIG_UNSUPPORTED &&
+                    copied &&
+                    typeof copied === 'object' &&
+                    !Array.isArray(copied)) {
+                    cleaned.defaultRules = copied;
+                }
             }
             return cleaned;
         },
     });
+    function boundedLogPreview(value) {
+        let text;
+        try {
+            text = JSON.stringify(value) ?? String(value);
+        }
+        catch {
+            text = '[unserializable]';
+        }
+        let clean = '';
+        const bounded = text.slice(0, 128);
+        for (let i = 0; i < bounded.length; i++) {
+            const code = bounded.charCodeAt(i);
+            clean += code <= 0x1f || (code >= 0x7f && code <= 0x9f) ? ' ' : bounded[i];
+        }
+        return clean;
+    }
+    function boundedLogKey(key) {
+        let clean = '';
+        const bounded = key.slice(0, 64);
+        for (let i = 0; i < bounded.length; i++) {
+            const code = bounded.charCodeAt(i);
+            clean += code <= 0x1f || (code >= 0x7f && code <= 0x9f) ? ' ' : bounded[i];
+        }
+        return clean;
+    }
     /**
      * Sanitize an arbitrary user-provided config object.
      *
@@ -472,14 +846,25 @@ var SpatialNavigation = (function (exports) {
             return out;
         }
         const obj = input;
-        for (const key of Object.keys(obj)) {
+        // The schema has only a few dozen legitimate keys. Bound both iteration
+        // and per-key logging so a hostile config object cannot turn validation
+        // into a console/log amplification primitive.
+        const MAX_TOP_LEVEL_KEYS = 64;
+        const keys = Object.keys(obj);
+        if (keys.length > MAX_TOP_LEVEL_KEYS) {
+            log$h.warn(`config: ignoring ${keys.length - MAX_TOP_LEVEL_KEYS} keys beyond the ${MAX_TOP_LEVEL_KEYS}-key cap`);
+        }
+        for (const key of keys.slice(0, MAX_TOP_LEVEL_KEYS)) {
             const value = obj[key];
+            const logKey = boundedLogKey(key);
             if (STRING_KEYS.has(key)) {
-                if (typeof value === 'string') {
+                if (typeof value === 'string' &&
+                    value.length <= STRING_MAX_LENGTH &&
+                    !hasConfigControlCharacters(value)) {
                     out[key] = value;
                 }
                 else {
-                    log$h.warn(`config.${key}: expected string, got ${typeof value} — ignored`);
+                    log$h.warn(`config.${logKey}: expected bounded control-free string — ignored`);
                 }
                 continue;
             }
@@ -491,7 +876,7 @@ var SpatialNavigation = (function (exports) {
                         : value;
                 }
                 else {
-                    log$h.warn(`config.${key}: expected finite number, got ${typeof value} — ignored`);
+                    log$h.warn(`config.${logKey}: expected finite number, got ${typeof value} — ignored`);
                 }
                 continue;
             }
@@ -500,17 +885,20 @@ var SpatialNavigation = (function (exports) {
                     out[key] = value;
                 }
                 else {
-                    log$h.warn(`config.${key}: expected boolean, got ${typeof value} — ignored`);
+                    log$h.warn(`config.${logKey}: expected boolean, got ${typeof value} — ignored`);
                 }
                 continue;
             }
             if (key in ENUM_KEYS) {
-                if (typeof value === 'string' && ENUM_KEYS[key].has(value)) {
+                const enumValues = ENUM_KEYS[key];
+                if (!enumValues)
+                    continue;
+                if (typeof value === 'string' && enumValues.has(value)) {
                     out[key] = value;
                 }
                 else {
-                    const allowed = Array.from(ENUM_KEYS[key]).join(', ');
-                    log$h.warn(`config.${key}: must be one of [${allowed}] — got ${JSON.stringify(value)}, ignored`);
+                    const allowed = Array.from(enumValues).join(', ');
+                    log$h.warn(`config.${logKey}: must be one of [${allowed}] — got ${boundedLogPreview(value)}, ignored`);
                 }
                 continue;
             }
@@ -522,32 +910,115 @@ var SpatialNavigation = (function (exports) {
                     // / complex-selector perf attacks via querySelectorAll.
                     const capped = value
                         .slice(0, ARRAY_MAX_ITEMS)
-                        .filter((s) => s.length <= ARRAY_ITEM_MAX_LENGTH);
+                        .filter((s) => s.length <= ARRAY_ITEM_MAX_LENGTH && !hasHighComplexitySelector(s));
                     if (capped.length !== value.length) {
-                        log$h.warn(`config.${key}: truncated from ${value.length} to ${capped.length} items (caps: ${ARRAY_MAX_ITEMS} items, ${ARRAY_ITEM_MAX_LENGTH} chars each)`);
+                        log$h.warn(`config.${logKey}: truncated from ${value.length} to ${capped.length} items (caps: ${ARRAY_MAX_ITEMS} items, ${ARRAY_ITEM_MAX_LENGTH} chars each)`);
                     }
                     out[key] = capped;
                 }
                 else {
-                    log$h.warn(`config.${key}: expected string[], got ${typeof value} — ignored`);
+                    log$h.warn(`config.${logKey}: expected string[], got ${typeof value} — ignored`);
                 }
                 continue;
             }
             if (OBJECT_KEYS.has(key)) {
                 if (value && typeof value === 'object' && !Array.isArray(value)) {
                     const validator = NESTED_VALIDATORS[key];
-                    out[key] = validator
-                        ? validator(value)
-                        : value;
+                    if (validator) {
+                        out[key] = validator(value);
+                    }
+                    else {
+                        // OBJECT_KEYS and NESTED_VALIDATORS are expected to stay in
+                        // lockstep. If a future key is added without a schema, fail
+                        // closed rather than copying attacker-controlled object identity.
+                        log$h.warn(`config.${logKey}: no nested validator registered — ignored`);
+                    }
                 }
                 else {
-                    log$h.warn(`config.${key}: expected object, got ${typeof value} — ignored`);
+                    log$h.warn(`config.${logKey}: expected object, got ${typeof value} — ignored`);
                 }
                 continue;
             }
-            log$h.warn(`config.${key}: unknown key — ignored`);
+            log$h.warn(`config.${logKey}: unknown key — ignored`);
         }
         return out;
+    }
+    // =============================================================================
+    // Presets
+    // =============================================================================
+    /**
+     * Built-in config presets for common form factors.
+     *
+     *   tv      — D-pad on Android TV / set-top boxes. Generous overlap, grid mode,
+     *             larger overlay; ARIA announcements off (TV remotes don't drive AT).
+     *   phone   — Touch-first phone with optional D-pad (e.g., AAOS gear-shift mode).
+     *             Strict edges, geometric scoring, smaller overlay.
+     *   tablet  — Mid-density tablet; balanced settings.
+     *   kiosk   — Locked-down kiosk: wraps at boundaries, ARIA on, no exit events.
+     */
+    const freezePreset = (preset) => Object.freeze(preset);
+    const CONFIG_PRESETS = Object.freeze(Object.assign(Object.create(null), {
+        tv: freezePreset({
+            scoringMode: 'grid',
+            gridAlignmentTolerance: 40,
+            overlapThreshold: 8,
+            outlineWidth: 4,
+            outlineOffset: 4,
+            arrowScale: 1.25,
+            safeAreaMargin: 24,
+            observeVirtualContainers: true,
+            focusTrapDetection: true,
+        }),
+        phone: freezePreset({
+            scoringMode: 'geometric',
+            gridAlignmentTolerance: 12,
+            overlapThreshold: 0,
+            outlineWidth: 2,
+            outlineOffset: 2,
+            arrowScale: 0.85,
+            safeAreaMargin: 8,
+        }),
+        tablet: freezePreset({
+            scoringMode: 'geometric',
+            gridAlignmentTolerance: 24,
+            overlapThreshold: 4,
+            outlineWidth: 3,
+            outlineOffset: 3,
+            arrowScale: 1.0,
+            safeAreaMargin: 16,
+        }),
+        kiosk: freezePreset({
+            scoringMode: 'grid',
+            gridAlignmentTolerance: 32,
+            wrapNavigation: true,
+            enableAria: true,
+            announceNavigation: true,
+            announceBoundaries: true,
+            outlineWidth: 4,
+            outlineOffset: 4,
+            arrowScale: 1.15,
+            safeAreaMargin: 20,
+        }),
+    }));
+    /**
+     * Apply a named preset to the global config slot.
+     *
+     * Existing user-set values win — the preset only fills in fields the user
+     * hasn't already specified. Call before the first authoritative config snapshot;
+     * browser/module initialization is deferred one task so following inline or
+     * top-level caller code can still apply a preset.
+     */
+    function applyPreset(name, overrides = {}) {
+        const preset = CONFIG_PRESETS[name];
+        if (!preset) {
+            log$h.warn(`applyPreset: unknown preset "${boundedLogPreview(name)}" — must be one of ${Object.keys(CONFIG_PRESETS).join(', ')}`);
+            return;
+        }
+        const existing = globalScope.spatialNavConfig || globalScope.flutterSpatialNavConfig || {};
+        const merged = { ...preset, ...existing, ...overrides };
+        globalScope.spatialNavConfig = merged;
+        globalScope.flutterSpatialNavConfig = merged;
+        infoLog(log$h, `applied preset "${name}"`, merged);
     }
     // =============================================================================
     // Direction maps
@@ -557,17 +1028,21 @@ var SpatialNavigation = (function (exports) {
     // yields `undefined` rather than walking up to `Object.prototype` — the
     // caller's `if (map[dir])` guard then correctly short-circuits instead of
     // silently passing a function object into downstream handlers.
+    const DOWN_DIRECTION = Object.freeze({ axis: 'y', sign: 1, name: 'down' });
+    const UP_DIRECTION = Object.freeze({ axis: 'y', sign: -1, name: 'up' });
+    const RIGHT_DIRECTION = Object.freeze({ axis: 'x', sign: 1, name: 'right' });
+    const LEFT_DIRECTION = Object.freeze({ axis: 'x', sign: -1, name: 'left' });
     const directionByKey = Object.freeze(Object.assign(Object.create(null), {
-        ArrowDown: { axis: 'y', sign: 1, name: 'down' },
-        ArrowUp: { axis: 'y', sign: -1, name: 'up' },
-        ArrowRight: { axis: 'x', sign: 1, name: 'right' },
-        ArrowLeft: { axis: 'x', sign: -1, name: 'left' },
+        ArrowDown: DOWN_DIRECTION,
+        ArrowUp: UP_DIRECTION,
+        ArrowRight: RIGHT_DIRECTION,
+        ArrowLeft: LEFT_DIRECTION,
     }));
     const directionByName = Object.freeze(Object.assign(Object.create(null), {
-        down: directionByKey.ArrowDown,
-        up: directionByKey.ArrowUp,
-        right: directionByKey.ArrowRight,
-        left: directionByKey.ArrowLeft,
+        down: DOWN_DIRECTION,
+        up: UP_DIRECTION,
+        right: RIGHT_DIRECTION,
+        left: LEFT_DIRECTION,
     }));
     const directionKeys = ['down', 'up', 'right', 'left'];
 
@@ -615,6 +1090,7 @@ var SpatialNavigation = (function (exports) {
         // Focus tracking arrays
         state.focusables = Array.isArray(state.focusables) ? state.focusables : [];
         state.focusableElements = Array.isArray(state.focusableElements) ? state.focusableElements : [];
+        state.focusableEntryByElement = state.focusableEntryByElement || new WeakMap();
         // Null-prototype map: focus-group ids come from the page's `data-focus-group`
         // attribute (attacker-controlled). A plain `{}` would resolve keys like
         // `__proto__`/`constructor` to inherited members, and the truthy result
@@ -622,6 +1098,8 @@ var SpatialNavigation = (function (exports) {
         // every keypress. A prototype-less map makes such keys resolve to undefined.
         state.focusGroups = state.focusGroups || Object.create(null);
         state.lastRefreshTime = state.lastRefreshTime || 0;
+        state.lastRepeatKeyTime = state.lastRepeatKeyTime || 0;
+        state.lastRepeatKey = state.lastRepeatKey || '';
         state.focusableCount = state.focusableCount || 0;
         // Preview/animation state
         state.previewEnabled = state.previewEnabled !== undefined ? !!state.previewEnabled : true;
@@ -644,6 +1122,8 @@ var SpatialNavigation = (function (exports) {
         state.scrollListenerAttached = !!state.scrollListenerAttached;
         // Observers
         state.intersectionObserver = state.intersectionObserver || null;
+        state.scanModalDialog = state.scanModalDialog || null;
+        state.intersectionObserved = state.intersectionObserved || new Set();
         state.mutationObserver = state.mutationObserver || null;
         // Debugging/instrumentation
         state.emitTitleOnMismatch = !!state.emitTitleOnMismatch;
@@ -679,7 +1159,7 @@ var SpatialNavigation = (function (exports) {
         // Focus trap state
         state.currentTrap = state.currentTrap || null;
         // Framework detection cache
-        state.detectedFramework = state.detectedFramework || null;
+        state.detectedFramework = state.detectedFramework !== undefined ? state.detectedFramework : null;
         // Handler ID for stale handler detection (0 means not yet assigned)
         state.handlerId = state.handlerId || 0;
         // Default modality at boot: touch. The pointer watcher in `main.ts` and
@@ -689,12 +1169,776 @@ var SpatialNavigation = (function (exports) {
     }
 
     /**
+     * JSON utilities for Spatial Navigation System
+     *
+     * Provides safe JSON serialization shared across all modules.
+     */
+    /**
+     * Safely serialize any value to JSON, handling Error objects and circular references.
+     * This is used for logging and debugging across the entire spatial navigation system.
+     *
+     * @param value - The value to serialize
+     * @returns JSON string representation
+     */
+    /**
+     * Safely get an attribute from an element, handling any exceptions.
+     *
+     * @param el - The element to get the attribute from
+     * @param attr - The attribute name
+     * @returns The attribute value or null
+     */
+    function safeGetAttr(el, attr) {
+        try {
+            // Type-check the result (R18-05): a hostile getAttribute override need
+            // not throw — returning a non-string object breaks every downstream
+            // .toLowerCase/.split consumer. Non-strings degrade to absent.
+            const v = el.getAttribute(attr);
+            return typeof v === 'string' ? v : null;
+        }
+        catch {
+            return null;
+        }
+    }
+    /**
+     * Fail-soft tagName read for diagnostic/log paths (R20-03/04/08): template
+     * strings in prod-retained log calls are constructed before level checks, so
+     * a throwing or non-string own tagName escapes the keydown/scroll/overlay
+     * paths even when logging is silent. Degrades to '(unknown)'. Security gates
+     * use the intrinsic capture instead — this is for availability-only reads.
+     */
+    function safeTagName(el) {
+        if (!el)
+            return '(null)';
+        try {
+            const t = el.tagName;
+            return typeof t === 'string' ? t.toLowerCase() : '(unknown)';
+        }
+        catch {
+            return '(unknown)';
+        }
+    }
+    /**
+     * `safeTagName` plus a bounded `#id` suffix — the composition diagnostic
+     * templates actually want. The id read is equally attacker-overridable.
+     */
+    function safeTagWithId(el) {
+        const tag = safeTagName(el);
+        if (!el)
+            return tag;
+        try {
+            const id = el.id;
+            if (typeof id === 'string' && id)
+                return `${tag}#${id.slice(0, 64)}`;
+        }
+        catch {
+            // fall through — tag only
+        }
+        return tag;
+    }
+
+    /**
+     * Intrinsic platform accessor captures (R17-01/R18-01/R18-06/R19-*).
+     *
+     * In the shared-realm threat model the page can override own properties and
+     * even prototype descriptors AFTER the bundle evaluates — but it cannot reach
+     * references captured before its tampering began. Capturing eagerly at module
+     * load is therefore the strongest available position: production evaluation
+     * always has the DOM constructors defined, so the captures below are the
+     * genuine platform getters in every real deployment. The lazy fallback in
+     * each resolver exists only for non-DOM-at-load embeddings (test harnesses
+     * that import modules before installing DOM globals).
+     *
+     * Use intrinsic reads where a security gate or cost-defense invariant depends
+     * on ground truth — elsewhere fail-soft type checks are sufficient and
+     * simpler.
+     */
+    const captureAtLoad = (ctor, proto_key) => {
+        if (typeof ctor !== 'function')
+            return undefined;
+        try {
+            return Object.getOwnPropertyDescriptor(ctor.prototype, proto_key)?.get;
+        }
+        catch {
+            return undefined;
+        }
+    };
+    const moduleLoadTagNameGet = typeof Element !== 'undefined' ? captureAtLoad(Element, 'tagName') : undefined;
+    const moduleLoadIsConnectedGet = typeof Node !== 'undefined' ? captureAtLoad(Node, 'isConnected') : undefined;
+    const moduleLoadShadowRootGet = typeof Element !== 'undefined' ? captureAtLoad(Element, 'shadowRoot') : undefined;
+    // elementFromPoint lives on the DocumentOrShadowRoot mixin — on
+    // ShadowRoot.prototype in browsers. Captured as an own/prototype method
+    // rather than an accessor.
+    const captureMethodAtLoad = (ctor, key) => {
+        if (typeof ctor !== 'function')
+            return undefined;
+        try {
+            const v = ctor.prototype[key];
+            return typeof v === 'function' ? v : undefined;
+        }
+        catch {
+            return undefined;
+        }
+    };
+    const moduleLoadShadowHitTest = typeof ShadowRoot !== 'undefined'
+        ? captureMethodAtLoad(ShadowRoot, 'elementFromPoint')
+        : undefined;
+    const moduleLoadDocumentHitTest = typeof Document !== 'undefined'
+        ? captureMethodAtLoad(Document, 'elementFromPoint')
+        : undefined;
+    const moduleLoadNodeContains = typeof Node !== 'undefined' ? captureMethodAtLoad(Node, 'contains') : undefined;
+    const moduleLoadShadowActiveGet = typeof ShadowRoot !== 'undefined'
+        ? Object.getOwnPropertyDescriptor(ShadowRoot.prototype, 'activeElement')?.get
+        : undefined;
+    const moduleLoadElementMatches = typeof Element !== 'undefined' ? captureMethodAtLoad(Element, 'matches') : undefined;
+    // firstElementChild is a ParentNode-mixin accessor: browsers install separate
+    // copies on Element/Document/DocumentFragment prototypes, each brand-checked
+    // to its host interface. Capture all three — the dispatch helper tries them in
+    // likelihood order. (happy-dom installs only the Element copy, brandless.)
+    const moduleLoadElemFirstChildGet = typeof Element !== 'undefined' ? captureAtLoad(Element, 'firstElementChild') : undefined;
+    const moduleLoadFragFirstChildGet = typeof DocumentFragment !== 'undefined'
+        ? captureAtLoad(DocumentFragment, 'firstElementChild')
+        : undefined;
+    const moduleLoadDocFirstChildGet = typeof Document !== 'undefined' ? captureAtLoad(Document, 'firstElementChild') : undefined;
+    const moduleLoadNextSiblingGet = typeof Element !== 'undefined' ? captureAtLoad(Element, 'nextElementSibling') : undefined;
+    const moduleLoadParentElementGet = typeof Node !== 'undefined' ? captureAtLoad(Node, 'parentElement') : undefined;
+    // assignedSlot is the flat-tree hop (slotted modal controls finding): a
+    // slotted element's rendering ancestry passes through its slot, not its
+    // light-DOM parent. Element.prototype in browsers.
+    const moduleLoadAssignedSlotGet = typeof Element !== 'undefined' ? captureAtLoad(Element, 'assignedSlot') : undefined;
+    const moduleLoadDocActiveGet = typeof Document !== 'undefined' ? captureAtLoad(Document, 'activeElement') : undefined;
+    const moduleLoadShadowHostGet = typeof ShadowRoot !== 'undefined' ? captureAtLoad(ShadowRoot, 'host') : undefined;
+    const moduleLoadGetRootNode = typeof Node !== 'undefined' ? captureMethodAtLoad(Node, 'getRootNode') : undefined;
+    const moduleLoadChildNodesGet = typeof Node !== 'undefined' ? captureAtLoad(Node, 'childNodes') : undefined;
+    const moduleLoadGetAttribute = typeof Element !== 'undefined' ? captureMethodAtLoad(Element, 'getAttribute') : undefined;
+    const moduleLoadHasAttribute = typeof Element !== 'undefined' ? captureMethodAtLoad(Element, 'hasAttribute') : undefined;
+    const captureWindowAccessor = (key) => {
+        try {
+            if (typeof Window !== 'undefined') {
+                const protoGet = Object.getOwnPropertyDescriptor(Window.prototype, key)?.get;
+                if (typeof protoGet === 'function')
+                    return { fn: protoGet, prototypeSourced: true };
+            }
+            if (typeof window !== 'undefined') {
+                const ownGet = Object.getOwnPropertyDescriptor(window, key)?.get;
+                if (typeof ownGet === 'function')
+                    return { fn: ownGet, prototypeSourced: false };
+            }
+            return undefined;
+        }
+        catch {
+            return undefined;
+        }
+    };
+    const captureWindowMethod = (key) => {
+        try {
+            if (typeof Window !== 'undefined') {
+                const protoFn = Window.prototype[key];
+                if (typeof protoFn === 'function')
+                    return { fn: protoFn, prototypeSourced: true };
+            }
+            if (typeof window !== 'undefined') {
+                const ownFn = window[key];
+                if (typeof ownFn === 'function')
+                    return { fn: ownFn, prototypeSourced: false };
+            }
+            return undefined;
+        }
+        catch {
+            return undefined;
+        }
+    };
+    const moduleLoadDprCapture = captureWindowAccessor('devicePixelRatio');
+    const moduleLoadInnerWidthCapture = captureWindowAccessor('innerWidth');
+    const moduleLoadInnerHeightCapture = captureWindowAccessor('innerHeight');
+    const moduleLoadGcsCapture = captureWindowMethod('getComputedStyle');
+    const moduleLoadGetPropertyValue = typeof CSSStyleDeclaration !== 'undefined'
+        ? captureMethodAtLoad(CSSStyleDeclaration, 'getPropertyValue')
+        : undefined;
+    const moduleLoadCreateElement = typeof Document !== 'undefined'
+        ? captureMethodAtLoad(Document, 'createElement')
+        : undefined;
+    let lazyTagNameGet = null;
+    let lazyIsConnectedGet = null;
+    let lazyShadowRootGet = null;
+    let lazyShadowHitTest = null;
+    let lazyDocumentHitTest = null;
+    let lazyNodeContains = null;
+    let lazyShadowActiveGet = null;
+    let lazyElementMatches = null;
+    /** Intrinsic tagName getter — see module comment for the capture ordering. */
+    function intrinsicTagNameGet() {
+        if (moduleLoadTagNameGet)
+            return moduleLoadTagNameGet;
+        if (lazyTagNameGet == null) {
+            lazyTagNameGet =
+                typeof Element !== 'undefined' ? (captureAtLoad(Element, 'tagName') ?? null) : null;
+        }
+        return lazyTagNameGet ?? undefined;
+    }
+    /** Intrinsic isConnected getter — see module comment for the capture ordering. */
+    function intrinsicIsConnectedGet() {
+        if (moduleLoadIsConnectedGet)
+            return moduleLoadIsConnectedGet;
+        if (lazyIsConnectedGet == null) {
+            lazyIsConnectedGet =
+                typeof Node !== 'undefined' ? (captureAtLoad(Node, 'isConnected') ?? null) : null;
+        }
+        return lazyIsConnectedGet ?? undefined;
+    }
+    /**
+     * Intrinsic connection read with availability signaling: true/false ground
+     * truth, or null when the intrinsic getter is unavailable or itself throws.
+     * Own overrides — throwing or lying — never participate.
+     */
+    function intrinsicIsConnected(el) {
+        const get = intrinsicIsConnectedGet();
+        if (typeof get !== 'function')
+            return null;
+        try {
+            return get.call(el);
+        }
+        catch {
+            return null;
+        }
+    }
+    /** Intrinsic shadowRoot getter — see module comment for the capture ordering. */
+    function intrinsicShadowRootGet() {
+        if (moduleLoadShadowRootGet)
+            return moduleLoadShadowRootGet;
+        if (lazyShadowRootGet == null) {
+            lazyShadowRootGet =
+                typeof Element !== 'undefined'
+                    ? (captureAtLoad(Element, 'shadowRoot') ?? null)
+                    : null;
+        }
+        return lazyShadowRootGet ?? undefined;
+    }
+    /** Intrinsic ShadowRoot.elementFromPoint — see module comment for the capture ordering. */
+    function intrinsicShadowHitTest() {
+        if (moduleLoadShadowHitTest)
+            return moduleLoadShadowHitTest;
+        if (lazyShadowHitTest == null) {
+            lazyShadowHitTest =
+                typeof ShadowRoot !== 'undefined'
+                    ? (captureMethodAtLoad(ShadowRoot, 'elementFromPoint') ?? null)
+                    : null;
+        }
+        return lazyShadowHitTest ?? undefined;
+    }
+    /** Intrinsic Document.elementFromPoint — see module comment for the capture ordering. */
+    function intrinsicDocumentHitTest() {
+        if (moduleLoadDocumentHitTest)
+            return moduleLoadDocumentHitTest;
+        if (lazyDocumentHitTest == null) {
+            lazyDocumentHitTest =
+                typeof Document !== 'undefined'
+                    ? (captureMethodAtLoad(Document, 'elementFromPoint') ?? null)
+                    : null;
+        }
+        return lazyDocumentHitTest ?? undefined;
+    }
+    /** Intrinsic Node.prototype.contains — see module comment for the capture ordering. */
+    function intrinsicNodeContains() {
+        if (moduleLoadNodeContains)
+            return moduleLoadNodeContains;
+        if (lazyNodeContains == null) {
+            lazyNodeContains =
+                typeof Node !== 'undefined'
+                    ? (captureMethodAtLoad(Node, 'contains') ?? null)
+                    : null;
+        }
+        return lazyNodeContains ?? undefined;
+    }
+    /** Intrinsic ShadowRoot.activeElement getter — see module comment for the capture ordering. */
+    function intrinsicShadowActiveGet() {
+        if (moduleLoadShadowActiveGet)
+            return moduleLoadShadowActiveGet;
+        if (lazyShadowActiveGet == null) {
+            lazyShadowActiveGet =
+                typeof ShadowRoot !== 'undefined'
+                    ? (Object.getOwnPropertyDescriptor(ShadowRoot.prototype, 'activeElement')?.get ?? null)
+                    : null;
+        }
+        return lazyShadowActiveGet ?? undefined;
+    }
+    /** Intrinsic Element.prototype.matches — see module comment for the capture ordering. */
+    function intrinsicElementMatches() {
+        if (moduleLoadElementMatches)
+            return moduleLoadElementMatches;
+        if (lazyElementMatches == null) {
+            lazyElementMatches =
+                typeof Element !== 'undefined'
+                    ? (captureMethodAtLoad(Element, 'matches') ?? null)
+                    : null;
+        }
+        return lazyElementMatches ?? undefined;
+    }
+    /**
+     * Intrinsic matches invocation for SECURITY-GATE classification (menu-toggle
+     * escalation, scan eligibility proofs). Returns tri-state: true/false ground
+     * truth, or null when unverifiable — callers decide the fail direction for
+     * their gate. Falls back to the own read only when no intrinsic exists.
+     */
+    function intrinsicMatches(el, selector) {
+        const intrinsic = intrinsicElementMatches();
+        try {
+            if (typeof intrinsic === 'function') {
+                return intrinsic.call(el, selector) === true;
+            }
+            return el.matches(selector) === true;
+        }
+        catch {
+            return null;
+        }
+    }
+    /**
+     * Best-effort connection check for AVAILABILITY paths (as opposed to the
+     * security/cost-invariant callers that need the raw intrinsic signal).
+     * Intrinsic truth when available; guarded own-read fallback otherwise;
+     * false when nothing can be verified — the conservative answer for
+     * remembered-element validity, since callers fall back to freshly scanned
+     * members.
+     */
+    function safeIsConnected(el) {
+        const intrinsic = intrinsicIsConnected(el);
+        if (intrinsic !== null)
+            return intrinsic;
+        try {
+            return el.isConnected === true;
+        }
+        catch {
+            return false;
+        }
+    }
+    /** Intrinsic Document.activeElement getter (R23-01) — the root nomination of
+     * the activation-target descent. Falls back to a lazy capture only where the
+     * constructor was undefined at module load. */
+    function intrinsicDocumentActiveGet() {
+        if (moduleLoadDocActiveGet)
+            return moduleLoadDocActiveGet;
+        if (lazyDocActiveGet == null) {
+            lazyDocActiveGet =
+                typeof Document !== 'undefined'
+                    ? (captureAtLoad(Document, 'activeElement') ?? null)
+                    : null;
+        }
+        return lazyDocActiveGet ?? undefined;
+    }
+    let lazyDocActiveGet = null;
+    function elemFirstChildGet() {
+        if (moduleLoadElemFirstChildGet)
+            return moduleLoadElemFirstChildGet;
+        if (lazyElemFirstChildGet == null) {
+            lazyElemFirstChildGet =
+                typeof Element !== 'undefined'
+                    ? (captureAtLoad(Element, 'firstElementChild') ?? null)
+                    : null;
+        }
+        return lazyElemFirstChildGet ?? undefined;
+    }
+    let lazyElemFirstChildGet = null;
+    function fragFirstChildGet() {
+        if (moduleLoadFragFirstChildGet)
+            return moduleLoadFragFirstChildGet;
+        if (lazyFragFirstChildGet == null) {
+            lazyFragFirstChildGet =
+                typeof DocumentFragment !== 'undefined'
+                    ? (captureAtLoad(DocumentFragment, 'firstElementChild') ?? null)
+                    : null;
+        }
+        return lazyFragFirstChildGet ?? undefined;
+    }
+    let lazyFragFirstChildGet = null;
+    function docFirstChildGet() {
+        if (moduleLoadDocFirstChildGet)
+            return moduleLoadDocFirstChildGet;
+        if (lazyDocFirstChildGet == null) {
+            lazyDocFirstChildGet =
+                typeof Document !== 'undefined'
+                    ? (captureAtLoad(Document, 'firstElementChild') ?? null)
+                    : null;
+        }
+        return lazyDocFirstChildGet ?? undefined;
+    }
+    let lazyDocFirstChildGet = null;
+    /**
+     * Intrinsic firstElementChild read with prototype-dispatch (R23-02). The
+     * ParentNode-mixin copies brand-check their host interface in real engines,
+     * so the Element copy is tried first (most nodes are elements) and a brand
+     * mismatch falls through to the fragment/document copies. Tri-state:
+     * Element/null ground truth, or undefined when NO capture exists in this
+     * embedding — the caller then falls back to guarded own reads (harness-only
+     * path). A genuine ParentNode always matches one of the three copies, so
+     * all-throwing is treated as a leaf: no children is the safe answer for
+     * traversal, and in security-proof consumers the intrinsic captures never
+     * lie in the first place.
+     */
+    function intrinsicFirstElementChild(node) {
+        let sawCapture = false;
+        for (const get of [elemFirstChildGet(), fragFirstChildGet(), docFirstChildGet()]) {
+            if (typeof get !== 'function')
+                continue;
+            sawCapture = true;
+            try {
+                return get.call(node) ?? null;
+            }
+            catch {
+                continue;
+            }
+        }
+        return sawCapture ? null : undefined;
+    }
+    /** Intrinsic nextElementSibling read (R23-02). Same tri-state contract. Only
+     * read on Elements by the walks, so the single Element-prototype copy (which
+     * browsers share with CharacterData via the mixin — element receivers always
+     * brand-match) suffices. */
+    function intrinsicNextElementSibling(node) {
+        const get = moduleLoadNextSiblingGet ?? lazyNextSibling();
+        if (typeof get !== 'function')
+            return undefined;
+        try {
+            return get.call(node) ?? null;
+        }
+        catch {
+            return null;
+        }
+    }
+    function lazyNextSibling() {
+        if (lazyNextSiblingGet == null) {
+            lazyNextSiblingGet =
+                typeof Element !== 'undefined'
+                    ? (captureAtLoad(Element, 'nextElementSibling') ?? null)
+                    : null;
+        }
+        return lazyNextSiblingGet ?? undefined;
+    }
+    let lazyNextSiblingGet = null;
+    /** Intrinsic Node.parentElement getter (R23-04) — ancestry proof links. */
+    function intrinsicParentElementGet() {
+        if (moduleLoadParentElementGet)
+            return moduleLoadParentElementGet;
+        if (lazyParentElementGet == null) {
+            lazyParentElementGet =
+                typeof Node !== 'undefined'
+                    ? (captureAtLoad(Node, 'parentElement') ?? null)
+                    : null;
+        }
+        return lazyParentElementGet ?? undefined;
+    }
+    let lazyParentElementGet = null;
+    /** Intrinsic ShadowRoot.host getter (R23-04) — the shadow ancestry hop. */
+    function intrinsicShadowHostGet() {
+        if (moduleLoadShadowHostGet)
+            return moduleLoadShadowHostGet;
+        if (lazyShadowHostGet == null) {
+            lazyShadowHostGet =
+                typeof ShadowRoot !== 'undefined'
+                    ? (captureAtLoad(ShadowRoot, 'host') ?? null)
+                    : null;
+        }
+        return lazyShadowHostGet ?? undefined;
+    }
+    let lazyShadowHostGet = null;
+    /**
+     * Intrinsic Element.assignedSlot getter — the flat-tree slot hop. Modal
+     * implicit-inert containment is a security gate that must follow RENDERING
+     * ancestry: a slotted control renders inside the dialog even though its DOM
+     * parent chain never enters the shadow tree, and an own assignedSlot getter
+     * pointing into the modal would fail the proof open. Null when unassigned.
+     */
+    function intrinsicAssignedSlotGet() {
+        if (moduleLoadAssignedSlotGet)
+            return moduleLoadAssignedSlotGet;
+        if (lazyAssignedSlotGet == null) {
+            lazyAssignedSlotGet =
+                typeof Element !== 'undefined'
+                    ? (captureAtLoad(Element, 'assignedSlot') ?? null)
+                    : null;
+        }
+        return lazyAssignedSlotGet ?? undefined;
+    }
+    let lazyAssignedSlotGet = null;
+    /** Intrinsic Node.getRootNode method (R23-04). */
+    function intrinsicGetRootNode() {
+        if (moduleLoadGetRootNode)
+            return moduleLoadGetRootNode;
+        if (lazyGetRootNode == null) {
+            lazyGetRootNode =
+                typeof Node !== 'undefined'
+                    ? (captureMethodAtLoad(Node, 'getRootNode') ?? null)
+                    : null;
+        }
+        return lazyGetRootNode ?? undefined;
+    }
+    let lazyGetRootNode = null;
+    /** Intrinsic Node.childNodes getter (R24-02) — bounded text extraction. */
+    function intrinsicChildNodesGet() {
+        if (moduleLoadChildNodesGet)
+            return moduleLoadChildNodesGet;
+        if (lazyChildNodesGet == null) {
+            lazyChildNodesGet =
+                typeof Node !== 'undefined' ? (captureAtLoad(Node, 'childNodes') ?? null) : null;
+        }
+        return lazyChildNodesGet ?? undefined;
+    }
+    let lazyChildNodesGet = null;
+    /** Intrinsic Element.getAttribute (R24-05) — eligibility classification. */
+    function intrinsicGetAttribute() {
+        if (moduleLoadGetAttribute)
+            return moduleLoadGetAttribute;
+        if (lazyGetAttribute == null) {
+            lazyGetAttribute =
+                typeof Element !== 'undefined'
+                    ? (captureMethodAtLoad(Element, 'getAttribute') ?? null)
+                    : null;
+        }
+        return lazyGetAttribute ?? undefined;
+    }
+    let lazyGetAttribute = null;
+    /** Intrinsic Element.hasAttribute (R24-05) — eligibility classification. */
+    function intrinsicHasAttribute() {
+        if (moduleLoadHasAttribute)
+            return moduleLoadHasAttribute;
+        if (lazyHasAttribute == null) {
+            lazyHasAttribute =
+                typeof Element !== 'undefined'
+                    ? (captureMethodAtLoad(Element, 'hasAttribute') ?? null)
+                    : null;
+        }
+        return lazyHasAttribute ?? undefined;
+    }
+    let lazyHasAttribute = null;
+    /**
+     * Tri-state intrinsic attribute read for security-relevant classification:
+     * the string value, null for genuine absence, or undefined when unverifiable
+     * (no capture in this embedding AND the own read threw) — callers pick their
+     * fail direction. Non-string hostile returns are normalized to null.
+     */
+    function intrinsicAttr(el, name) {
+        const getAttr = intrinsicGetAttribute();
+        try {
+            const value = typeof getAttr === 'function' ? getAttr.call(el, name) : el.getAttribute(name);
+            return typeof value === 'string' ? value : null;
+        }
+        catch {
+            return undefined;
+        }
+    }
+    /** Tri-state intrinsic hasAttribute — same contract as intrinsicAttr. */
+    function intrinsicHasAttr(el, name) {
+        const hasAttr = intrinsicHasAttribute();
+        try {
+            return typeof hasAttr === 'function'
+                ? hasAttr.call(el, name) === true
+                : el.hasAttribute(name) === true;
+        }
+        catch {
+            return undefined;
+        }
+    }
+    // ---------------------------------------------------------------------------
+    // R25-01/R25-03: window-intrinsic resolvers.
+    // ---------------------------------------------------------------------------
+    let lazyDprCapture = null;
+    function dprCapture() {
+        if (moduleLoadDprCapture)
+            return moduleLoadDprCapture;
+        if (lazyDprCapture == null) {
+            lazyDprCapture = captureWindowAccessor('devicePixelRatio') ?? null;
+        }
+        return lazyDprCapture ?? undefined;
+    }
+    /**
+     * Intrinsic devicePixelRatio read for trusted-click coordinate scaling
+     * (R25-01). Returns a finite positive number only when the genuine platform
+     * getter produces one — own overrides, throwing replacements, and missing
+     * intrinsics all yield null, and callers MUST fail closed (untrusted JS
+     * activation) rather than substitute an arbitrary scale: the proved CSS
+     * point and the physically delivered MotionEvent point diverge under any
+     * attacker-influenced scale, re-opening the cross-principal delivery bypass.
+     */
+    function intrinsicDevicePixelRatio() {
+        const capture = dprCapture();
+        // R26-02: only a prototype-sourced capture is tamper-immune against
+        // pre-bundle poisoning — own-sourced captures (Chromium-layout engines)
+        // are unverifiable for the trusted gate and fail closed. The trusted
+        // native-delivery feature targets the GeckoView deployment, whose
+        // spec-compliant prototype layout always satisfies this.
+        if (!capture || !capture.prototypeSourced)
+            return null;
+        const get = capture.fn;
+        try {
+            const v = get.call(window);
+            if (typeof v === 'number' && Number.isFinite(v) && v > 0 && v <= 10)
+                return v;
+            return null;
+        }
+        catch {
+            return null;
+        }
+    }
+    let lazyInnerWidthCapture = null;
+    function innerWidthCapture() {
+        if (moduleLoadInnerWidthCapture)
+            return moduleLoadInnerWidthCapture;
+        if (lazyInnerWidthCapture == null) {
+            lazyInnerWidthCapture = captureWindowAccessor('innerWidth') ?? null;
+        }
+        return lazyInnerWidthCapture ?? undefined;
+    }
+    let lazyInnerHeightCapture = null;
+    function innerHeightCapture() {
+        if (moduleLoadInnerHeightCapture)
+            return moduleLoadInnerHeightCapture;
+        if (lazyInnerHeightCapture == null) {
+            lazyInnerHeightCapture = captureWindowAccessor('innerHeight') ?? null;
+        }
+        return lazyInnerHeightCapture ?? undefined;
+    }
+    /**
+     * Intrinsic viewport dimensions in CSS pixels (R25-01) — null when
+     * unverifiable. Used to validate physical delivery coordinates against the
+     * genuine viewport before spending the trusted click.
+     */
+    function intrinsicViewportSize() {
+        const wCapture = innerWidthCapture();
+        const hCapture = innerHeightCapture();
+        // Same provenance requirement as the DPR scale (R26-02) — viewport
+        // dimensions validate trusted-delivery coordinates, so own-sourced
+        // captures are unverifiable.
+        if (!wCapture || !hCapture || !wCapture.prototypeSourced || !hCapture.prototypeSourced)
+            return null;
+        try {
+            const width = wCapture.fn.call(window);
+            const height = hCapture.fn.call(window);
+            if (typeof width === 'number' &&
+                Number.isFinite(width) &&
+                width >= 0 &&
+                typeof height === 'number' &&
+                Number.isFinite(height) &&
+                height >= 0) {
+                return { width, height };
+            }
+            return null;
+        }
+        catch {
+            return null;
+        }
+    }
+    let lazyGcsCapture = null;
+    function gcsCapture() {
+        if (moduleLoadGcsCapture)
+            return moduleLoadGcsCapture;
+        if (lazyGcsCapture == null) {
+            lazyGcsCapture = captureWindowMethod('getComputedStyle') ?? null;
+        }
+        return lazyGcsCapture ?? undefined;
+    }
+    /**
+     * Intrinsic getComputedStyle invocation for eligibility visibility
+     * classification (R25-03). Returns the genuine declaration, or null when
+     * the intrinsic function is missing or itself throws — callers decide the
+     * fail direction (eligibility fails closed). A replaced global
+     * getComputedStyle never participates.
+     */
+    function intrinsicComputedStyle(el) {
+        // Availability tradeoff documented for R26-02: unlike the trusted-click
+        // gate, eligibility accepts own-sourced captures — failing closed here
+        // would disable navigation entirely in Chromium-layout embeddings, and
+        // pre-bundle poisoning of getComputedStyle only re-admits decoys the
+        // shared-realm attacker's own page contained anyway (a self-affecting
+        // availability edge, not a cross-principal escalation).
+        const capture = gcsCapture();
+        if (!capture)
+            return null;
+        try {
+            const style = capture.fn.call(window, el);
+            if (style === null || typeof style !== 'object')
+                return null;
+            return style;
+        }
+        catch {
+            return null;
+        }
+    }
+    let lazyCreateElement = null;
+    /**
+     * Intrinsic Document.createElement (R25-02) — probe elements for pseudo
+     * support detection must be genuine platform elements; a page-controlled
+     * createElement returning a fake receiver poisons the support cache.
+     */
+    function intrinsicCreateElement(doc, tag) {
+        const fn = moduleLoadCreateElement ?? lazyCreateElementResolve();
+        if (typeof fn !== 'function')
+            return null;
+        try {
+            const el = fn.call(doc, tag);
+            if (el === null || typeof el !== 'object')
+                return null;
+            return el;
+        }
+        catch {
+            return null;
+        }
+    }
+    function lazyCreateElementResolve() {
+        if (lazyCreateElement == null) {
+            lazyCreateElement =
+                typeof Document !== 'undefined'
+                    ? (captureMethodAtLoad(Document, 'createElement') ?? null)
+                    : null;
+        }
+        return lazyCreateElement ?? undefined;
+    }
+    let lazyGetPropertyValue = null;
+    /**
+     * Intrinsic CSSStyleDeclaration.prototype.getPropertyValue (R26-01). The
+     * declaration object returned by the genuine getComputedStyle is platform-
+     * real, but direct property reads (style.visibility) resolve through its
+     * ordinary prototype accessors — which shared-realm tampering can redefine
+     * AFTER bundle load. getPropertyValue is a capture-proof channel: the
+     * captured method reads the genuine declaration state regardless of what
+     * happens to the prototype's property accessors. Tri-state string|null.
+     */
+    function intrinsicStyleProperty(style, property) {
+        const fn = moduleLoadGetPropertyValue ?? lazyGetPropertyValueResolve();
+        if (typeof fn !== 'function') {
+            // No capture — fall back to the direct read only where nothing better
+            // exists (non-DOM embeddings); security-gate callers treat empty
+            // strings per their own fail direction regardless.
+            try {
+                const v = style[property];
+                return typeof v === 'string' ? v : null;
+            }
+            catch {
+                return null;
+            }
+        }
+        try {
+            const v = fn.call(style, property);
+            return typeof v === 'string' ? v : '';
+        }
+        catch {
+            return null;
+        }
+    }
+    function lazyGetPropertyValueResolve() {
+        if (lazyGetPropertyValue == null) {
+            lazyGetPropertyValue =
+                typeof CSSStyleDeclaration !== 'undefined'
+                    ? (captureMethodAtLoad(CSSStyleDeclaration, 'getPropertyValue') ?? null)
+                    : null;
+        }
+        return lazyGetPropertyValue ?? undefined;
+    }
+
+    /**
      * Bounded DOM-walk primitive.
      *
      * Factored out of `utils/dom` so low-level modules (e.g. `core/geometry`) can
      * reuse the lazy, budget-bounded walk without creating an import cycle:
      * `utils/dom` imports from `core/geometry`, so `core/geometry` must not import
-     * from `utils/dom`. This module imports only the logger, so it stays a leaf and
+     * from `utils/dom`. This module imports only the logger and the leaf intrinsic captures, so it stays a leaf and
      * is safe to depend on from anywhere.
      */
     const log$g = createLogger('DOM');
@@ -706,6 +1950,43 @@ var SpatialNavigation = (function (exports) {
      */
     const MAX_SCAN_NODES = 100000;
     /**
+     * Traversal accessors guarded against per-element tampering (R15-01): a
+     * hostile page can define own throwing `firstElementChild`/`nextElementSibling`
+     * getters, which otherwise abort the walk itself — outside the reach of any
+     * visitor-level isolation. A throwing node is treated as a leaf / end of
+     * siblings; it can only degrade its own page.
+     */
+    function safeFirstChild(node) {
+        // Intrinsic-first (R23-02): this walk backs security proofs (menu-toggle
+        // escalation scanning for interactive descendants, composed-hit subtree
+        // inspection), and an own firstElementChild getter LYING null hides an
+        // entire subtree from those proofs — the non-throwing successor to the
+        // R15-01 throwing getter. Intrinsic reads are ground truth in every
+        // production embedding; the guarded own read is the harness-only fallback
+        // where no capture exists.
+        const intrinsic = intrinsicFirstElementChild(node);
+        if (intrinsic !== undefined)
+            return intrinsic;
+        try {
+            return node.firstElementChild;
+        }
+        catch {
+            return null;
+        }
+    }
+    function safeNextSibling(node) {
+        // Intrinsic-first — see safeFirstChild (R23-02).
+        const intrinsic = intrinsicNextElementSibling(node);
+        if (intrinsic !== undefined)
+            return intrinsic;
+        try {
+            return node.nextElementSibling;
+        }
+        catch {
+            return null;
+        }
+    }
+    /**
      * Walk elements under `root` in document (pre-order) order via
      * firstElementChild/nextElementSibling, invoking `visit` for each, until the
      * shared `budget` is exhausted (then truncate with a warning). A lazy, bounded
@@ -715,18 +1996,379 @@ var SpatialNavigation = (function (exports) {
      */
     function walkElementsBounded(root, budget, visit) {
         const pending = [];
-        let node = root.firstElementChild;
+        // Parallel depth stack for `pending` — each pushed sibling sits at the
+        // depth of the node it follows, so exact pre-order depth can be restored
+        // when the walk ascends. Depth 1 is a direct child of `root`. Visitors
+        // that resolve ancestor-dependent state (e.g. focus-group membership)
+        // need exact depth to know which enclosing scopes close at each step.
+        const pendingDepths = [];
+        let node = safeFirstChild(root);
+        let depth = 1;
         while (node) {
             if (budget.nodes <= 0) {
-                log$g.warn('DOM scan hit node budget; truncating');
+                warnThrottled(log$g, 'dom-scan-node-budget', 10000, 'DOM scan hit node budget; truncating');
                 break;
             }
             budget.nodes--;
-            visit(node);
-            if (node.nextElementSibling)
-                pending.push(node.nextElementSibling);
-            node = node.firstElementChild ?? pending.pop() ?? null;
+            // A visitor may stop the entire scan by returning exactly false. Any
+            // other value (including undefined) preserves the historical walk.
+            if (visit(node, depth) === false)
+                break;
+            const sibling = safeNextSibling(node);
+            if (sibling) {
+                pending.push(sibling);
+                pendingDepths.push(depth);
+            }
+            const child = safeFirstChild(node);
+            if (child) {
+                node = child;
+                depth++;
+            }
+            else {
+                node = pending.pop() ?? null;
+                depth = pendingDepths.pop() ?? 0;
+            }
         }
+    }
+    /**
+     * Composed-tree variant of `walkElementsBounded` that also descends into OPEN
+     * shadow roots. Needed when a proof must inspect everything a click can hit:
+     * hit-testing retargets shadow content to the host, but the physical event
+     * pierces into the shadow tree — a light-DOM-only walk cannot prove a subtree
+     * is free of independent controls. Light children are still walked even when
+     * a shadow root suppresses their rendering; over-inspection only ever fails
+     * closed. Iterative with per-level lazy frames, so wide/deep hostile trees
+     * cost at most the shared budget. Closed shadow roots are undetectable from
+     * outside — callers needing a strict proof must treat potential hosts
+     * (custom elements) as disqualifying on their own.
+     */
+    function walkComposedElementsBounded(root, budget, visit) {
+        const frames = [{ nextChild: safeFirstChild(root) }];
+        // The root's own shadow tree is part of what a click on it can hit —
+        // seed it alongside the light children. (For descendant-only proofs the
+        // root element itself is never visited, so without this its shadow
+        // content would be invisible to the walk.)
+        // Intrinsic shadow reads throughout (R22-01): a lying own shadowRoot
+        // getter returning null would hide shadow subtrees from security-proof
+        // consumers of this walk (menu-toggle escalation scanning for interactive
+        // descendants). The intrinsic read is immune — the true shadow structure
+        // is always descended in production embeddings.
+        try {
+            const get = intrinsicShadowRootGet();
+            const rootShadow = typeof get === 'function' ? get.call(root) : root.shadowRoot;
+            const shadowChild = rootShadow ? safeFirstChild(rootShadow) : null;
+            if (shadowChild) {
+                frames.push({ nextChild: shadowChild });
+            }
+        }
+        catch {
+            // Non-element roots (document fragments etc.) have no shadowRoot.
+        }
+        while (frames.length > 0) {
+            if (budget.nodes <= 0) {
+                warnThrottled(log$g, 'dom-scan-node-budget', 10000, 'DOM scan hit node budget; truncating');
+                return;
+            }
+            const frame = frames[frames.length - 1];
+            if (!frame)
+                break;
+            const node = frame.nextChild;
+            if (!node) {
+                frames.pop();
+                continue;
+            }
+            frame.nextChild = safeNextSibling(node);
+            budget.nodes--;
+            // Depth is the frame count: shadow frames are always fully popped
+            // before light processing resumes at a level, so for light-DOM
+            // elements this equals exact light-ancestry depth — the semantics
+            // depth-aware scan trackers rely on.
+            // A visitor may stop the entire walk by returning exactly false.
+            if (visit(node, frames.length) === false)
+                return;
+            const lightChild = safeFirstChild(node);
+            if (lightChild) {
+                frames.push({ nextChild: lightChild });
+            }
+            try {
+                const get = intrinsicShadowRootGet();
+                const shadow = typeof get === 'function' ? get.call(node) : node.shadowRoot;
+                const shadowChild = shadow ? safeFirstChild(shadow) : null;
+                if (shadowChild) {
+                    frames.push({ nextChild: shadowChild });
+                }
+            }
+            catch {
+                // Detached/mock nodes may throw on shadowRoot access; skip.
+            }
+        }
+    }
+    /**
+     * Read at most `maxChars` of concatenated descendant text in document order,
+     * visiting at most `maxNodes` nodes. Direct `textContent` concatenates an
+     * unbounded attacker-controlled subtree; focus overlays/descriptions only need
+     * a short prefix, so use this in hot paths instead.
+     */
+    function getBoundedTextContent(root, maxChars = 256, maxNodes = 1000) {
+        let text = '';
+        let visited = 0;
+        const stack = [{ node: root, nextChild: 0 }];
+        while (stack.length > 0 && visited < maxNodes && text.length < maxChars) {
+            // R24-02: the iteration budget counts EVERY loop iteration, not just
+            // non-null children — a lying childNodes (huge/Infinity length with
+            // undefined slots) otherwise never increments visited, never reaches
+            // the length bound, and never terminates (verified hang). Stack pops
+            // count too: total iterations are strictly bounded by maxNodes.
+            visited++;
+            const frame = stack[stack.length - 1];
+            if (!frame)
+                break;
+            let child;
+            try {
+                // Intrinsic childNodes read: a lying own childNodes accessor is
+                // the same tampering class as the traversal getters — bypass it
+                // where the capture exists. The iteration cap above is the
+                // primary termination guarantee regardless.
+                const childNodesGet = intrinsicChildNodesGet();
+                const children = typeof childNodesGet === 'function' ? childNodesGet.call(frame.node) : frame.node.childNodes;
+                if (frame.nextChild >= children.length) {
+                    stack.pop();
+                    continue;
+                }
+                child = children[frame.nextChild];
+                frame.nextChild++;
+            }
+            catch {
+                // Own throwing childNodes accessors (R15-01 class): a tampered
+                // node contributes no text rather than aborting the extraction.
+                stack.pop();
+                continue;
+            }
+            if (!child)
+                continue;
+            try {
+                if (child.nodeType === 3) {
+                    text += (child.nodeValue || '').slice(0, maxChars - text.length);
+                    continue;
+                }
+                // R25-04: push every non-text child unconditionally — the descent
+                // decision must not consult the child's own childNodes (a lying
+                // length of 0 would starve genuine descendant text). Empty frames
+                // cost one bounded iteration when popped, and the visited cap
+                // already bounds total work.
+                stack.push({ node: child, nextChild: 0 });
+            }
+            catch {
+                // treat as leaf — see above
+            }
+        }
+        return text;
+    }
+    /**
+     * Parent traversal that crosses open shadow-root boundaries.
+     *
+     * `parentElement` stops at a shadow root, so visibility and containment checks
+     * built on it incorrectly treat shadow descendants as outside `aria-hidden`
+     * wrappers and focus-group containers on the host. The composed-tree parent of
+     * a top-level shadow child is the shadow host.
+     */
+    function getShadowAwareParent(element) {
+        // Intrinsic reads throughout (R23-04): containment proofs built on this
+        // primitive (modal implicit-inert filtering, focus-group and CSS
+        // containment in scoring) are SECURITY gates — an own parentElement getter
+        // can point INTO the modal/group and falsely claim containment, and an own
+        // getRootNode can fabricate a shadow hop. Intrinsic reads return ground
+        // truth, so a verified hop needs no cross-check; where no capture exists
+        // (harness embeddings) the guarded own reads are the documented fallback.
+        // An unreadable hop ends the chain — ancestry that cannot be verified is
+        // no ancestry, which fails CLOSED for the containment consumers (treated
+        // as not-within).
+        //
+        // Slot assignment first: the consumers care about RENDERING ancestry
+        // (browser inertness and focus confinement are flat-tree concepts). A
+        // slotted element renders inside its slot's shadow tree even though its
+        // light-DOM parent chain never enters it — modal controls slotted into a
+        // shadow dialog are unreachable when the walk ignores the assignment.
+        // Nested slots chain naturally: the slot itself is an Element whose own
+        // assignment is resolved on the next iteration.
+        try {
+            const slotGet = intrinsicAssignedSlotGet();
+            const assigned = typeof slotGet === 'function'
+                ? slotGet.call(element)
+                : (element.assignedSlot ?? null);
+            if (assigned)
+                return assigned;
+        }
+        catch {
+            return null; // unreadable hop — fail closed for containment consumers
+        }
+        let parent;
+        const parentGet = intrinsicParentElementGet();
+        try {
+            parent =
+                typeof parentGet === 'function'
+                    ? (parentGet.call(element) ?? null)
+                    : (element.parentElement ?? null);
+        }
+        catch {
+            return null;
+        }
+        if (parent)
+            return parent;
+        try {
+            const getRootNode = intrinsicGetRootNode();
+            const root = typeof getRootNode === 'function' ? getRootNode.call(element) : element.getRootNode?.();
+            if (root && root.nodeType === 11) {
+                const hostGet = intrinsicShadowHostGet();
+                return typeof hostGet === 'function'
+                    ? (hostGet.call(root) ?? null)
+                    : (root.host ?? null);
+            }
+        }
+        catch {
+            // Detached/mock nodes may not support getRootNode.
+        }
+        return null;
+    }
+    /**
+     * Flat-tree (rendered-descendant) variant of walkElementsBounded.
+     *
+     * The DOM-tree walk visits a <slot>'s fallback children — which are NOT
+     * rendered when the slot has assigned nodes — and never visits the assigned
+     * nodes, which ARE. Consumers searching for rendered content (the trap
+     * close-button search being the load-bearing one) therefore find unrendered
+     * fallback controls and miss the visible ones. This walk follows rendering
+     * structure instead: slot-assigned nodes at the slot position, fallback
+     * children only for unassigned slots, open shadow subtrees instead of the
+     * host's light children (light children render only through slots and are
+     * reached there). Same shared budget, same stop-on-false visitor contract.
+     * Shadow access uses the intrinsic capture where present — a lying own
+     * shadowRoot accessor ends that branch of the walk rather than steering it,
+     * consistent with the containment consumers' fail direction.
+     */
+    function walkElementsFlatBounded(root, budget, visit) {
+        const ownChildrenOf = (node) => {
+            const kids = [];
+            for (let child = safeFirstChild(node); child;) {
+                kids.push(child);
+                child = safeNextSibling(child);
+            }
+            return kids;
+        };
+        const renderedChildrenOf = (node) => {
+            // Intrinsic tagName: an own tagName getter could steer the walk into
+            // or out of slot semantics — nuisance-level here (the close-control
+            // search feeds host convenience affordances, not trust decisions),
+            // but the capture is cheap and the discipline is uniform. An
+            // unreadable tag treats the node as a non-slot — the ordinary
+            // children walk is the conservative continuation.
+            let tag;
+            try {
+                const tnGet = intrinsicTagNameGet();
+                const raw = typeof tnGet === 'function' ? tnGet.call(node) : (node.tagName ?? null);
+                tag = typeof raw === 'string' ? raw : null;
+            }
+            catch {
+                tag = null;
+            }
+            if (tag === 'SLOT') {
+                // Slots distribute assigned light-DOM nodes; fallback children
+                // render only when nothing is assigned.
+                let assigned;
+                try {
+                    assigned = (node.assignedNodes?.() ?? []).filter((n) => n.nodeType === 1);
+                }
+                catch {
+                    assigned = [];
+                }
+                if (assigned.length > 0)
+                    return assigned;
+                return ownChildrenOf(node);
+            }
+            // Open shadow host: rendered content is the shadow tree, not the
+            // light children (which render only through slots and are reached at
+            // their slot positions).
+            try {
+                const srGet = intrinsicShadowRootGet();
+                const shadow = typeof srGet === 'function' ? srGet.call(node) : (node.shadowRoot ?? null);
+                if (shadow) {
+                    const shadowKids = ownChildrenOf(shadow);
+                    if (shadowKids.length > 0)
+                        return shadowKids;
+                }
+            }
+            catch {
+                // unreadable shadow hop — treat as no shadow content
+            }
+            return ownChildrenOf(node);
+        };
+        // Iterative explicit-stack pre-order walk — recursion depth is bounded by
+        // the node budget, but hostile deep trees must not multiply stack frames.
+        // The root seeds through the same rendered-children logic as interior
+        // nodes when it is an Element — a shadow-host trap container's rendered
+        // content is its shadow tree, not its light children.
+        const seed = root.nodeType === 1 ? renderedChildrenOf(root) : ownChildrenOf(root);
+        const stack = [{ items: seed, index: 0, depth: 1 }];
+        while (stack.length > 0) {
+            const frame = stack[stack.length - 1];
+            if (frame.index >= frame.items.length) {
+                stack.pop();
+                continue;
+            }
+            const current = frame.items[frame.index++];
+            if (budget.nodes <= 0) {
+                warnThrottled(log$g, 'dom-scan-node-budget', 10000, 'flat DOM scan hit node budget; truncating');
+                break;
+            }
+            budget.nodes--;
+            if (visit(current, frame.depth) === false)
+                break;
+            const kids = renderedChildrenOf(current);
+            if (kids.length > 0) {
+                stack.push({ items: kids, index: 0, depth: frame.depth + 1 });
+            }
+        }
+    }
+    /**
+     * Slot-aware flat-tree variant of `closest()` for a single selector.
+     *
+     * Native `closest()` walks DOM-tree parentage only — an element rendering
+     * inside a matching container through slot assignment (light-DOM child of a
+     * host, distributed into the container's shadow tree) never matches, even
+     * though its RENDERING ancestry includes the container. Membership proofs
+     * that gate behavior — focus-trap detection being the load-bearing one —
+     * must measure the same flat tree the platform renders: a slotted member of
+     * a dialog trap is inside the trap by every user-visible measure, and
+     * treating it as outside silently drops trap semantics exactly where they
+     * apply. Matching uses the intrinsic-matches security invocation per hop;
+     * unreadable or unverifiable hops end the walk (fail closed — treated as
+     * no match), consistent with every other containment consumer on this walk.
+     */
+    function closestShadowAware(element, selector, maxAncestors = 128) {
+        let current = element;
+        for (let depth = 0; current && depth < maxAncestors; depth++) {
+            if (intrinsicMatches(current, selector) === true)
+                return current;
+            current = getShadowAwareParent(current);
+        }
+        return null;
+    }
+    /**
+     * Shadow-inclusive containment check with a bounded ancestry walk.
+     *
+     * Native `contains()` is light-DOM-only: a container does not report nodes in
+     * its descendants' open shadow roots. Navigation boundaries are visual/composed
+     * tree concepts, so boundary enforcement must cross those roots. The depth cap
+     * also prevents pathological/cyclic host arrangements from causing unbounded work.
+     */
+    function containsShadowAware(container, node, maxAncestors = 128) {
+        let current = node;
+        for (let depth = 0; current && depth < maxAncestors; depth++) {
+            if (current === container)
+                return true;
+            current = getShadowAwareParent(current);
+        }
+        return false;
     }
 
     /**
@@ -778,21 +2420,58 @@ var SpatialNavigation = (function (exports) {
             return cached;
         }
         let node = element;
-        while (node && node !== document.body && node !== document.documentElement) {
-            const style = window.getComputedStyle(node);
-            const overflow = (style.overflow + style.overflowX + style.overflowY).toLowerCase();
+        const MAX_SCROLL_ANCESTORS = 64;
+        for (let depth = 0; node && node !== document.body && node !== document.documentElement && depth < MAX_SCROLL_ANCESTORS; depth++) {
+            // Per-ancestor containment (R19-02): every read in this loop —
+            // getComputedStyle, className, id, tagName — is attacker-overridable,
+            // and the current-entry callers do NOT isolate updateEntryGeometry.
+            // A throwing ancestor degrades the key to 'body' (collisions only cost
+            // scroll-group precision, never correctness) rather than escaping
+            // scoring for the whole batch.
+            let overflow;
+            try {
+                const style = window.getComputedStyle(node);
+                // The concatenation reads are inside the guard too (R20-02): in the
+                // shared realm even the style object's accessors participate in
+                // the attack surface — a throwing read degrades to the body key.
+                overflow = (style.overflow + style.overflowX + style.overflowY).toLowerCase();
+            }
+            catch {
+                state.scrollCache.set(element, 'body');
+                return 'body';
+            }
             if (overflow.includes('auto') || overflow.includes('scroll')) {
-                const key = node.id && node.id.length
-                    ? '#' + node.id
-                    : node.className && node.className.toString().trim().length
-                        ? node.tagName.toLowerCase() +
-                            '.' +
-                            node.className.toString().trim().split(/\s+/).slice(0, 2).join('.')
-                        : node.tagName.toLowerCase();
+                // IDs/classes are page-controlled and may be arbitrarily large.
+                // Bound each component before using it as a cache/grouping key;
+                // collisions only degrade scroll-group precision, they do not
+                // affect correctness of candidate selection.
+                const boundedKeyPart = (value) => value.slice(0, 128);
+                // Slice the attacker-controlled class attribute BEFORE any trim or
+                // split touches it: this path runs per focusable per scan, so an
+                // unbounded whitespace-heavy class multiplied a full-string trim
+                // by the candidate count into a multi-second main-thread stall.
+                // (Key collisions only degrade scroll-group precision, never
+                // correctness — documented above.)
+                let key;
+                try {
+                    const boundedClass = node.className ? node.className.toString().slice(0, 256) : '';
+                    key =
+                        node.id && node.id.length
+                            ? '#' + boundedKeyPart(node.id)
+                            : boundedClass.trim().length
+                                ? node.tagName.toLowerCase() +
+                                    '.' +
+                                    boundedClass.trim().split(/\s+/).slice(0, 2).map(boundedKeyPart).join('.')
+                                : node.tagName.toLowerCase();
+                }
+                catch {
+                    state.scrollCache.set(element, 'body');
+                    return 'body';
+                }
                 state.scrollCache.set(element, key);
                 return key;
             }
-            node = node.parentElement;
+            node = getShadowAwareParent(node);
         }
         state.scrollCache.set(element, 'body');
         return 'body';
@@ -872,7 +2551,7 @@ var SpatialNavigation = (function (exports) {
                 }
                 if (cursor === element)
                     break;
-                cursor = cursor.parentElement;
+                cursor = getShadowAwareParent(cursor);
                 safety++;
             }
             const width = Math.max(0, right - left);
@@ -956,38 +2635,58 @@ var SpatialNavigation = (function (exports) {
         // one appears — a focused element wrapping a huge media subtree can't make this
         // scan expensive. (calculateVisualRect runs per focus change, not per candidate.)
         const MAX_MEDIA_CANDIDATES = 1000;
+        const MAX_MEDIA_SCAN_NODES = 1000;
         let examinedMedia = 0;
+        let firstMediaChild = null;
+        let firstMediaRect = null;
         let mediaScanDone = false;
-        walkElementsBounded(element, { nodes: MAX_SCAN_NODES }, (node) => {
-            if (mediaScanDone || !node.matches(mediaSelector))
-                return;
-            const child = node;
-            examinedMedia += 1;
-            if (examinedMedia >= MAX_MEDIA_CANDIDATES)
-                mediaScanDone = true;
-            // Skip explicitly-hidden children.
-            if (child.getAttribute('aria-hidden') === 'true')
-                return;
-            const childRect = safeGetBoundingClientRect(child);
-            if (childRect.width <= 0 || childRect.height <= 0)
-                return;
-            // Skip children whose computed display/visibility hides them.
-            // (Robolectric/jsdom test envs always return 'block', so this
-            // is a no-op there but matters in production.)
+        walkElementsBounded(element, { nodes: MAX_MEDIA_SCAN_NODES }, (node) => {
+            if (mediaScanDone)
+                return false;
+            // Per-node isolation (R15-06): matches/getAttribute are attacker-
+            // overridable — one throwing descendant must not abort visual-rect
+            // calculation for the focused element. A throwing node is non-media.
             try {
-                const cs = (element.ownerDocument?.defaultView ?? window).getComputedStyle(child);
-                if (cs.display === 'none' || cs.visibility === 'hidden')
+                if (!node.matches(mediaSelector))
                     return;
+                const child = node;
+                const isFirstMedia = firstMediaChild === null;
+                firstMediaChild ?? (firstMediaChild = child);
+                examinedMedia += 1;
+                if (examinedMedia >= MAX_MEDIA_CANDIDATES)
+                    mediaScanDone = true;
+                // Skip explicitly-hidden children.
+                if (child.getAttribute('aria-hidden') === 'true')
+                    return mediaScanDone ? false : undefined;
+                const childRect = safeGetBoundingClientRect(child);
+                if (isFirstMedia)
+                    firstMediaRect = childRect;
+                if (childRect.width <= 0 || childRect.height <= 0)
+                    return mediaScanDone ? false : undefined;
+                // Skip children whose computed display/visibility hides them.
+                // (Robolectric/jsdom test envs always return 'block', so this
+                // is a no-op there but matters in production.)
+                try {
+                    const cs = (element.ownerDocument?.defaultView ?? window).getComputedStyle(child);
+                    if (cs.display === 'none' || cs.visibility === 'hidden') {
+                        return mediaScanDone ? false : undefined;
+                    }
+                }
+                catch {
+                    // No window / non-browser env — accept the child.
+                }
+                visibleMedia.push(child);
+                if (visibleMedia.length > 1)
+                    mediaScanDone = true;
+                return mediaScanDone ? false : undefined;
             }
             catch {
-                // No window / non-browser env — accept the child.
+                return undefined;
             }
-            visibleMedia.push(child);
-            if (visibleMedia.length > 1)
-                mediaScanDone = true;
         });
-        if (visibleMedia.length === 1) {
-            const childRect = safeGetBoundingClientRect(visibleMedia[0]);
+        const onlyVisibleMedia = visibleMedia.length === 1 ? visibleMedia[0] : undefined;
+        if (onlyVisibleMedia) {
+            const childRect = safeGetBoundingClientRect(onlyVisibleMedia);
             const wrapperArea = Math.max(1, rect.width * rect.height);
             const childArea = childRect.width * childRect.height;
             // Only shrink when the media child dominates the wrapper
@@ -996,10 +2695,10 @@ var SpatialNavigation = (function (exports) {
             const dominates = childArea / wrapperArea >= 0.5;
             // Don't shrink if there's significant non-media visible text
             // alongside the image (caption-under-photo cards, etc.).
-            const text = element.textContent?.trim() ?? '';
+            const text = getBoundedTextContent(element, 256, 1000).trim();
             const hasSignificantText = text.length > 0;
             if (dominates && !hasSignificantText) {
-                return clipToVisibleArea(childRect, visibleMedia[0]);
+                return clipToVisibleArea(childRect, onlyVisibleMedia);
             }
         }
         // 2) Expand-to-fit: for elements like logos / image-buttons whose
@@ -1009,9 +2708,14 @@ var SpatialNavigation = (function (exports) {
         //    cards etc.), `clipToWrapperIfNeeded` intersects the expanded
         //    rect with the wrapper`s box so the ring doesn`t extend into
         //    empty space outside the visible thumbnail.
-        const visualChild = element.querySelector(mediaSelector);
+        // Expansion must likewise ignore explicitly hidden media. Using the first
+        // raw media descendant here previously let an aria-hidden/zero-visibility
+        // asset drag the focus ring away from the visible control.
+        const visualChild = visibleMedia[0] ?? null;
         if (visualChild) {
-            const childRect = safeGetBoundingClientRect(visualChild);
+            const childRect = visualChild === firstMediaChild && firstMediaRect
+                ? firstMediaRect
+                : safeGetBoundingClientRect(visualChild);
             if (childRect.width > rect.width ||
                 childRect.height > rect.height ||
                 childRect.left < rect.left ||
@@ -1140,6 +2844,122 @@ var SpatialNavigation = (function (exports) {
     }
 
     /**
+     * Shared installation identity helpers.
+     *
+     * Content scripts can be re-injected into isolated JavaScript worlds. Those
+     * worlds cannot coordinate through window/module state, but they share the DOM,
+     * so the active installation id is stamped on `documentElement`. Event and
+     * observer callbacks use this module to keep stale worlds inert without creating
+     * import cycles back into the navigation layer.
+     */
+    const HANDLER_ID_ATTR = 'data-spatnav-handler-id';
+    /**
+     * Per-world memory of whether this JavaScript world has ever observed an
+     * installation stamp. Isolated content-script worlds cannot coordinate through
+     * window/module state, but each world gets its own copy of this module — so
+     * this flag is correctly per-world in production. It distinguishes "never
+     * stamped" (library consumers, unit fixtures — no competing world exists)
+     * from "a stamp existed and is now gone". The latter is page tampering or a
+     * document swap: a hostile page could otherwise delete the DOM stamp to
+     * revive every stale isolated-world handler at once, defeating the exact-
+     * match guard. Failing closed is safe because the page can only degrade its
+     * own navigation, and the current installation's pageshow repair path
+     * re-stamps the document on the next genuine lifecycle event.
+     */
+    let stampEverObserved = false;
+    /**
+     * Permanent supersession latch, keyed per installation id. The stamp is
+     * page-readable, so a hostile page can record an active id and REWRITE it
+     * later — selectively reviving the stale world it belongs to (exact match
+     * passes) while the current world goes inert. Once an id has been observed
+     * as superseded — a stamp belonging to a DIFFERENT installation was present
+     * — that id must never become current again no matter what the page writes
+     * into the DOM afterwards. Legitimate re-stamping always uses the world's
+     * OWN id (see the pageshow repair path in main.ts), so the latch never
+     * engages for the active installation. The latch is keyed rather than
+     * module-global because same-world re-injection shares this module between
+     * the stale and current installations: the stale one's supersession must
+     * not brick the current one.
+     */
+    const supersededIds = new Set();
+    /**
+     * Ids this world has positively verified as the active stamped installation at
+     * least once. Bootstrapped synchronously in `attachHandlers` immediately after
+     * stamping — the write+read cannot be interleaved by page script, so that one
+     * observation is guaranteed genuine. The pageshow repair path uses this to
+     * decide whether re-stamping is legitimate: a world that was never verifiably
+     * active has no business reviving itself into the document.
+     */
+    const selfVerifiedIds = new Set();
+    /**
+     * Whether this world may re-stamp `handlerId` into the document after a
+     * genuine lifecycle event (GeckoView document swap on pageshow). Re-stamping
+     * is a resurrection channel, so it is gated harder than passive observation:
+     * the id must be currently valid, must never have been superseded, and must
+     * have been positively verified as the active installation at least once.
+     * Residual (documented in SECURITY.md): DOM-only identity cannot resist a
+     * page that rewrites the stamp to a recorded stale id before the stale world
+     * ever observes the foreign stamp — such a world never latches and still
+     * believes itself current. The impact is bounded because every competing
+     * world is the same extension code, the atomic per-event keydown lock keeps
+     * handling single-owner, and the page can already deny navigation outright
+     * by deleting the stamp. Closing the residual requires a page-inaccessible
+     * ordering channel (e.g. a background-issued generation nonce), which is a
+     * protocol change deferred deliberately.
+     */
+    function mayRepairInstallation(handlerId) {
+        if (handlerId === 0 || !Number.isFinite(handlerId))
+            return false;
+        if (supersededIds.has(handlerId))
+            return false;
+        return selfVerifiedIds.has(handlerId);
+    }
+    /** Returns true when `handlerId` is still the active DOM-stamped installation. */
+    function isCurrentInstall(handlerId) {
+        // Exactly-zero means the state never participated in stamped content-script
+        // installation (unit tests and non-extension library consumers). Such users
+        // have no stale isolated-world duplicate to guard against, so observers stay
+        // active rather than self-disconnecting before `attachHandlers()` runs. The
+        // comparison is deliberately not a falsy check: a malformed id (NaN) must
+        // fail closed through the stamp comparison below, never bypass it.
+        if (handlerId === 0)
+            return true;
+        // Non-finite ids are never legitimately generated (the counter parse is
+        // validated in attachHandlers), so one can only arrive through corruption.
+        // Fail closed unconditionally: a NaN id must never match even a "NaN"
+        // stamp, or the falsy-bypass class of bug returns through the back door.
+        if (!Number.isFinite(handlerId))
+            return false;
+        if (supersededIds.has(handlerId))
+            return false;
+        try {
+            const stamped = document.documentElement.getAttribute(HANDLER_ID_ATTR);
+            if (stamped !== null) {
+                stampEverObserved = true;
+                if (stamped !== String(handlerId)) {
+                    // Another installation owns the document. Latch it: the page
+                    // can rewrite the stamp at will, so a transient mismatch must
+                    // never be reversible by stamp replay.
+                    supersededIds.add(handlerId);
+                    return false;
+                }
+                selfVerifiedIds.add(handlerId);
+                return true;
+            }
+            // Absent stamp. Library consumers and most unit fixtures never stamp
+            // an installation, so an absent stamp with no observed history means
+            // no competing content-script world rather than disabled observers.
+            // Once this world has observed any stamp, its disappearance means the
+            // page removed it — exact matching can never re-validate, so fail
+            // closed and keep every stamped world inert.
+            return !stampEverObserved;
+        }
+        catch {
+            return false;
+        }
+    }
+
+    /**
      * Overlay management for GeckoView Spatial Navigation System
      *
      * Creates and manages Shadow DOM overlay for visual focus indicators.
@@ -1157,7 +2977,10 @@ var SpatialNavigation = (function (exports) {
      * overlay state regardless.
      */
     function isDebugActive() {
-        return true;
+        if (typeof window === 'undefined')
+            return false;
+        const w = window;
+        return w.SPATIAL_NAV_DEBUG === true || w.flutterSpatialNavDebug === true;
     }
     // Constants
     const styleId = 'spatnav-focus-styles';
@@ -1167,6 +2990,24 @@ var SpatialNavigation = (function (exports) {
     const debugHudId = 'spatnav-debug-hud';
     const themeAttr = 'data-spatnav-theme';
     const runtimeAttr = 'data-spatnav-runtime';
+    const MAX_LAYER_Z_INDEX = 2147483644; // CSS max minus headroom for label/HUD layers.
+    function clampConfigNumber(value, min, max, fallback) {
+        if (typeof value !== 'number' || !Number.isFinite(value))
+            return fallback;
+        return Math.min(Math.max(value, min), max);
+    }
+    function overlayZIndex(config) {
+        return clampConfigNumber(config.overlayZIndex, 1, MAX_LAYER_Z_INDEX, MAX_LAYER_Z_INDEX);
+    }
+    function safeAreaMargin(config) {
+        return clampConfigNumber(config?.safeAreaMargin, 0, 200, 0);
+    }
+    function outlineWidth(config) {
+        return clampConfigNumber(config.outlineWidth, 1, 20, 3);
+    }
+    function outlineOffset(config) {
+        return clampConfigNumber(config.outlineOffset, 0, 50, 3);
+    }
     /**
      * Ensure CSS styles are injected into document head.
      * Removes default focus outlines since Shadow DOM provides visual indicator.
@@ -1220,6 +3061,22 @@ body *:focus, body *:focus-visible {
         style.textContent = css;
     }
     /**
+     * Apply a validated runtime config update to an existing overlay without
+     * destroying transient focus/preview state. The shadow stylesheet carries all
+     * visual config values; the host only needs its layer and theme refreshed.
+     */
+    function refreshOverlayConfig(config, state) {
+        const host = state.overlayHost;
+        if (!host)
+            return;
+        host.style.zIndex = String(overlayZIndex(config));
+        host.setAttribute(themeAttr, config.overlayTheme || 'default');
+        const shadowStyle = host.shadowRoot?.querySelector('style');
+        if (shadowStyle) {
+            shadowStyle.textContent = generateShadowCSS(config);
+        }
+    }
+    /**
      * Create or retrieve the Shadow DOM overlay host.
      * Sets up focus overlay and preview layer with CSS transitions.
      */
@@ -1234,7 +3091,7 @@ body *:focus, body *:focus-visible {
         }
         host = document.createElement('div');
         host.id = overlayHostId;
-        host.style.cssText = `position: fixed; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; z-index: ${config.overlayZIndex || 2147483646};`;
+        host.style.cssText = `position: fixed; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; z-index: ${overlayZIndex(config)}`;
         host.setAttribute(themeAttr, config.overlayTheme || 'default');
         // Decorative — focus is communicated via the actual focused element. The
         // overlay is purely visual chrome and should NOT be announced by AT.
@@ -1268,7 +3125,7 @@ body *:focus, body *:focus-visible {
         focusLabel.appendChild(labelRuntime);
         focusLabel.appendChild(labelSuppressed);
         shadow.appendChild(focusLabel);
-        // Debug HUD (always visible in debug mode)
+        // Debug HUD (visible only when debug runtime opt-in is active)
         const hud = document.createElement('div');
         hud.id = debugHudId;
         hud.style.display = 'none';
@@ -1287,6 +3144,9 @@ body *:focus, body *:focus-visible {
             const previewRef = host.shadowRoot.getElementById('focus-preview-layer');
             if (previewRef) {
                 state.previewLayer = previewRef;
+                // The old preview children were removed with the old host. Do not
+                // leave references to detached nodes for ensurePreviewElements().
+                state.previewElements = null;
             }
         }
         state.overlayHost = host;
@@ -1295,7 +3155,7 @@ body *:focus, body *:focus-visible {
         if (!state.overlay)
             return;
         // Only show the runtime label in debug mode.
-        /* c8 ignore next */ // dead under tsx (isDebugActive() returns true); production bundles fold this to a literal early return
+        /* c8 ignore next */ // production bundles fold the build-time DEBUG gate to a literal early return
         if (!isDebugActive()) {
             state.overlay.removeAttribute(runtimeAttr);
             return;
@@ -1315,7 +3175,7 @@ body *:focus, body *:focus-visible {
         const hud = shadow.getElementById(debugHudId);
         if (!hud)
             return;
-        /* c8 ignore next */ // dead under tsx (isDebugActive() returns true); production bundles fold this to a literal early return
+        /* c8 ignore next */ // production bundles fold the build-time DEBUG gate to a literal early return
         if (!isDebugActive()) {
             hud.style.display = 'none';
             return;
@@ -1323,38 +3183,64 @@ body *:focus, body *:focus-visible {
         const runtime = state.runtime ? formatRuntimeLabel(state.runtime) : 'unknown';
         const suppressed = state.overlaySuppressed ? 'suppressed' : 'active';
         hud.textContent = `SpatialNav · ${runtime} · ${suppressed}`;
-        const safe = Math.max(0, state.config?.safeAreaMargin ?? 0);
+        const safe = safeAreaMargin(state.config);
         hud.style.left = safe + 8 + 'px';
         hud.style.top = safe + 8 + 'px';
         hud.style.display = 'block';
     }
+    function safeAttrString(element, name) {
+        // getAttribute is attacker-overridable per element (R17-09): a throwing or
+        // non-string return degrades to absent rather than breaking .slice/.trim.
+        try {
+            const v = element.getAttribute(name);
+            return typeof v === 'string' ? v : null;
+        }
+        catch {
+            return null;
+        }
+    }
     function getElementLabelText(element) {
-        const ariaLabel = element.getAttribute('aria-label')?.trim();
+        // Every attribute source is capped BEFORE use, not just after: this debug
+        // path still runs on low-power hardware, and multi-megabyte attribute
+        // strings are attacker-controlled input.
+        const ATTR_TEXT_MAX = 256;
+        const ariaLabel = safeAttrString(element, 'aria-label')?.slice(0, ATTR_TEXT_MAX).trim();
         if (ariaLabel)
             return ariaLabel;
-        const ariaLabelledBy = element.getAttribute('aria-labelledby')?.trim();
+        const ariaLabelledBy = safeAttrString(element, 'aria-labelledby')?.slice(0, 512).trim();
         if (ariaLabelledBy) {
-            const ids = ariaLabelledBy.split(/\s+/).filter(Boolean);
+            const ids = ariaLabelledBy.split(/\s+/).filter(Boolean).slice(0, 8);
             for (const id of ids) {
                 const labelEl = document.getElementById(id);
-                const text = labelEl?.textContent?.trim();
+                // Bounded extraction even though this path is debug-gated: debug
+                // builds run on the same low-power hardware, and full textContent
+                // materialization turned every focus move into a multi-megabyte
+                // copy when labels pointed at a huge container.
+                if (!labelEl)
+                    continue;
+                const text = getBoundedTextContent(labelEl, 256, 64).trim();
                 if (text)
                     return text;
             }
         }
-        const title = element.getAttribute('title')?.trim();
+        const title = safeAttrString(element, 'title')?.slice(0, ATTR_TEXT_MAX).trim();
         if (title)
             return title;
-        const alt = element.getAttribute('alt')?.trim();
+        const alt = safeAttrString(element, 'alt')?.slice(0, ATTR_TEXT_MAX).trim();
         if (alt)
             return alt;
-        const text = element.textContent?.replace(/\s+/g, ' ').trim();
+        const text = getBoundedTextContent(element, 256, 64).replace(/\s+/g, ' ').trim();
         if (text)
             return text;
-        const role = element.getAttribute('role')?.trim();
+        const role = safeAttrString(element, 'role')?.slice(0, 64).trim();
         if (role)
             return role;
-        return element.tagName.toLowerCase();
+        try {
+            return typeof element.tagName === 'string' ? element.tagName.toLowerCase() : '';
+        }
+        catch {
+            return '';
+        }
     }
     function truncateLabel(text, maxChars) {
         if (!text)
@@ -1371,7 +3257,7 @@ body *:focus, body *:focus-visible {
         const label = shadow.getElementById(overlayLabelId);
         if (!label)
             return;
-        /* c8 ignore next */ // dead under tsx (isDebugActive() returns true); production bundles fold this to a literal early return
+        /* c8 ignore next */ // production bundles fold the build-time DEBUG gate to a literal early return
         if (!isDebugActive()) {
             label.classList.remove('visible');
             return;
@@ -1396,7 +3282,7 @@ body *:focus, body *:focus-visible {
         }
         // Position inside the overlay, with a small inset. Clamp to viewport.
         const inset = 6;
-        const safe = Math.max(0, state.config?.safeAreaMargin ?? 0);
+        const safe = safeAreaMargin(state.config);
         const maxLeft = Math.max(0, (window?.innerWidth ?? 0) - safe - 1);
         const maxTop = Math.max(0, (window?.innerHeight ?? 0) - safe - 1);
         const left = Math.min(Math.max(safe, overlayRect.left + inset), maxLeft);
@@ -1437,9 +3323,9 @@ body *:focus, body *:focus-visible {
             const hex = color.slice(1);
             if (hex.length === 3) {
                 return {
-                    r: clampByte(parseInt(hex[0] + hex[0], 16), fallback.r),
-                    g: clampByte(parseInt(hex[1] + hex[1], 16), fallback.g),
-                    b: clampByte(parseInt(hex[2] + hex[2], 16), fallback.b),
+                    r: clampByte(parseInt(hex.slice(0, 1) + hex.slice(0, 1), 16), fallback.r),
+                    g: clampByte(parseInt(hex.slice(1, 2) + hex.slice(1, 2), 16), fallback.g),
+                    b: clampByte(parseInt(hex.slice(2, 3) + hex.slice(2, 3), 16), fallback.b),
                 };
             }
             else if (hex.length === 6) {
@@ -1454,18 +3340,18 @@ body *:focus, body *:focus-visible {
         const rgbMatch = color.match(/^\s*rgba?\s*\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/);
         if (rgbMatch) {
             return {
-                r: clampByte(parseInt(rgbMatch[1], 10), fallback.r),
-                g: clampByte(parseInt(rgbMatch[2], 10), fallback.g),
-                b: clampByte(parseInt(rgbMatch[3], 10), fallback.b),
+                r: clampByte(parseInt(rgbMatch[1] ?? '', 10), fallback.r),
+                g: clampByte(parseInt(rgbMatch[2] ?? '', 10), fallback.g),
+                b: clampByte(parseInt(rgbMatch[3] ?? '', 10), fallback.b),
             };
         }
         // "r, g, b" comma-separated triple — the historical `disabledColor` format.
         const tripleMatch = color.match(/^\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*$/);
         if (tripleMatch) {
             return {
-                r: clampByte(parseInt(tripleMatch[1], 10), fallback.r),
-                g: clampByte(parseInt(tripleMatch[2], 10), fallback.g),
-                b: clampByte(parseInt(tripleMatch[3], 10), fallback.b),
+                r: clampByte(parseInt(tripleMatch[1] ?? '', 10), fallback.r),
+                g: clampByte(parseInt(tripleMatch[2] ?? '', 10), fallback.g),
+                b: clampByte(parseInt(tripleMatch[3] ?? '', 10), fallback.b),
             };
         }
         return fallback;
@@ -1492,9 +3378,9 @@ body *:focus, body *:focus-visible {
             }
         }
         const colorBase = `${rgb.r}, ${rgb.g}, ${rgb.b}`;
-        const overlayZIndex = config.overlayZIndex || 2147483646;
-        const previewZIndex = overlayZIndex - 1;
-        const arrowScale = config.arrowScale || 1.0;
+        const zIndex = overlayZIndex(config);
+        const previewZIndex = zIndex - 1;
+        const arrowScale = clampConfigNumber(config.arrowScale, 0.1, 4, 1.0);
         const arrowWidth = Math.round(8 * arrowScale);
         const arrowLength = Math.round(12 * arrowScale);
         // Parse `disabledColor` through the same validator as `color` so attacker-
@@ -1508,10 +3394,10 @@ body *:focus, body *:focus-visible {
             `  --sn-disabled-rgb: ${disabledColor};`,
             `  --arrow-width: ${arrowWidth}px;`,
             `  --arrow-length: ${arrowLength}px;`,
-            `  --sn-scrim-alpha: ${config.overlayScrimOpacity};`,
-            `  --sn-glow-alpha: ${config.overlayGlowOpacity};`,
-            `  --sn-glow-blur: ${config.overlayGlowBlur}px;`,
-            `  --sn-inner-glow-alpha: ${config.overlayInnerGlowOpacity};`,
+            `  --sn-scrim-alpha: ${clampConfigNumber(config.overlayScrimOpacity, 0, 1, 0.06)};`,
+            `  --sn-glow-alpha: ${clampConfigNumber(config.overlayGlowOpacity, 0, 1, 0.35)};`,
+            `  --sn-glow-blur: ${clampConfigNumber(config.overlayGlowBlur, 0, 64, 14)}px;`,
+            `  --sn-inner-glow-alpha: ${clampConfigNumber(config.overlayInnerGlowOpacity, 0, 1, 0.16)};`,
             '  --sn-label-bg: rgba(0, 0, 0, 0.62);',
             '  --sn-label-fg: rgba(255, 255, 255, 0.92);',
             '  --sn-label-muted: rgba(255, 255, 255, 0.72);',
@@ -1539,19 +3425,19 @@ body *:focus, body *:focus-visible {
             // Opacity + transform stay transitioned so fade-in / fade-out
             // and the show-scale pop-in remain smooth.
             '  transition: opacity 0.12s ease-out, transform 0.12s ease-out;',
-            `  outline: ${config.outlineWidth}px solid rgb(var(--sn-focus-rgb));`,
-            `  outline-offset: ${config.outlineOffset}px;`,
+            `  outline: ${outlineWidth(config)}px solid rgb(var(--sn-focus-rgb));`,
+            `  outline-offset: ${outlineOffset(config)}px;`,
             `  background-color: rgba(var(--sn-focus-rgb), var(--sn-scrim-alpha));`,
             `  box-shadow: 0 0 var(--sn-glow-blur) rgba(var(--sn-focus-rgb), var(--sn-glow-alpha)), inset 0 0 0 1px rgba(var(--sn-focus-rgb), var(--sn-inner-glow-alpha));`,
             '  border-radius: 8px;',
             '  box-sizing: border-box;',
-            `  z-index: ${overlayZIndex};`,
+            `  z-index: ${zIndex};`,
             '  opacity: 0;',
             '}',
             `#${overlayLabelId} {`,
             '  position: fixed;',
             '  pointer-events: none;',
-            `  z-index: ${overlayZIndex + 2};`,
+            `  z-index: ${zIndex + 2};`,
             '  padding: 4px 8px;',
             '  border-radius: 999px;',
             '  background: var(--sn-label-bg);',
@@ -1591,7 +3477,7 @@ body *:focus, body *:focus-visible {
             '  position: fixed;',
             '  pointer-events: none;',
             '  display: none;',
-            `  z-index: ${overlayZIndex + 3};`,
+            `  z-index: ${zIndex + 3};`,
             '  left: 8px;',
             '  top: 8px;',
             '  padding: 4px 8px;',
@@ -1650,9 +3536,9 @@ body *:focus, body *:focus-visible {
             '  100% { opacity: 0; transform: translate3d(0, 0, 0) scale(1.08); }',
             '}',
             '@keyframes focusPulse {',
-            '  0% { box-shadow: 0 0 0 0 rgba(var(--focus-color, 255, 193, 7), 0.6); }',
-            '  70% { box-shadow: 0 0 0 12px rgba(var(--focus-color, 255, 193, 7), 0); }',
-            '  100% { box-shadow: 0 0 0 0 rgba(var(--focus-color, 255, 193, 7), 0); }',
+            '  0% { box-shadow: 0 0 0 0 rgba(var(--sn-focus-rgb, 21, 101, 192), 0.6); }',
+            '  70% { box-shadow: 0 0 0 12px rgba(var(--sn-focus-rgb, 21, 101, 192), 0); }',
+            '  100% { box-shadow: 0 0 0 0 rgba(var(--sn-focus-rgb, 21, 101, 192), 0); }',
             '}',
             `#${focusOverlayId}.pulse {`,
             '  animation: focusPulse 0.6s ease-out;',
@@ -1734,21 +3620,54 @@ body *:focus, body *:focus-visible {
                 : []),
         ].join('\n');
     }
+    const MAX_OFFSCREEN_PX = 100000;
+    function isFiniteRect(rect) {
+        return (Number.isFinite(rect.left) &&
+            Number.isFinite(rect.top) &&
+            Number.isFinite(rect.right) &&
+            Number.isFinite(rect.bottom) &&
+            Number.isFinite(rect.width) &&
+            Number.isFinite(rect.height));
+    }
+    /**
+     * Convert a visual rect into bounded viewport-space overlay geometry.
+     *
+     * The edge-flush clamp policy is shared by the initial `showOverlay` write and
+     * ResizeObserver follow-up writes. Keeping it in one place is security-relevant:
+     * the observer path previously bypassed the non-finite/off-screen caps and could
+     * write page-scale geometry (including NaN/Infinity in hostile mock/layout edge
+     * cases) directly into compositor-controlled CSS.
+     */
+    function computeOverlayRenderBox(rect, config) {
+        if (!isFiniteRect(rect))
+            return null;
+        const width = outlineWidth(config);
+        const offset = outlineOffset(config);
+        const outlineExtent = width + offset;
+        const clampedLeft = Math.max(-outlineExtent, rect.left);
+        const clampedTop = Math.max(-outlineExtent, rect.top);
+        const clampedRight = Math.min(window.innerWidth + outlineExtent, rect.right);
+        const clampedBottom = Math.min(window.innerHeight + outlineExtent, rect.bottom);
+        const fullyOffViewport = clampedRight <= clampedLeft || clampedBottom <= clampedTop;
+        const clampOffscreen = (value) => Math.min(Math.max(value, -MAX_OFFSCREEN_PX), MAX_OFFSCREEN_PX);
+        return {
+            left: fullyOffViewport ? clampOffscreen(rect.left) : clampedLeft,
+            top: fullyOffViewport ? clampOffscreen(rect.top) : clampedTop,
+            width: fullyOffViewport
+                ? Math.min(Math.max(rect.width, 1), MAX_OFFSCREEN_PX)
+                : clampedRight - clampedLeft,
+            height: fullyOffViewport
+                ? Math.min(Math.max(rect.height, 1), MAX_OFFSCREEN_PX)
+                : clampedBottom - clampedTop,
+            fullyOffViewport,
+        };
+    }
     /**
      * Position and show the focus overlay on an element.
      * If element is null, hides the overlay.
      */
     function showOverlay(element, state, pulse = false) {
         if (!state.overlay || !element) {
-            // [diag] log.info survives the debug bundle. Switch the plugin
-            // asset bundle to spatial_navigation.debug.js to capture these
-            // via adb logcat | grep SpatialNav while debugging the
-            // "ring vanishes mid-scroll" bug.
-            log$f.info('showOverlay(null) — clearing visible class', {
-                hasOverlay: !!state.overlay,
-                hasElement: !!element,
-                overlaySuppressed: state.overlaySuppressed,
-            });
             if (state.overlay) {
                 state.overlay.classList.remove('visible');
             }
@@ -1763,85 +3682,29 @@ body *:focus, body *:focus-visible {
         // Get the visual bounds using our consolidated logic
         const rect = calculateVisualRect(element);
         const overlay = state.overlay;
-        // [diag] Snapshot of the inputs to the position-write inlined in
-        // the message string — Gecko's console pipe stringifies the data
-        // object as `[object Object]`, hiding the values when read via
-        // adb logcat. The inline form survives the pipe.
-        const tag = element.tagName.toLowerCase() + (element.id ? '#' + element.id : '');
-        log$f.info(`showOverlay(target=${tag}) rect=[L=${rect.left.toFixed(1)} T=${rect.top.toFixed(1)} R=${rect.right.toFixed(1)} B=${rect.bottom.toFixed(1)}] W×H=${rect.width.toFixed(1)}×${rect.height.toFixed(1)} VP=${window.innerWidth}×${window.innerHeight} scrollY=${window.scrollY} prev=(${overlay.style.left || '?'},${overlay.style.top || '?'}) wasVisible=${overlay.classList.contains('visible')} wasSnap=${overlay.classList.contains('snap')}`);
         // Match element's border-radius
         const computed = window.getComputedStyle(element);
         const borderRadius = computed.borderRadius || '4px';
         const effectiveRadius = borderRadius !== '0px' ? borderRadius : '8px';
         const config = state.config;
-        const outlineOffset = config.outlineOffset || 3;
-        const outlineWidth = config.outlineWidth || 3;
-        // The overlay used to inset by `outlineWidth + outlineOffset + 2 +
-        // safeAreaMargin`, which produced visibly-short rings around content
-        // touching the viewport edge — a hero image flush against the left
-        // side rendered with a 20px gap on its left, looking like the
-        // outline was cropped mid-stroke. The new policy: clamp ONLY to
-        // keep the outline stroke itself visible (outlineWidth + outlineOffset
-        // pixels can extend outside the viewport before the stroke vanishes).
-        // `safeAreaMargin` is intentionally NOT applied to the ring — it
-        // remains a floating-UI inset for chevrons / labels only. Edge-flush
-        // content now renders edge-flush rings, matching user perception.
-        const outlineExtent = outlineWidth + outlineOffset;
-        log$f.debug(`overlay positioned on ${element.tagName.toLowerCase()}${element.id ? '#' + element.id : ''}`, {
+        const renderBox = computeOverlayRenderBox(rect, config);
+        if (!renderBox) {
+            log$f.warn('showOverlay: non-finite visual rect — hiding overlay');
+            overlay.classList.remove('visible');
+            updateDebugHud(state);
+            return;
+        }
+        const { left: renderLeft, top: renderTop, width: renderWidth, height: renderHeight, fullyOffViewport, } = renderBox;
+        debugLog(log$f, 
+        // id sliced before interpolation (R13-03): the template string is
+        // constructed per positioning pass in the shipped debug bundle
+        // before the level check — a multi-megabyte id would copy per call.
+        `overlay positioned on ${safeTagWithId(element)}`, {
             L: rect.left.toFixed(1),
             T: rect.top.toFixed(1),
             W: rect.width.toFixed(1),
             H: rect.height.toFixed(1),
         });
-        // Clamp only enough to keep the outline visible. CSS `outline` paints
-        // outside the box, so the stroke can extend up to `outlineExtent` px
-        // past the viewport edge and still partially render. Clamping the
-        // box position by `-outlineExtent` keeps a sliver visible at the
-        // hard edge case without insetting away from edge-flush content.
-        const clampedLeft = Math.max(-outlineExtent, rect.left);
-        const clampedTop = Math.max(-outlineExtent, rect.top);
-        const clampedRight = Math.min(window.innerWidth + outlineExtent, rect.right);
-        const clampedBottom = Math.min(window.innerHeight + outlineExtent, rect.bottom);
-        // If the clamped box has non-positive dimensions, the focused
-        // element is fully outside the viewport (mid-scroll into an
-        // off-screen navigation target, or page scrolled past the focused
-        // element while focus stayed put).
-        //
-        // Earlier patches tried to handle this by either letting the
-        // negative dimensions produce a CSS 0×0 box (invisible) or
-        // explicitly removing the `visible` class. Both produced the
-        // user-reported "focus ring vanishes after viewport shift" bug
-        // because the ring abruptly disappeared mid-scroll.
-        //
-        // The correct behaviour is to keep the overlay rendered at the
-        // element's REAL viewport-space coordinates (which may be off-
-        // screen) so the browser clips it naturally. As the page scrolls,
-        // the overlay tracks the element off-screen and back on the same
-        // motion path — the user perceives a single smooth slide instead
-        // of a vanish/reappear.
-        const fullyOffViewport = clampedRight <= clampedLeft || clampedBottom <= clampedTop;
-        const renderLeft = fullyOffViewport ? rect.left : clampedLeft;
-        const renderTop = fullyOffViewport ? rect.top : clampedTop;
-        const renderWidth = fullyOffViewport ? Math.max(rect.width, 1) : clampedRight - clampedLeft;
-        const renderHeight = fullyOffViewport ? Math.max(rect.height, 1) : clampedBottom - clampedTop;
-        if (fullyOffViewport) {
-            // [diag] Path matters: fully-off-viewport elements used to be
-            // hidden which produced the user-reported vanish. We now render
-            // at raw rect coords and let the browser clip.
-            log$f.info('showOverlay: fully-off-viewport — render at raw rect (browser clips)', {
-                renderLeft: renderLeft.toFixed(1),
-                renderTop: renderTop.toFixed(1),
-                renderWidth: renderWidth.toFixed(1),
-                renderHeight: renderHeight.toFixed(1),
-                direction: rect.top > window.innerHeight
-                    ? 'below'
-                    : rect.bottom < 0
-                        ? 'above'
-                        : rect.left > window.innerWidth
-                            ? 'right'
-                            : 'left',
-            });
-        }
         // Big position jumps (cross-viewport navigation, e.g. user pressed
         // Down on the last visible focusable and we navigated to an
         // off-screen target via pass-2 scoring) should NOT animate the
@@ -1866,12 +3729,6 @@ body *:focus, body *:focus-visible {
             Math.abs(renderLeft - prevLeft) > SNAP_THRESHOLD_PX ||
             Math.abs(renderTop - prevTop) > SNAP_THRESHOLD_PX;
         if (jumped) {
-            const reason = overlayWasHidden
-                ? 'wasHidden'
-                : fullyOffViewport
-                    ? 'fullyOffViewport'
-                    : `delta>${SNAP_THRESHOLD_PX}px`;
-            log$f.info(`showOverlay: snap applied (reason=${reason}, dL=${Math.abs(renderLeft - prevLeft).toFixed(1)}, dT=${Math.abs(renderTop - prevTop).toFixed(1)})`);
             overlay.classList.add('snap');
             // Re-enable the transition on the next frame after the new
             // position has been committed. Using TWO rAF ticks ensures the
@@ -1890,22 +3747,14 @@ body *:focus, body *:focus-visible {
         overlay.style.width = renderWidth + 'px';
         overlay.style.height = renderHeight + 'px';
         overlay.style.borderRadius = effectiveRadius;
+        updateRuntimeLabel(state);
         updateDebugHud(state);
         updateFocusLabel(state, element, {
             left: renderLeft,
             top: renderTop,
             width: renderWidth});
-        // Remove native focus outline
-        try {
-            element.style.setProperty('outline', 'none', 'important');
-            element.style.setProperty('box-shadow', 'none', 'important');
-        }
-        catch {
-            // ignore
-        }
-        // The `.pulse` keyframe animation hardcodes the legacy amber
-        // `rgba(255, 193, 7, …)` fallback and clashes with the
-        // Material-Blue-800 default — gated on `enableFocusPulse` so hosts
+        // The `.pulse` keyframe animation uses the configured focus color.
+        // It is gated on `enableFocusPulse` so hosts
         // that customise their ring colour can opt back in.
         if (pulse && state.config.enableFocusPulse) {
             overlay.classList.remove('pulse');
@@ -1919,23 +3768,26 @@ body *:focus, body *:focus-visible {
         }
         if (typeof ResizeObserver !== 'undefined') {
             const ro = new ResizeObserver(() => {
+                if (!isCurrentInstall(state.handlerId)) {
+                    ro.disconnect();
+                    if (state.activeResizeObserver === ro)
+                        state.activeResizeObserver = null;
+                    return;
+                }
                 const currentActive = state.lastFocusedElement;
                 if (currentActive === element) {
-                    // FIX: Use calculateVisualRect here too to maintain the logo/image expansion
+                    // FIX: Use calculateVisualRect here too to maintain the logo/image expansion.
+                    // Apply the exact same finite/off-screen clamp as the main
+                    // positioning path; ResizeObserver callbacks must not become a
+                    // bypass for unbounded compositor geometry.
                     const newRect = calculateVisualRect(element);
-                    // Use the same edge-flush clamp policy as the main path
-                    // (see comment in `showOverlay` above for rationale).
-                    const outlineOffset = state.config.outlineOffset || 3;
-                    const outlineWidth = state.config.outlineWidth || 3;
-                    const outlineExtent = outlineWidth + outlineOffset;
-                    const left = Math.max(-outlineExtent, newRect.left);
-                    const top = Math.max(-outlineExtent, newRect.top);
-                    const right = Math.min(window.innerWidth + outlineExtent, newRect.right);
-                    const bottom = Math.min(window.innerHeight + outlineExtent, newRect.bottom);
-                    overlay.style.left = left + 'px';
-                    overlay.style.top = top + 'px';
-                    overlay.style.width = right - left + 'px';
-                    overlay.style.height = bottom - top + 'px';
+                    const renderBox = computeOverlayRenderBox(newRect, state.config);
+                    if (!renderBox)
+                        return;
+                    overlay.style.left = renderBox.left + 'px';
+                    overlay.style.top = renderBox.top + 'px';
+                    overlay.style.width = renderBox.width + 'px';
+                    overlay.style.height = renderBox.height + 'px';
                 }
             });
             ro.observe(element);
@@ -1946,14 +3798,6 @@ body *:focus, body *:focus-visible {
      * Hide the focus overlay.
      */
     function hideOverlay(state) {
-        // [diag] Every code path that removes the `visible` class lands here
-        // OR in `showOverlay(null)`. If you're chasing a "ring vanishes"
-        // bug, the call site appears just above this line in the stack.
-        log$f.info('hideOverlay() — removing visible class', {
-            wasVisible: state.overlay?.classList.contains('visible'),
-            overlaySuppressed: state.overlaySuppressed,
-            stack: new Error('hideOverlay call site').stack?.split('\n').slice(1, 4).join(' | '),
-        });
         if (state.overlay) {
             state.overlay.classList.remove('visible');
         }
@@ -2125,9 +3969,25 @@ body *:focus, body *:focus-visible {
         // that case so the user has a hint of the scroll affordance.
         // Horizontal directions stay strict (no horizontal scroll-on-boundary).
         const scrollOnBoundary = state.config.boundaryScrollBehavior === 'scroll';
+        // Reuse/populate the same precomputed directional cache consumed by
+        // movement. The preview inherently needs all four directions; without
+        // sharing that work, every keypress scored the page once for chevrons
+        // and then scored it again for the actual move.
+        const usePrecomputeCache = state.config.precomputeCandidates !== false;
+        const cacheTimeout = state.config.precomputeCacheTimeout ?? 500;
+        const cacheNow = intrinsicNow();
+        const cacheAge = cacheNow === null ? Infinity : cacheNow - (state.precomputedTimestamp || 0);
+        const cacheValid = usePrecomputeCache &&
+            state.precomputedForIndex === currentIndex &&
+            !state.dirty &&
+            cacheAge < cacheTimeout &&
+            state.precomputedTargets;
+        const rawCandidates = {};
         previewDirectionKeys.forEach(function (direction) {
             const dir = directionByName[direction];
-            const candidate = findDirectionalCandidate(currentIndex, dir, state);
+            const cached = cacheValid ? state.precomputedTargets[direction] : undefined;
+            const candidate = cached !== undefined ? cached : findDirectionalCandidate(currentIndex, dir, state);
+            rawCandidates[direction] = candidate;
             // Drop pass-(-1) (wrap-around) — surprising teleport across
             // the page, never represent as a chevron.
             if (candidate && candidate.passIndex === -1) {
@@ -2155,6 +4015,14 @@ body *:focus, body *:focus-visible {
             }
             result[direction] = candidate;
         });
+        if (usePrecomputeCache && !cacheValid) {
+            state.precomputedTargets = { ...rawCandidates };
+            state.precomputedForIndex = currentIndex;
+            state.precomputedTimestamp = intrinsicNow() ?? 0;
+            // Do not clear `state.dirty` here: recomputing a cache from the current
+            // (possibly stale) focusable list does not constitute a fresh DOM scan.
+            // Only refreshFocusables may consume the scan-dirty signal.
+        }
         state.nextTargets = result;
         return result;
     }
@@ -2304,17 +4172,76 @@ body *:focus, body *:focus-visible {
             this.parent = null;
             /** Child groups */
             this.children = new Map();
+            /**
+             * Element-keyed membership index mirroring `members`. The array keeps
+             * document order for enterMode/tie-break semantics; this set makes the
+             * duplicate guard O(1). Without it the includes() scan was O(members) per
+             * add — quadratic per scan for one large group (the same class as the
+             * round-5 IntersectionObserver fix), and it could never even fire for
+             * scan-built groups because entries are fresh objects every scan.
+             */
+            this.memberElements = new Set();
             this.id = id;
             this.element = element;
             this.members = [];
+            const boundary = options.boundary === 'exit' ||
+                options.boundary === 'contain' ||
+                options.boundary === 'wrap' ||
+                options.boundary === 'stop'
+                ? options.boundary
+                : 'exit';
+            const enterMode = options.enterMode === 'default' || options.enterMode === 'last' || options.enterMode === 'first'
+                ? options.enterMode
+                : 'default';
+            const priority = typeof options.priority === 'number' && Number.isFinite(options.priority)
+                ? Math.max(-1e3, Math.min(1000, options.priority))
+                : 0;
             this.options = {
-                boundary: options.boundary || 'exit',
-                rememberLast: options.rememberLast !== false,
-                enterMode: options.enterMode || 'default',
-                priority: options.priority ?? 0,
-                inheritOptions: options.inheritOptions !== false,
                 ...options,
+                boundary,
+                rememberLast: options.rememberLast !== false,
+                enterMode,
+                priority,
+                inheritOptions: options.inheritOptions !== false,
             };
+            const specified = Object.create(null);
+            for (const key of Object.keys(options)) {
+                const raw = options[key];
+                if (raw === undefined)
+                    continue;
+                // Invalid standard values fall back to local defaults but must not
+                // masquerade as explicit local choices that block inheritance.
+                if (key === 'boundary') {
+                    if (raw === 'exit' || raw === 'contain' || raw === 'wrap' || raw === 'stop') {
+                        specified.boundary = boundary;
+                    }
+                    continue;
+                }
+                if (key === 'enterMode') {
+                    if (raw === 'default' || raw === 'last' || raw === 'first') {
+                        specified.enterMode = enterMode;
+                    }
+                    continue;
+                }
+                if (key === 'rememberLast') {
+                    if (typeof raw === 'boolean')
+                        specified.rememberLast = raw;
+                    continue;
+                }
+                if (key === 'priority') {
+                    if (typeof raw === 'number' && Number.isFinite(raw))
+                        specified.priority = priority;
+                    continue;
+                }
+                if (key === 'inheritOptions') {
+                    if (typeof raw === 'boolean')
+                        specified.inheritOptions = raw;
+                    continue;
+                }
+                // Free-form extras have no schema; copy them verbatim for inheritance.
+                specified[key] = raw;
+            }
+            this.specifiedOptions = specified;
             this.lastFocused = null;
             this._depth = GroupPath.depth(id);
         }
@@ -2343,18 +4270,58 @@ body *:focus, body *:focus-visible {
             if (!this.options.inheritOptions || !this.parent) {
                 return this.options;
             }
-            const parentOptions = this.parent.getEffectiveOptions();
-            return {
-                ...parentOptions,
-                ...this.options,
-                // Don't inherit ID-specific options
-                priority: this.options.priority,
-            };
+            // Iterative root→leaf merge with a cycle guard. The recursive form can
+            // overflow/loop forever if a consumer manually wires a bad parent chain.
+            const chain = [];
+            const seen = new Set([this]);
+            let current = this.parent;
+            let cycleDetected = false;
+            while (current) {
+                if (seen.has(current)) {
+                    cycleDetected = true;
+                    break;
+                }
+                seen.add(current);
+                chain.unshift(current);
+                if (!current.options.inheritOptions)
+                    break;
+                current = current.parent;
+            }
+            if (cycleDetected) {
+                return this.options; // fail closed to local options
+            }
+            const merged = Object.create(null);
+            Object.assign(merged, {
+                boundary: 'exit',
+                rememberLast: true,
+                enterMode: 'default',
+                priority: 0,
+                inheritOptions: true,
+            });
+            // Parent values fill gaps; nearer groups override farther ancestors;
+            // explicit local options override everything inherited. Using sparse
+            // specified-options is essential because `options` contains constructor
+            // defaults for every standard key.
+            for (const ancestor of chain) {
+                Object.assign(merged, ancestor.specifiedOptions);
+            }
+            Object.assign(merged, this.specifiedOptions);
+            // Identity/scoping options are never inherited.
+            merged.priority = this.options.priority;
+            merged.inheritOptions = this.options.inheritOptions;
+            return merged;
         }
         /**
          * Set the parent group reference.
          */
         setParent(parent) {
+            // Parents must be strictly shallower. Besides being the hierarchy
+            // invariant, this prevents cycles in consumers that manually wire groups.
+            if (parent === this || parent.depth >= this.depth)
+                return;
+            if (this.parent === parent)
+                return;
+            this.removeFromParent();
             this.parent = parent;
             parent.children.set(this.id, this);
         }
@@ -2368,8 +4335,46 @@ body *:focus, body *:focus-visible {
             }
         }
         addMember(entry) {
-            if (!this.members.includes(entry)) {
-                this.members.push(entry);
+            if (!this.memberElements.has(entry.element)) {
+                // Members represent document/composed-tree order because enterMode=first
+                // and deterministic tie-breaks depend on scan order. Incremental
+                // insertion used to append late-arriving elements even when they were
+                // earlier in the document.
+                let insertAt = this.members.length;
+                let orderedAppend = false;
+                const lastMember = this.members[this.members.length - 1];
+                if (lastMember) {
+                    try {
+                        // Full scans visit members in document/composed-tree order.
+                        // DOCUMENT_POSITION_PRECEDING (2) means the existing last
+                        // member precedes the new entry, so the common path is O(1)
+                        // rather than quadratic for large groups.
+                        orderedAppend = (entry.element.compareDocumentPosition(lastMember.element) & 2) !== 0;
+                    }
+                    catch {
+                        orderedAppend = false;
+                    }
+                }
+                if (!orderedAppend) {
+                    for (let i = 0; i < this.members.length; i++) {
+                        const existing = this.members[i];
+                        if (!existing)
+                            continue;
+                        try {
+                            // DOCUMENT_POSITION_FOLLOWING (4) means `existing` follows
+                            // `entry.element`, so the new entry belongs before it.
+                            if ((entry.element.compareDocumentPosition(existing.element) & 4) !== 0) {
+                                insertAt = i;
+                                break;
+                            }
+                        }
+                        catch {
+                            // Detached/cross-document mock nodes fall back to append order.
+                        }
+                    }
+                }
+                this.members.splice(insertAt, 0, entry);
+                this.memberElements.add(entry.element);
                 entry.groupId = this.id;
             }
         }
@@ -2378,19 +4383,32 @@ body *:focus, body *:focus-visible {
             if (index > -1) {
                 this.members.splice(index, 1);
             }
+            this.memberElements.delete(entry.element);
+            if (this.lastFocused === entry) {
+                // A member removed because it became hidden/ineligible must not
+                // remain the enterMode=last target merely because it is still
+                // connected to the document.
+                this.lastFocused = null;
+            }
             if (entry.groupId === this.id) {
                 entry.groupId = null;
             }
         }
         updateLastFocused(entry) {
             if (this.members.includes(entry)) {
-                this.lastFocused = entry;
+                // rememberLast=false means this group deliberately has no memory:
+                // enterMode=last falls back to the first member on the next entry.
+                if (this.getEffectiveOptions().rememberLast) {
+                    this.lastFocused = entry;
+                }
                 // Also update ancestors' lastFocused if they don't have their own
                 let ancestor = this.parent;
-                while (ancestor) {
-                    if (!ancestor.lastFocused || !document.body.contains(ancestor.lastFocused.element)) {
+                const seenAncestors = new Set();
+                while (ancestor && !seenAncestors.has(ancestor)) {
+                    seenAncestors.add(ancestor);
+                    if (!ancestor.lastFocused || !safeIsConnected(ancestor.lastFocused.element)) {
                         // Find the member in ancestor that contains this entry
-                        const memberInAncestor = ancestor.members.find((m) => m.element.contains(entry.element) || m.element === entry.element);
+                        const memberInAncestor = ancestor.members.find((m) => containsShadowAware(m.element, entry.element));
                         if (memberInAncestor) {
                             ancestor.lastFocused = memberInAncestor;
                         }
@@ -2402,8 +4420,9 @@ body *:focus, body *:focus-visible {
         getPreferredEntry() {
             const effectiveOptions = this.getEffectiveOptions();
             if (effectiveOptions.enterMode === 'last' &&
+                effectiveOptions.rememberLast &&
                 this.lastFocused &&
-                document.body.contains(this.lastFocused.element)) {
+                safeIsConnected(this.lastFocused.element)) {
                 return this.lastFocused;
             }
             if (effectiveOptions.enterMode === 'first' || effectiveOptions.enterMode === 'default') {
@@ -2416,9 +4435,15 @@ body *:focus, body *:focus-visible {
          */
         getAllDescendants() {
             const result = [];
-            for (const child of this.children.values()) {
+            const seen = new Set();
+            const pending = [...this.children.values()];
+            while (pending.length > 0) {
+                const child = pending.pop();
+                if (seen.has(child))
+                    continue;
+                seen.add(child);
                 result.push(child);
-                result.push(...child.getAllDescendants());
+                pending.push(...child.children.values());
             }
             return result;
         }
@@ -2427,8 +4452,8 @@ body *:focus, body *:focus-visible {
          */
         getAllMembers() {
             const result = [...this.members];
-            for (const child of this.children.values()) {
-                result.push(...child.getAllMembers());
+            for (const descendant of this.getAllDescendants()) {
+                result.push(...descendant.members);
             }
             return result;
         }
@@ -2444,8 +4469,11 @@ body *:focus, body *:focus-visible {
          * Check if navigation can exit this group in a given direction.
          */
         canExit() {
-            const effectiveOptions = this.getEffectiveOptions();
-            return effectiveOptions.boundary === 'exit' || effectiveOptions.boundary === 'wrap';
+            // A contain/stop declaration anywhere in the ancestor chain is a hard
+            // scoped boundary. Wrap is still exit-compatible because it provides
+            // a recovery path when wrapping is impossible (for example a
+            // one-member group).
+            return findBoundaryScopedGroup(this, ['contain', 'stop']) === null;
         }
         /**
          * Check if navigation should wrap within this group.
@@ -2456,6 +4484,50 @@ body *:focus, body *:focus-visible {
         }
     }
     /**
+     * Find the nearest group in this group's ancestor chain that locally declares
+     * one of the requested boundary modes.
+     *
+     * Boundary modes are DOM-scoping rules, not ordinary inheritable preferences:
+     * when an outer group says `boundary=contain`, descendants must be confined to
+     * the outer group's element even if their nearest child group did not repeat
+     * the option. Looking at the child's *inherited* effective boundary instead
+     * would incorrectly shrink the scope to the child container. Cycle-guarded
+     * because consumers can manually wire pathological hierarchies.
+     */
+    function findBoundaryScopedGroup(group, modes) {
+        const seen = new Set();
+        let current = group;
+        while (current && !seen.has(current)) {
+            seen.add(current);
+            if (modes.includes(current.options.boundary))
+                return current;
+            current = current.parent;
+        }
+        return null;
+    }
+    /**
+     * Build parent-child relationships for a set of focus groups.
+     * Call this after all groups have been created.
+     */
+    function buildGroupHierarchy(groups) {
+        // Sort by depth (shallow first) to ensure parents exist before children
+        const sortedGroups = Object.values(groups).sort((a, b) => a.depth - b.depth);
+        for (const group of sortedGroups) {
+            const parentId = group.parentId;
+            if (parentId && groups[parentId]) {
+                group.setParent(groups[parentId]);
+            }
+        }
+    }
+    function hasControlCharacter(value) {
+        for (let i = 0; i < value.length; i++) {
+            const code = value.charCodeAt(i);
+            if (code <= 0x1f || (code >= 0x7f && code <= 0x9f))
+                return true;
+        }
+        return false;
+    }
+    /**
      * Parse focus group options from data-focus-group attribute.
      * Format: "id;options" or just "id"
      * Options: boundary=contain,remember=true
@@ -2463,13 +4535,29 @@ body *:focus, body *:focus-visible {
     function parseFocusGroupAttribute(attrValue) {
         if (!attrValue)
             return null;
+        // data-* attributes are page-controlled. Bounding total length, depth, and
+        // option count prevents pathological attributes from becoming memory/CPU
+        // amplification on every focusable refresh.
+        const MAX_ATTR_LENGTH = 512;
+        const MAX_ID_LENGTH = 128;
+        const MAX_DEPTH = 8;
+        const MAX_OPTIONS = 8;
+        if (attrValue.length > MAX_ATTR_LENGTH)
+            return null;
         const parts = attrValue.split(';');
-        const id = parts[0].trim();
-        const options = {};
+        const id = parts[0]?.trim() ?? '';
+        if (!id || id.length > MAX_ID_LENGTH)
+            return null;
+        const segments = id.split('.');
+        if (segments.length > MAX_DEPTH ||
+            segments.some((segment) => segment.length === 0 || /\s/.test(segment) || hasControlCharacter(segment))) {
+            return null;
+        }
+        const options = Object.create(null);
         if (parts.length > 1) {
-            parts.slice(1).forEach((part) => {
+            parts.slice(1, MAX_OPTIONS + 1).forEach((part) => {
                 const [key, value] = part.split('=').map((s) => s.trim());
-                if (key && value) {
+                if (key && value && key.length <= 32 && value.length <= 64) {
                     if (value === 'true')
                         options[key] = true;
                     else if (value === 'false')
@@ -2479,795 +4567,62 @@ body *:focus, body *:focus-visible {
                 }
             });
         }
-        // Map attribute keys to internal options
+        // Map attribute keys to internal options, validating enums instead of
+        // casting attacker-controlled strings into the FocusGroupOptions type.
         const mappedOptions = {};
-        if (options.boundary)
+        if (options.boundary === 'exit' ||
+            options.boundary === 'contain' ||
+            options.boundary === 'wrap' ||
+            options.boundary === 'stop') {
             mappedOptions.boundary = options.boundary;
-        if (options.remember !== undefined)
+        }
+        if (typeof options.remember === 'boolean') {
             mappedOptions.rememberLast = options.remember;
-        if (options.enter)
-            mappedOptions.enterMode = options.enter;
+        }
+        if (typeof options.inheritOptions === 'boolean') {
+            mappedOptions.inheritOptions = options.inheritOptions;
+        }
+        const enterOption = options.enter ?? options.enterMode;
+        if (enterOption === 'default' || enterOption === 'last' || enterOption === 'first') {
+            mappedOptions.enterMode = enterOption;
+        }
+        if (typeof options.priority === 'string') {
+            const priority = Number(options.priority);
+            if (Number.isFinite(priority))
+                mappedOptions.priority = priority;
+        }
         return { id, options: mappedOptions };
     }
     /**
      * Find the nearest focus group container for an element.
+     *
+     * Used only for incremental (mutation-observer) insertion: full scans resolve
+     * membership exactly at scan time via depth-aware container tracking in
+     * utils/dom, with no depth limit. The ancestor walk here is capped because a
+     * burst of mutation insertions is unbounded in depth — but only one walk is
+     * ever performed per inserted element, so 256 trivial parent hops is trivial
+     * cost, and real-world component trees rarely exceed ~30 deep. Elements nested
+     * deeper than the cap on mutation-insertion-only paths resolve ungrouped until
+     * the next full scan; accepting that residual is inherent to ANY cap, and the
+     * alternative (an unbounded walk) lets a hostile deep DOM multiply insertion
+     * cost without limit.
      */
     function findFocusGroupContainer(element) {
         let current = element;
-        while (current && current !== document.body) {
+        const MAX_ANCESTORS = 256;
+        for (let depth = 0; current && depth < MAX_ANCESTORS; depth++) {
             if (current.hasAttribute('data-focus-group')) {
                 return current;
             }
-            current = current.parentElement;
+            // body is checked BEFORE the climb stops — a page-level group declared
+            // on body is a legitimate container. Nothing above body participates.
+            // This termination must match the full-scan membership resolver
+            // exactly: one ancestry definition, one bound, everywhere.
+            if (current === document.body)
+                break;
+            current = getShadowAwareParent(current);
         }
         return null;
-    }
-
-    /**
-     * IntersectionObserver helpers for Spatial Navigation.
-     *
-     * Keeps geometry in sync for lazily-loaded elements that enter the viewport.
-     */
-    const log$e = createLogger('Intersection');
-    function supportsIntersectionObserver() {
-        return typeof window !== 'undefined' && typeof window.IntersectionObserver !== 'undefined';
-    }
-    function createObserver(state) {
-        if (!supportsIntersectionObserver()) {
-            log$e.debug('IntersectionObserver unsupported in this environment');
-            return null;
-        }
-        const config = state.config; // Assuming proper config
-        const options = {
-            root: null,
-            rootMargin: config.intersectionRootMargin || '200px',
-            threshold: config.intersectionThreshold || 0,
-        };
-        const observer = new IntersectionObserver((entries) => {
-            entries.forEach((entry) => {
-                const element = entry.target;
-                if (!state.focusableElements) {
-                    return;
-                }
-                const idx = state.focusableElements.indexOf(element);
-                if (idx === -1) {
-                    observer.unobserve(element);
-                    return;
-                }
-                const focusEntry = state.focusables && state.focusables[idx];
-                if (focusEntry) {
-                    updateEntryGeometry(focusEntry, state);
-                }
-            });
-        }, options);
-        return observer;
-    }
-    function syncIntersectionObserver(state) {
-        const config = state.config;
-        if (!config.observeIntersection || !supportsIntersectionObserver()) {
-            detachIntersectionObserver(state);
-            return;
-        }
-        if (!state.intersectionObserver) {
-            state.intersectionObserver = createObserver(state);
-        }
-        else {
-            // If config changed, we might need to recreate, but for now assuming just re-syncing targets
-            state.intersectionObserver.disconnect();
-        }
-        if (!state.intersectionObserver) {
-            return;
-        }
-        if (Array.isArray(state.focusableElements)) {
-            state.focusableElements.forEach((element) => {
-                try {
-                    if (state.intersectionObserver) {
-                        state.intersectionObserver.observe(element);
-                    }
-                }
-                catch {
-                    // Ignore observation failures (detached nodes, etc.).
-                }
-            });
-        }
-    }
-    function observeNewElement(state, element) {
-        if (!state || !element || !state.intersectionObserver) {
-            return;
-        }
-        try {
-            state.intersectionObserver.observe(element);
-        }
-        catch {
-            // ignore
-        }
-    }
-    function unobserveElement(state, element) {
-        if (!state || !element || !state.intersectionObserver) {
-            return;
-        }
-        try {
-            state.intersectionObserver.unobserve(element);
-        }
-        catch {
-            // ignore
-        }
-    }
-    function detachIntersectionObserver(state) {
-        if (state && state.intersectionObserver) {
-            state.intersectionObserver.disconnect();
-            state.intersectionObserver = null;
-        }
-    }
-
-    /**
-     * DOM utilities for Spatial Navigation System
-     *
-     * Handles element discovery, focus management, and element description.
-     * Features Shadow DOM traversal, virtual scroll detection, and accessibility announcer.
-     */
-    const log$d = createLogger('DOM');
-    /** Threshold above which a focusable refresh is logged as slow (ms). */
-    const SLOW_REFRESH_THRESHOLD_MS = 50;
-    const focusableSelector = 'a[href], a[aria-haspopup], [role="link"], button:not([disabled]), [role="button"], [aria-haspopup="true"], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"]), [contenteditable="true"]';
-    /**
-     * Find focusable elements including those in Shadow DOM.
-     * Recursively traverses shadow roots; slotted light-DOM content needs no special
-     * handling — it is the host's light children, which the same walk already visits.
-     *
-     * Performance optimizations:
-     * - Uses Set<Element> for O(1) duplicate detection instead of Array.includes() O(n)
-     * - Single pass through light DOM elements
-     * - Early bailout for non-Shadow DOM mode
-     *
-     * @param root - Root node to search from (document, shadowRoot, or element)
-     * @param config - Configuration object
-     * @param visited - Set of visited shadow roots (to prevent infinite loops)
-     * @param seen - Set of already-found elements (for deduplication)
-     * @returns Array of focusable elements
-     */
-    function findFocusablesDeep(root, config, visited = new Set(), seen = new Set(), budget = { nodes: MAX_SCAN_NODES }) {
-        const results = [];
-        // Prevent infinite loops with circular shadow DOM references
-        if (visited.has(root)) {
-            return results;
-        }
-        if (root.nodeType === 11) {
-            // ShadowRoot
-            visited.add(root);
-        }
-        const traverseShadow = !!(config && config.traverseShadowDom);
-        // Single lazy, budget-bounded pre-order walk of this root's light tree. Per
-        // element: collect it if focusable and descend into its shadow root. One
-        // bounded walk (rather than querySelectorAll, which materializes the full
-        // match list up front) means a hostile, very large DOM can never force a
-        // complete enumeration before the shared node budget applies. The walk stays
-        // within this root; the recursion descends across shadow boundaries, sharing
-        // the same budget.
-        try {
-            walkElementsBounded(root, budget, (element) => {
-                if (!seen.has(element) && element.matches(focusableSelector)) {
-                    seen.add(element);
-                    results.push(element);
-                }
-                if (!traverseShadow) {
-                    return;
-                }
-                // Descend into the element's shadow root, sharing the budget. We do
-                // NOT separately resolve <slot> assignments: slotted content is the
-                // host's LIGHT-DOM children, which this same walk already visits in
-                // the host's containing tree (deduped via `seen`). Calling
-                // slot.assignedElements() would materialize the full assigned array
-                // up front — exactly what this bounded walk exists to avoid.
-                const host = element;
-                if (host.shadowRoot && !visited.has(host.shadowRoot)) {
-                    results.push(...findFocusablesDeep(host.shadowRoot, config, visited, seen, budget));
-                }
-            });
-        }
-        catch (e) {
-            log$d.warn('deep DOM traversal error', e);
-        }
-        return results;
-    }
-    // ===== Virtual Scroll / Infinite List Support =====
-    /**
-     * Detect virtual scroll containers on the page.
-     *
-     * @param config - Configuration object with virtualContainerSelectors
-     * @returns Array of detected virtual containers
-     */
-    function detectVirtualContainers(config) {
-        if (!config || !config.observeVirtualContainers) {
-            return [];
-        }
-        const selectors = config.virtualContainerSelectors || [];
-        const containers = [];
-        if (selectors.length === 0) {
-            return containers;
-        }
-        // Validate selectors once on a detached probe (matches() throws on invalid
-        // syntax without touching the document), then find matches in a single lazy,
-        // budget-bounded walk testing the COMBINED selector list. This avoids
-        // querySelectorAll's full match-list materialization — a page matching many
-        // of the (default-on) virtual-container selectors cannot force a huge
-        // allocation during sentinel setup — while staying one matches() per element
-        // regardless of how many selectors are configured.
-        const probe = document.createElement('div');
-        const valid = selectors.filter((s) => {
-            try {
-                probe.matches(s);
-                return true;
-            }
-            catch {
-                return false;
-            }
-        });
-        if (valid.length === 0) {
-            return containers;
-        }
-        const combined = valid.join(', ');
-        const seen = new Set();
-        try {
-            walkElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el) => {
-                if (el.matches(combined)) {
-                    const host = el;
-                    if (!seen.has(host)) {
-                        seen.add(host);
-                        containers.push(host);
-                    }
-                }
-            });
-        }
-        catch (e) {
-            log$d.warn('virtual container scan failed', e);
-        }
-        return containers;
-    }
-    /**
-     * Attach sentinel observers to virtual scroll containers.
-     * Triggers refresh when sentinel elements become visible (indicating scroll near boundary).
-     *
-     * @param state - Global state object
-     */
-    function attachVirtualScrollSentinels(state) {
-        const config = state.config; // Assuming initialized state has config
-        if (!config.observeVirtualContainers) {
-            return;
-        }
-        // Disconnect existing observer
-        if (state.virtualSentinelObserver) {
-            state.virtualSentinelObserver.disconnect();
-            state.virtualSentinelObserver = null;
-        }
-        const containers = detectVirtualContainers(config);
-        state.virtualContainers = containers;
-        if (containers.length === 0) {
-            return;
-        }
-        log$d.debug(`detected ${containers.length} virtual scroll containers`);
-        const debounceMs = config.virtualScrollDebounce || 150;
-        let debounceTimer = null;
-        const observer = new IntersectionObserver((entries) => {
-            const shouldRefresh = entries.some((entry) => entry.isIntersecting);
-            if (shouldRefresh && !state.virtualScrollPending) {
-                state.virtualScrollPending = true;
-                if (debounceTimer) {
-                    clearTimeout(debounceTimer);
-                }
-                debounceTimer = setTimeout(() => {
-                    log$d.debug('virtual scroll sentinel triggered refresh');
-                    refreshFocusables(state);
-                    state.virtualScrollPending = false;
-                    state.dirty = true; // Invalidate precomputed cache
-                }, debounceMs);
-            }
-        }, {
-            rootMargin: '300px',
-            threshold: 0,
-        });
-        // Observe sentinel elements (first and last visible children)
-        for (const container of containers) {
-            const children = container.children;
-            if (children.length > 2) {
-                // Observe elements near the boundaries
-                observer.observe(children[1]);
-                observer.observe(children[Math.floor(children.length / 2)]);
-                observer.observe(children[children.length - 2]);
-            }
-            else if (children.length > 0) {
-                observer.observe(children[0]);
-                if (children.length > 1) {
-                    observer.observe(children[children.length - 1]);
-                }
-            }
-        }
-        state.virtualSentinelObserver = observer;
-    }
-    // ===== Accessibility Announcer =====
-    /**
-     * Setup ARIA live region for accessibility announcements.
-     *
-     * @param state - Global state object
-     */
-    function setupAccessibilityAnnouncer(state) {
-        const config = state.config;
-        if (!config.enableAria) {
-            return;
-        }
-        let announcer = document.getElementById('spatnav-announcer');
-        if (!announcer) {
-            announcer = document.createElement('div');
-            announcer.id = 'spatnav-announcer';
-            announcer.setAttribute('aria-live', 'polite');
-            announcer.setAttribute('aria-atomic', 'true');
-            announcer.setAttribute('role', 'status');
-            announcer.className = 'sr-only';
-            announcer.style.cssText =
-                'position: absolute !important;' +
-                    'width: 1px !important;' +
-                    'height: 1px !important;' +
-                    'padding: 0 !important;' +
-                    'margin: -1px !important;' +
-                    'overflow: hidden !important;' +
-                    'clip: rect(0, 0, 0, 0) !important;' +
-                    'white-space: nowrap !important;' +
-                    'border: 0 !important;';
-            document.body.appendChild(announcer);
-            log$d.debug('accessibility announcer created');
-        }
-        state.announcer = announcer;
-    }
-    /**
-     * Announce a message via ARIA live region.
-     *
-     * @param message - Message to announce
-     * @param state - Global state object
-     * @param priority - 'polite' or 'assertive'
-     */
-    function announce(message, state, priority = 'polite') {
-        const config = state.config;
-        if (!config.enableAria || !state.announcer) {
-            return;
-        }
-        // Set priority
-        state.announcer.setAttribute('aria-live', priority);
-        // Clear then set to trigger announcement (required for repeated messages)
-        state.announcer.textContent = '';
-        requestAnimationFrame(() => {
-            if (state.announcer) {
-                state.announcer.textContent = message;
-            }
-        });
-    }
-    /**
-     * Get a verbose description of an element for accessibility.
-     *
-     * @param el - Element to describe
-     * @param config - Configuration object
-     * @returns Verbose description
-     */
-    function getAccessibleDescription(el, config) {
-        if (!el || !el.tagName) {
-            return '';
-        }
-        const parts = [];
-        // Get accessible name (aria-label > aria-labelledby > innerText > title)
-        const ariaLabel = el.getAttribute('aria-label');
-        const ariaLabelledBy = el.getAttribute('aria-labelledby');
-        const title = el.getAttribute('title');
-        if (ariaLabel) {
-            parts.push(ariaLabel);
-        }
-        else if (ariaLabelledBy) {
-            const labelEl = document.getElementById(ariaLabelledBy);
-            if (labelEl) {
-                parts.push(labelEl.textContent?.trim() || '');
-            }
-        }
-        else {
-            const text = el.textContent?.trim().substring(0, 50);
-            if (text) {
-                parts.push(text);
-            }
-        }
-        if (title && !parts.includes(title)) {
-            parts.push(title);
-        }
-        // Add role information
-        const role = el.getAttribute('role') || el.tagName.toLowerCase();
-        const roleNames = {
-            a: 'link',
-            button: 'button',
-            input: el.type || 'text field',
-            select: 'dropdown',
-            textarea: 'text area',
-            checkbox: 'checkbox',
-            radio: 'radio button',
-        };
-        const roleName = roleNames[role] || role;
-        if (config && config.verboseDescriptions) {
-            return `${parts.join(', ')} (${roleName})`;
-        }
-        return parts.join(', ') || roleName;
-    }
-    /**
-     * Get the currently active element (focused).
-     * Ignores body/documentElement.
-     *
-     * @returns Active element or null
-     */
-    function getActiveElement() {
-        const active = document.activeElement;
-        if (!active || active === document.body || active === document.documentElement) {
-            return null;
-        }
-        return active;
-    }
-    /**
-     * Create a short string description of an element for debugging.
-     * Format: tag#id.class1.class2
-     *
-     * @param el - Element to describe
-     * @returns Description string
-     */
-    function describeElement(el) {
-        if (!el || !el.tagName) {
-            return '';
-        }
-        const id = el.id ? '#' + el.id : '';
-        let classes = '';
-        if (typeof el.className === 'string' && el.className.trim().length > 0) {
-            classes = '.' + el.className.trim().split(/\s+/).slice(0, 2).join('.');
-        }
-        const text = el.textContent ? ` ("${el.textContent.trim().substring(0, 20)}")` : '';
-        return el.tagName.toLowerCase() + id + classes + text;
-    }
-    /**
-     * Upper bound on focusable candidates processed per refresh. Each candidate
-     * incurs a `getComputedStyle` plus geometry/group work in the loop below, so an
-     * uncapped list would let a hostile page that renders millions of focusable
-     * elements turn every focus refresh into a denial of service. Set far above any
-     * realistic page (you cannot meaningfully D-pad through tens of thousands of
-     * targets anyway), so legitimate content is never truncated.
-     */
-    const MAX_FOCUSABLE_NODES = 50000;
-    /**
-     * Truncate the focusable-candidate list to `max`, warning once on overflow.
-     * Returns the original array reference when under the cap (no copy on the hot
-     * path). Final guard on the per-node processing loop, after the bounded scan
-     * (which already caps elements visited) and any iframe additions.
-     */
-    function capFocusableNodes(nodes, max = MAX_FOCUSABLE_NODES) {
-        if (nodes.length <= max) {
-            return nodes;
-        }
-        log$d.warn(`focusable candidates (${nodes.length}) exceed cap ${max}; truncating`);
-        return nodes.slice(0, max);
-    }
-    /**
-     * Refresh the list of focusable elements in the state.
-     * Scans DOM for elements matching focusableSelector and updates geometry.
-     * Supports Shadow DOM traversal and virtual scroll detection.
-     *
-     * @param state - Global state object
-     */
-    function refreshFocusables(state) {
-        const startTime = performance.now();
-        const config = state.config;
-        // Use Shadow DOM traversal if enabled, otherwise a lazy bounded light-DOM scan.
-        let nodes;
-        if (config.traverseShadowDom) {
-            nodes = findFocusablesDeep(document, config);
-            log$d.debug(`shadow DOM traversal found ${nodes.length} focusables`);
-        }
-        else {
-            // Lazy, budget-bounded scan (rather than querySelectorAll, which
-            // materializes the full match list) so a hostile page cannot force a
-            // complete DOM enumeration before the cap below.
-            const collected = [];
-            walkElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el) => {
-                if (el.matches(focusableSelector)) {
-                    collected.push(el);
-                }
-            });
-            nodes = collected;
-        }
-        log$d.debug(`candidate nodes found: ${nodes.length}`);
-        // Add iframes if iframe support is enabled. Lazy bounded scan (rather than
-        // querySelectorAll, which materializes the full match list) so a hostile page
-        // cannot force a complete enumeration on this opt-in path either.
-        if (config.iframeSupport && config.iframeSupport.enabled) {
-            try {
-                const selector = config.iframeSupport.selector || 'iframe';
-                const existing = new Set(nodes);
-                walkElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el) => {
-                    if (el.matches(selector) && !existing.has(el)) {
-                        existing.add(el);
-                        nodes.push(el);
-                    }
-                });
-            }
-            catch (err) {
-                log$d.warn('iframe selector failed', err);
-            }
-        }
-        // Bound the candidate list before the per-node getComputedStyle/geometry
-        // pass below — without this, a page rendering millions of focusable elements
-        // would make every refresh a DoS.
-        nodes = capFocusableNodes(nodes);
-        const results = [];
-        // Reset groups for fresh discovery
-        // We keep the objects if possible to preserve state (lastFocused), but for now simpler to rebuild
-        // TODO: Optimize to preserve group state across refreshes
-        const oldGroups = state.focusGroups || Object.create(null);
-        // Null-prototype map — focus-group ids are page-controlled (`data-focus-group`),
-        // so a plain `{}` would let keys like `__proto__`/`constructor` resolve to
-        // inherited members and throw on `group.addMember`. See core/state.ts.
-        state.focusGroups = Object.create(null);
-        for (let i = 0; i < nodes.length; i++) {
-            const el = nodes[i];
-            if (!el || typeof el.getBoundingClientRect !== 'function') {
-                continue;
-            }
-            const style = window.getComputedStyle(el);
-            if (!style ||
-                style.visibility === 'hidden' ||
-                style.display === 'none' ||
-                el.disabled) {
-                continue;
-            }
-            const entry = {
-                element: el,
-                index: i,
-            };
-            updateEntryGeometry(entry, state);
-            const minSize = state.config.minElementSize || 1;
-            if (!entry.rect ||
-                entry.width <= 1 ||
-                entry.height <= 1 ||
-                entry.width < minSize ||
-                entry.height < minSize) {
-                continue;
-            }
-            const ariaHidden = el.closest('[aria-hidden="true"]');
-            if (ariaHidden) {
-                continue;
-            }
-            // Off-screen elements remain in the candidate list — many apps host
-            // legitimate off-screen content (carousels, virtual lists). The
-            // scorer applies an OFFSCREEN_PENALTY rather than excluding them.
-            // Focus Group Logic
-            const groupContainer = findFocusGroupContainer(el);
-            if (groupContainer) {
-                const attr = groupContainer.getAttribute('data-focus-group');
-                const parsed = parseFocusGroupAttribute(attr);
-                if (parsed && parsed.id) {
-                    let group = state.focusGroups[parsed.id];
-                    if (!group) {
-                        // Restore old group state if available to keep lastFocused
-                        const oldGroup = oldGroups[parsed.id];
-                        group = new FocusGroup(parsed.id, groupContainer, parsed.options);
-                        if (oldGroup) {
-                            group.lastFocused = oldGroup.lastFocused;
-                        }
-                        state.focusGroups[parsed.id] = group;
-                    }
-                    group.addMember(entry);
-                }
-            }
-            results.push(entry);
-        }
-        // Update indices in final array
-        results.forEach((entry, index) => {
-            entry.index = index;
-        });
-        state.focusables = results;
-        state.focusableElements = results.map((item) => item.element);
-        state.focusableCount = results.length;
-        state.currentIndex = state.focusableElements.indexOf(document.activeElement);
-        syncIntersectionObserver(state);
-        // Update lastFocused for active group
-        if (state.currentIndex !== -1) {
-            const activeEntry = state.focusables[state.currentIndex];
-            if (activeEntry && activeEntry.groupId) {
-                const group = state.focusGroups[activeEntry.groupId];
-                if (group) {
-                    group.updateLastFocused(activeEntry);
-                }
-            }
-        }
-        // Record refresh timing into state.perf and warn on slow refreshes.
-        const duration = performance.now() - startTime;
-        if (state.perf) {
-            state.perf.refreshCount++;
-            state.perf.totalRefreshTime += duration;
-            state.perf.averageRefreshTime = state.perf.totalRefreshTime / state.perf.refreshCount;
-            state.perf.lastRefreshTime = duration;
-            if (duration > SLOW_REFRESH_THRESHOLD_MS) {
-                state.perf.slowRefreshCount++;
-                log$d.warn(`slow refresh: ${duration.toFixed(2)}ms (${results.length} elements)`);
-            }
-        }
-    }
-    /**
-     * Simulate pointer events (hover) for an element transition.
-     * Dispatches mouseout/mouseleave on oldEl and mouseover/mouseenter on newEl.
-     *
-     * @param oldEl - Element losing focus
-     * @param newEl - Element gaining focus
-     */
-    function simulatePointerEvents(oldEl, newEl) {
-        if (oldEl) {
-            try {
-                oldEl.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, cancelable: true, view: window }));
-                oldEl.dispatchEvent(new MouseEvent('mouseleave', { bubbles: false, cancelable: false, view: window }));
-            }
-            catch {
-                /* ignore */
-            }
-        }
-        if (newEl) {
-            try {
-                newEl.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, cancelable: true, view: window }));
-                newEl.dispatchEvent(new MouseEvent('mouseenter', { bubbles: false, cancelable: false, view: window }));
-                // Some sites might need mousemove to trigger tooltips
-                newEl.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, cancelable: true, view: window }));
-            }
-            catch {
-                /* ignore */
-            }
-        }
-    }
-    /**
-     * Focus the initial element on the page.
-     *
-     * @param force - Force focus even if something is already focused
-     * @param state - Global state object
-     * @returns True if element was focused
-     */
-    function focusInitialElement(force, state) {
-        if (!state.focusables || state.focusables.length === 0) {
-            return false;
-        }
-        const firstEntry = state.focusables[0];
-        if (!firstEntry || !firstEntry.element) {
-            return false;
-        }
-        try {
-            firstEntry.element.focus({ preventScroll: true });
-            return true;
-        }
-        catch {
-            try {
-                firstEntry.element.focus();
-                return true;
-            }
-            catch {
-                return false;
-            }
-        }
-    }
-    /**
-     * Insert a new focusable entry into the state.
-     * LLM 2: Incremental diffing for attribute mutations.
-     *
-     * @param el - Element to insert
-     * @param state - Global state object
-     */
-    function insertEntry(el, state) {
-        if (!el || typeof el.getBoundingClientRect !== 'function') {
-            return;
-        }
-        const style = window.getComputedStyle(el);
-        if (!style ||
-            style.visibility === 'hidden' ||
-            style.display === 'none' ||
-            el.disabled) {
-            return;
-        }
-        const entry = { element: el };
-        updateEntryGeometry(entry, state);
-        if (!entry.rect || entry.width <= 1 || entry.height <= 1) {
-            return;
-        }
-        // Handle focus groups
-        const groupContainer = findFocusGroupContainer(el);
-        if (groupContainer) {
-            const attr = groupContainer.getAttribute('data-focus-group');
-            const parsed = parseFocusGroupAttribute(attr);
-            if (parsed && parsed.id) {
-                const group = state.focusGroups[parsed.id];
-                if (group) {
-                    group.addMember(entry);
-                }
-            }
-        }
-        state.focusables.push(entry);
-        state.focusableElements.push(el);
-        // Re-index all entries
-        state.focusables.forEach((e, i) => (e.index = i));
-        state.focusableCount = state.focusables.length;
-        observeNewElement(state, el);
-        log$d.debug('inserted entry', describeElement(el));
-    }
-    /**
-     * Remove a focusable entry from the state by index.
-     * LLM 2: Incremental diffing for attribute mutations.
-     *
-     * @param idx - Index to remove
-     * @param state - Global state object
-     */
-    function removeEntry(idx, state) {
-        if (idx < 0 || idx >= state.focusables.length) {
-            return;
-        }
-        const entry = state.focusables[idx];
-        log$d.debug('removing entry', describeElement(entry.element));
-        // Remove from focus group
-        if (entry.groupId) {
-            const group = state.focusGroups[entry.groupId];
-            if (group) {
-                group.removeMember(entry);
-            }
-        }
-        state.focusables.splice(idx, 1);
-        state.focusableElements.splice(idx, 1);
-        unobserveElement(state, entry.element);
-        if (state.lastFocusedElement === entry.element) {
-            state.lastFocusedElement = null;
-        }
-        // Re-index
-        state.focusables.forEach((e, i) => (e.index = i));
-        state.focusableCount = state.focusables.length;
-        // Update currentIndex if needed
-        if (state.currentIndex === idx) {
-            state.currentIndex = -1;
-        }
-        else if (state.currentIndex > idx) {
-            state.currentIndex--;
-        }
-    }
-    /**
-     * Refresh focusables based on attribute mutations (incremental update).
-     * LLM 2: Only updates elements that changed, avoiding full DOM scan.
-     * FIX (MEDIUM): Check visibility and disabled state, not just selector match
-     *
-     * @param state - Global state object
-     * @param mutationList - List of mutations from MutationObserver
-     */
-    function refreshAttributes(state, mutationList) {
-        for (const mutation of mutationList) {
-            if (mutation.type === 'attributes') {
-                const el = mutation.target;
-                const idx = state.focusableElements.indexOf(el);
-                // FIX (MEDIUM): Check both selector AND visibility/disabled state
-                const matchesSelector = el.matches && el.matches(focusableSelector);
-                let isFocusableNow = false;
-                if (matchesSelector) {
-                    // Reuse same visibility/disabled logic from full scan
-                    const style = window.getComputedStyle(el);
-                    const isVisible = style && style.visibility !== 'hidden' && style.display !== 'none';
-                    const isEnabled = !el.disabled;
-                    const notAriaHidden = el.getAttribute('aria-hidden') !== 'true';
-                    isFocusableNow = isVisible && isEnabled && notAriaHidden;
-                }
-                if (idx === -1 && isFocusableNow) {
-                    // Element became focusable
-                    insertEntry(el, state);
-                }
-                else if (idx !== -1 && !isFocusableNow) {
-                    // Element no longer focusable (hidden, disabled, or removed from DOM)
-                    removeEntry(idx, state);
-                }
-                else if (idx !== -1) {
-                    // Element still focusable, update geometry
-                    const entry = state.focusables[idx];
-                    updateEntryGeometry(entry, state);
-                }
-            }
-        }
-        log$d.debug(`incremental refresh complete: ${state.focusables.length} focusables`);
     }
 
     /**
@@ -3288,8 +4643,7 @@ body *:focus, body *:focus-visible {
     /**
      * Get all CSS navigation properties for an element.
      */
-    function getCSSNavProperties(element) {
-        const config = getConfig();
+    function getCSSNavProperties(element, config = getConfig()) {
         // Return defaults if CSS properties disabled
         if (!config.useCSSProperties) {
             return {
@@ -3300,9 +4654,14 @@ body *:focus, body *:focus-visible {
         }
         try {
             const style = getComputedStyle(element);
-            const containValue = style.getPropertyValue('--spatial-navigation-contain').trim();
-            const actionValue = style.getPropertyValue('--spatial-navigation-action').trim();
-            const functionValue = style.getPropertyValue('--spatial-navigation-function').trim();
+            // Slice before trim (R12-02): custom properties are stored as
+            // verbatim token streams, so a hostile page can set a multi-megabyte
+            // value once and have it copied on every read — up to 64 ancestors x
+            // 3 scoring passes per keypress. Every accepted keyword is <= 7
+            // chars; 64 is generous.
+            const containValue = style.getPropertyValue('--spatial-navigation-contain').slice(0, 64).trim();
+            const actionValue = style.getPropertyValue('--spatial-navigation-action').slice(0, 64).trim();
+            const functionValue = style.getPropertyValue('--spatial-navigation-function').slice(0, 64).trim();
             return {
                 contain: containValue === 'contain' ? 'contain' : 'auto',
                 action: actionValue === 'focus' || actionValue === 'scroll' ? actionValue : 'auto',
@@ -3321,33 +4680,33 @@ body *:focus, body *:focus-visible {
      * Get the navigation contain value for an element.
      * If 'contain', navigation should not exit this element's subtree.
      */
-    function getCSSNavContain(element) {
-        return getCSSNavProperties(element).contain;
+    function getCSSNavContain(element, config = getConfig()) {
+        return getCSSNavProperties(element, config).contain;
     }
     /**
      * Get the navigation function for an element.
      * - 'grid': use grid-aligned navigation
      * - 'normal': use standard geometric navigation
      */
-    function getCSSNavFunction(element) {
-        return getCSSNavProperties(element).function;
+    function getCSSNavFunction(element, config = getConfig()) {
+        return getCSSNavProperties(element, config).function;
     }
     /**
      * Find the nearest navigation container for an element.
      * A container is an element with --spatial-navigation-contain: contain.
      */
-    function findNavigationContainer(element) {
-        const config = getConfig();
+    function findNavigationContainer(element, config = getConfig()) {
         // Skip if CSS properties disabled
         if (!config.useCSSProperties) {
             return null;
         }
-        let current = element.parentElement;
-        while (current && current !== document.documentElement) {
-            if (getCSSNavContain(current) === 'contain') {
+        let current = getShadowAwareParent(element);
+        const MAX_CSS_ANCESTORS = 64;
+        for (let depth = 0; current && current !== document.documentElement && depth < MAX_CSS_ANCESTORS; depth++) {
+            if (getCSSNavContain(current, config) === 'contain') {
                 return current;
             }
-            current = current.parentElement;
+            current = getShadowAwareParent(current);
         }
         return null;
     }
@@ -3355,15 +4714,14 @@ body *:focus, body *:focus-visible {
      * Get effective scoring mode for an element.
      * Combines config setting with CSS --spatial-navigation-function.
      */
-    function getEffectiveScoringMode(element) {
-        const config = getConfig();
+    function getEffectiveScoringMode(element, config = getConfig()) {
         // Config override takes precedence
         if (config.scoringMode === 'grid') {
             return 'grid';
         }
         // Check CSS property if enabled
         if (config.useCSSProperties) {
-            const cssFunction = getCSSNavFunction(element);
+            const cssFunction = getCSSNavFunction(element, config);
             if (cssFunction === 'grid') {
                 return 'grid';
             }
@@ -3373,8 +4731,8 @@ body *:focus, body *:focus-visible {
     /**
      * Check if an element or its ancestors have containment.
      */
-    function hasNavigationContainment(element) {
-        const container = findNavigationContainer(element);
+    function hasNavigationContainment(element, config = getConfig()) {
+        const container = findNavigationContainer(element, config);
         return {
             contained: container !== null,
             container,
@@ -3391,7 +4749,7 @@ body *:focus, body *:focus-visible {
      * — the comments there explain *why* `SAME_GROUP_BONUS > GROUP_ENTER_LAST_BONUS >
      * GRID_BONUS > scroll-related nudges` is the right ordering.
      */
-    const log$c = createLogger('Scoring');
+    const log$e = createLogger('Scoring');
     /**
      * Calculate distance between two points using specified function.
      */
@@ -3434,8 +4792,8 @@ body *:focus, body *:focus-visible {
     /**
      * Compute directional metrics for a candidate element.
      */
-    function computeDirectionalMetrics(current, candidate, direction, options) {
-        const config = getConfig();
+    function computeDirectionalMetrics(current, candidate, direction, options, configOverride) {
+        const config = configOverride ?? getConfig();
         const axis = direction.axis;
         const sign = direction.sign;
         const strictEdges = options.strictEdges !== false;
@@ -3504,7 +4862,7 @@ body *:focus, body *:focus-visible {
      * Respects CSS --spatial-navigation-* properties when enabled.
      */
     function chooseBestCandidate(currentIndex, direction, options, state) {
-        const config = getConfig();
+        const config = state.config;
         const currentEntry = state.focusables[currentIndex];
         if (!currentEntry || !currentEntry.element) {
             return null;
@@ -3518,12 +4876,23 @@ body *:focus, body *:focus-visible {
         const distanceWeight = options.distanceWeight ?? 1;
         const preferScrollGroup = options.preferScrollGroup !== false;
         const effectiveScoringMode = config.useCSSProperties && currentEntry.element
-            ? getEffectiveScoringMode(currentEntry.element)
+            ? getEffectiveScoringMode(currentEntry.element, config)
             : (options.scoringMode ?? config.scoringMode ?? 'geometric');
         const gridBonus = effectiveScoringMode === 'grid' ? SCORING_CONSTANTS.GRID_BONUS : 0;
         const containmentInfo = config.useCSSProperties && currentEntry.element
-            ? hasNavigationContainment(currentEntry.element)
+            ? hasNavigationContainment(currentEntry.element, config)
             : { contained: false, container: null };
+        const currentGroupId = currentEntry.groupId;
+        const currentGroup = currentGroupId ? state.focusGroups[currentGroupId] : undefined;
+        // Every non-exit group boundary confines ordinary directional movement to
+        // the DOM container that locally declares the boundary. Looking only at the
+        // nearest child group's inherited effective boundary would incorrectly
+        // shrink an outer `contain`/`wrap` scope to the child container. `wrap`
+        // differs only in the boundary fallback: it wraps within that same
+        // container instead of exiting or stopping.
+        const confinedGroup = currentGroup
+            ? findBoundaryScopedGroup(currentGroup, ['contain', 'stop', 'wrap'])
+            : null;
         const candidates = [];
         for (let i = 0; i < state.focusables.length; i++) {
             if (i === currentIndex)
@@ -3531,8 +4900,16 @@ body *:focus, body *:focus-visible {
             const candidateEntry = state.focusables[i];
             if (!candidateEntry || !candidateEntry.element)
                 continue;
-            updateEntryGeometry(candidateEntry, state);
-            const minSize = config.minElementSize || 1;
+            // Per-candidate isolation (R17-06): updateEntryGeometry reads
+            // attacker-overridable rect accessors — one throwing candidate must
+            // degrade to skipped, not abort scoring for the whole batch.
+            try {
+                updateEntryGeometry(candidateEntry, state);
+            }
+            catch {
+                continue;
+            }
+            const minSize = config.minElementSize ?? 1;
             if (!candidateEntry.rect || candidateEntry.width < minSize || candidateEntry.height < minSize) {
                 continue;
             }
@@ -3541,16 +4918,20 @@ body *:focus, body *:focus-visible {
             }
             // CSS containment: stay within the container if current element is contained.
             if (containmentInfo.contained && containmentInfo.container && candidateEntry.element) {
-                if (!containmentInfo.container.contains(candidateEntry.element)) {
+                if (!containsShadowAware(containmentInfo.container, candidateEntry.element)) {
                     continue;
                 }
             }
             const metrics = computeDirectionalMetrics(currentEntry, candidateEntry, direction, {
                 strictEdges,
                 allowOverlap,
-                overlapThreshold: options.overlapThreshold,
-                distanceFunction: options.distanceFunction,
-            });
+                ...(options.overlapThreshold !== undefined
+                    ? { overlapThreshold: options.overlapThreshold }
+                    : {}),
+                ...(options.distanceFunction !== undefined
+                    ? { distanceFunction: options.distanceFunction }
+                    : {}),
+            }, config);
             if (!metrics)
                 continue;
             // Linear score: lower = better. Primary axis dominates by 1000x.
@@ -3561,27 +4942,32 @@ body *:focus, body *:focus-visible {
                 score -= gridBonus;
             }
             // Focus group logic — see SCORING_CONSTANTS for the bonus hierarchy rationale.
-            const currentGroupId = currentEntry.groupId;
             const candidateGroupId = candidateEntry.groupId;
-            if (currentGroupId) {
-                const currentGroup = state.focusGroups[currentGroupId];
-                const isSameGroup = currentGroupId === candidateGroupId;
-                // Boundary: contain → don't allow crossing the group's boundary
-                if (currentGroup && currentGroup.options.boundary === 'contain' && !isSameGroup) {
-                    continue;
-                }
-                if (isSameGroup) {
-                    score -= SCORING_CONSTANTS.SAME_GROUP_BONUS;
-                }
+            // Non-exit boundaries don't allow crossing the group's DOM boundary.
+            // Group membership is nearest-container based, so exact-id equality
+            // would wrongly forbid movement into nested child groups that are
+            // still physically inside the containing region.
+            if (confinedGroup && !containsShadowAware(confinedGroup.element, candidateEntry.element)) {
+                continue;
+            }
+            if (currentGroupId && currentGroupId === candidateGroupId) {
+                score -= SCORING_CONSTANTS.SAME_GROUP_BONUS;
             }
             if (candidateGroupId && candidateGroupId !== currentGroupId) {
                 const candidateGroup = state.focusGroups[candidateGroupId];
-                // enterMode=last: only allow entry via the remembered last-focused element.
-                if (candidateGroup && candidateGroup.options.enterMode === 'last' && candidateGroup.lastFocused) {
-                    if (candidateEntry.element !== candidateGroup.lastFocused.element) {
-                        continue;
+                if (candidateGroup) {
+                    const enterMode = candidateGroup.getEffectiveOptions().enterMode;
+                    // first/last constrain the entry point. `last` falls back to
+                    // the first member when there is no valid remembered focus.
+                    if (enterMode === 'first' || enterMode === 'last') {
+                        const preferred = candidateGroup.getPreferredEntry();
+                        if (preferred && candidateEntry.element !== preferred.element) {
+                            continue;
+                        }
+                        if (enterMode === 'last') {
+                            score -= SCORING_CONSTANTS.GROUP_ENTER_LAST_BONUS;
+                        }
                     }
-                    score -= SCORING_CONSTANTS.GROUP_ENTER_LAST_BONUS;
                 }
             }
             if (preferScrollGroup) {
@@ -3617,7 +5003,7 @@ body *:focus, body *:focus-visible {
             }
             return a.metrics.distance - b.metrics.distance;
         });
-        return candidates[0];
+        return candidates[0] ?? null;
     }
     /**
      * Find directional candidate using multi-pass selection.
@@ -3675,16 +5061,22 @@ body *:focus, body *:focus-visible {
                 preferScrollGroup: false,
             },
         ];
-        for (let i = 0; i < passes.length; i++) {
-            const candidate = chooseBestCandidate(currentIndex, direction, passes[i], state);
+        for (const [i, passOptions] of passes.entries()) {
+            const candidate = chooseBestCandidate(currentIndex, direction, passOptions, state);
             if (candidate) {
                 candidate.passIndex = i;
                 return candidate;
             }
         }
-        log$c.debug(`no candidate for ${direction.name} after ${passes.length} passes`);
-        const config = getConfig();
-        if (config.wrapNavigation) {
+        debugLog(log$e, `no candidate for ${direction.name} after ${passes.length} passes`);
+        const config = state.config;
+        const currentEntry = state.focusables[currentIndex];
+        const currentGroup = currentEntry?.groupId ? state.focusGroups[currentEntry.groupId] : undefined;
+        const boundaryScope = currentGroup
+            ? findBoundaryScopedGroup(currentGroup, ['wrap', 'contain', 'stop'])
+            : null;
+        const groupWraps = boundaryScope?.options.boundary === 'wrap';
+        if (config.wrapNavigation || groupWraps) {
             return findWrapCandidate(currentIndex, direction, state);
         }
         return null;
@@ -3698,7 +5090,19 @@ body *:focus, body *:focus-visible {
         if (!currentEntry || !currentEntry.element)
             return null;
         updateEntryGeometry(currentEntry, state);
-        const config = getConfig();
+        const config = state.config;
+        const currentGroup = currentEntry.groupId ? state.focusGroups[currentEntry.groupId] : undefined;
+        const boundaryScope = currentGroup
+            ? findBoundaryScopedGroup(currentGroup, ['wrap', 'contain', 'stop'])
+            : null;
+        // Contained/stopped groups never wrap out of their region, even when the
+        // global wrapNavigation escape hatch is enabled. A wrap-boundary group is
+        // the inverse: wrapping is allowed, but only among members inside the DOM
+        // container that declares the wrap scope (including nested child groups).
+        if (boundaryScope?.options.boundary === 'contain' || boundaryScope?.options.boundary === 'stop') {
+            return null;
+        }
+        const wrapRestrictedGroup = boundaryScope?.options.boundary === 'wrap' ? boundaryScope : null;
         const useGridAlignment = config.scoringMode === 'grid';
         const tolerance = config.gridAlignmentTolerance;
         const candidates = [];
@@ -3708,8 +5112,17 @@ body *:focus, body *:focus-visible {
             const entry = state.focusables[i];
             if (!entry || !entry.element)
                 continue;
-            updateEntryGeometry(entry, state);
+            // Per-candidate isolation (R18-02): same containment as
+            // chooseBestCandidate — one throwing entry must not abort wrap scoring.
+            try {
+                updateEntryGeometry(entry, state);
+            }
+            catch {
+                continue;
+            }
             if (!entry.rect || entry.width <= 1 || entry.height <= 1)
+                continue;
+            if (wrapRestrictedGroup && !containsShadowAware(wrapRestrictedGroup.element, entry.element))
                 continue;
             const gridAligned = useGridAlignment
                 ? isGridAligned(currentEntry, entry, direction, tolerance)
@@ -3745,6 +5158,8 @@ body *:focus, body *:focus-visible {
             return a.position - b.position;
         });
         const best = candidates[0];
+        if (!best)
+            return null;
         return {
             index: best.index,
             data: best.data,
@@ -3761,6 +5176,2223 @@ body *:focus, body *:focus-visible {
             },
             passIndex: -1, // wrap pass marker
         };
+    }
+
+    /**
+     * IntersectionObserver helpers for Spatial Navigation.
+     *
+     * Keeps geometry in sync for lazily-loaded elements that enter the viewport.
+     */
+    const log$d = createLogger('Intersection');
+    const observerConfigKeys = new WeakMap();
+    function supportsIntersectionObserver() {
+        return typeof window !== 'undefined' && typeof window.IntersectionObserver !== 'undefined';
+    }
+    function createObserver(state) {
+        if (!supportsIntersectionObserver()) {
+            debugLog(log$d, 'IntersectionObserver unsupported in this environment');
+            return null;
+        }
+        const config = state.config; // Assuming proper config
+        const makeOptions = (rootMargin) => ({
+            root: null,
+            rootMargin,
+            threshold: config.intersectionThreshold ?? 0,
+        });
+        const callback = (entries, observer) => {
+            if (!isCurrentInstall(state.handlerId)) {
+                observer.disconnect();
+                if (state.intersectionObserver === observer)
+                    state.intersectionObserver = null;
+                // disconnect() drops every native observation — the tracked set must
+                // be dropped with it, or a later re-sync would treat never-re-observed
+                // elements as already observed and silently kill geometry tracking.
+                state.intersectionObserved?.clear();
+                return;
+            }
+            entries.forEach((entry) => {
+                const element = entry.target;
+                // O(1) indexed lookup: a per-entry linear indexOf scan turned one
+                // post-re-observation entry batch into O(N^2) identity comparisons
+                // at the focusable cap — sustained main-thread jank on TV hardware.
+                const focusEntry = state.focusableEntryByElement?.get(element);
+                if (!focusEntry) {
+                    observer.unobserve(element);
+                    state.intersectionObserved?.delete(element);
+                    return;
+                }
+                // Per-entry isolation (R17-08): the element may have been tampered
+                // after the scan — a throwing geometry read must not abort the
+                // observer callback batch for the remaining entries.
+                try {
+                    updateEntryGeometry(focusEntry, state);
+                }
+                catch {
+                    // skip this entry's update
+                }
+            });
+        };
+        const configuredMargin = config.intersectionRootMargin || '200px';
+        try {
+            return new IntersectionObserver(callback, makeOptions(configuredMargin));
+        }
+        catch (error) {
+            // intersectionRootMargin is consumer/page-adjacent configuration. An
+            // invalid CSS margin must degrade to the safe default, not abort every
+            // focus refresh by throwing out of the observer construction path.
+            log$d.warn(`invalid intersectionRootMargin "${configuredMargin}" — using 200px`, error);
+            try {
+                return new IntersectionObserver(callback, makeOptions('200px'));
+            }
+            catch (fallbackError) {
+                log$d.warn('IntersectionObserver construction failed', fallbackError);
+                return null;
+            }
+        }
+    }
+    function syncIntersectionObserver(state) {
+        const config = state.config;
+        if (!config.observeIntersection || !supportsIntersectionObserver()) {
+            detachIntersectionObserver(state);
+            return;
+        }
+        const configKey = `${config.intersectionRootMargin || '200px'}\0${config.intersectionThreshold ?? 0}`;
+        if (state.intersectionObserver && observerConfigKeys.get(state) !== configKey) {
+            // IntersectionObserver options are immutable. A native config update to
+            // rootMargin/threshold must recreate the observer rather than silently
+            // keeping the stale geometry expansion contract.
+            detachIntersectionObserver(state);
+        }
+        if (!state.intersectionObserver) {
+            state.intersectionObserver = createObserver(state);
+            if (state.intersectionObserver)
+                observerConfigKeys.set(state, configKey);
+        }
+        if (!state.intersectionObserver) {
+            return;
+        }
+        // Diff-sync observations instead of disconnect + re-observe-all. A full
+        // re-observation regenerates an initial entry batch for EVERY element on
+        // EVERY refresh — the batch alone is linear before any callback work.
+        const observer = state.intersectionObserver;
+        const observed = state.intersectionObserved;
+        const current = new Set(Array.isArray(state.focusableElements) ? state.focusableElements : []);
+        observed.forEach((element) => {
+            if (!current.has(element)) {
+                try {
+                    observer.unobserve(element);
+                }
+                catch {
+                    // ignore
+                }
+                observed.delete(element);
+            }
+        });
+        current.forEach((element) => {
+            if (!observed.has(element)) {
+                try {
+                    observer.observe(element);
+                    observed.add(element);
+                }
+                catch {
+                    // Ignore observation failures (detached nodes, etc.).
+                }
+            }
+        });
+    }
+    function observeNewElement(state, element) {
+        if (!state || !element || !state.intersectionObserver) {
+            return;
+        }
+        try {
+            state.intersectionObserver.observe(element);
+            state.intersectionObserved?.add(element);
+        }
+        catch {
+            // ignore
+        }
+    }
+    function unobserveElement(state, element) {
+        if (!state || !element || !state.intersectionObserver) {
+            return;
+        }
+        try {
+            state.intersectionObserver.unobserve(element);
+            state.intersectionObserved?.delete(element);
+        }
+        catch {
+            // ignore
+        }
+    }
+    function detachIntersectionObserver(state) {
+        if (state && state.intersectionObserver) {
+            state.intersectionObserver.disconnect();
+            state.intersectionObserver = null;
+        }
+        if (state) {
+            state.intersectionObserved?.clear();
+            observerConfigKeys.delete(state);
+        }
+    }
+
+    /**
+     * DOM utilities for Spatial Navigation System
+     *
+     * Handles element discovery, focus management, and element description.
+     * Features Shadow DOM traversal, virtual scroll detection, and accessibility announcer.
+     */
+    const log$c = createLogger('DOM');
+    /** Threshold above which a focusable refresh is logged as slow (ms). */
+    const SLOW_REFRESH_THRESHOLD_MS = 50;
+    const focusableSelector = 'a[href], a[aria-haspopup], [role="link"], button:not([disabled]), [role="button"], [aria-haspopup="true"], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"]), [contenteditable="true"]';
+    // ===== Shadow DOM Traversal =====
+    /** Maximum nested shadow-root depth. Prevents stack overflow before the node budget applies. */
+    const MAX_SHADOW_DEPTH = 16;
+    /** Maximum virtualized containers instrumented per scan. Each container costs up to three sentinel observations. */
+    const MAX_VIRTUAL_CONTAINERS = 64;
+    /** Maximum focus-group containers instantiated per refresh. Bounds FocusGroup allocation and hierarchy sorting on hostile pages. */
+    const MAX_FOCUS_GROUP_CONTAINERS = 512;
+    /**
+     * Focus-group container discovery during the scan. Membership resolution
+     * itself happens per-candidate over slot-aware flat-tree ancestry (see
+     * createGroupMembershipResolver) — scan-time depth tracking resolved DOM-tree
+     * ancestry, which cannot represent slot reparenting and left slotted members
+     * recorded as ungrouped while movement-time containment treated them as
+     * members. Discovery remains scan-time work: every scanned element carrying
+     * data-focus-group is collected once, feeding group registration independent
+     * of whether the container is itself focusable.
+     */
+    function collectGroupContainer(element, groupContainers) {
+        if (!groupContainers || groupContainers.length >= MAX_FOCUS_GROUP_CONTAINERS)
+            return;
+        // Direct attribute read matches the movement-time and incremental
+        // membership definitions exactly — one container definition everywhere.
+        if (element.hasAttribute('data-focus-group')) {
+            groupContainers.push(element);
+        }
+    }
+    /**
+     * Find focusable elements including those in Shadow DOM.
+     * Recursively traverses shadow roots; slotted light-DOM content needs no special
+     * handling — it is the host's light children, which the same walk already visits.
+     *
+     * Performance optimizations:
+     * - Uses Set<Element> for O(1) duplicate detection instead of Array.includes() O(n)
+     * - Single pass through light DOM elements
+     * - Early bailout for non-Shadow DOM mode
+     *
+     * @param root - Root node to search from (document, shadowRoot, or element)
+     * @param config - Configuration object
+     * @param visited - Set of visited shadow roots (to prevent infinite loops)
+     * @param seen - Set of already-found elements (for deduplication)
+     * @returns Array of focusable elements
+     */
+    function findFocusablesDeep(root, config, groupContainers = [], visited = new Set(), seen = new Set(), budget = { nodes: MAX_SCAN_NODES }, shadowDepth = 0, modals = []) {
+        const results = [];
+        // Prevent infinite loops with circular shadow DOM references
+        if (visited.has(root)) {
+            return results;
+        }
+        if (root.nodeType === 11) {
+            // ShadowRoot. Depth is separate from the scan-node budget: deeply nested
+            // shadow roots recurse before enough hosts are visited to exhaust it.
+            if (shadowDepth > MAX_SHADOW_DEPTH) {
+                warnThrottled(log$c, 'shadow-depth-cap', 10000, `shadow DOM depth cap ${MAX_SHADOW_DEPTH} exceeded; truncating traversal`);
+                return results;
+            }
+            visited.add(root);
+        }
+        const traverseShadow = !!(config && config.traverseShadowDom);
+        // Single lazy, budget-bounded pre-order walk of this root's light tree. Per
+        // element: collect it if focusable and descend into its shadow root. One
+        // bounded walk (rather than querySelectorAll, which materializes the full
+        // match list up front) means a hostile, very large DOM can never force a
+        // complete enumeration before the shared node budget applies. The walk stays
+        // within this root; the recursion descends across shadow boundaries, sharing
+        // the same budget.
+        try {
+            walkElementsBounded(root, budget, (element, _depth) => {
+                // Per-element exception isolation (R14-01): a hostile page can
+                // define own throwing `matches`/`hasAttribute`/`shadowRoot`/
+                // `tagName` properties on individual elements. Without isolation
+                // the first such element aborts the entire scan, and the outer
+                // catch fires a prod-retained warn per refresh at mutation cadence.
+                // A throwing element is treated as a non-match — it can only
+                // degrade its own page.
+                try {
+                    if (isModalDialog(element))
+                        modals.push(element);
+                    if (config.focusGroups?.enabled !== false)
+                        collectGroupContainer(element, groupContainers);
+                    if (!seen.has(element) && element.matches(focusableSelector)) {
+                        seen.add(element);
+                        results.push(element);
+                    }
+                    if (!traverseShadow) {
+                        return;
+                    }
+                    // Descend into the element's shadow root, sharing the budget. We do
+                    // NOT separately resolve <slot> assignments: slotted content is the
+                    // host's LIGHT-DOM children, which this same walk already visits in
+                    // the host's containing tree (deduped via `seen`). Calling
+                    // slot.assignedElements() would materialize the full assigned array
+                    // up front — exactly what this bounded walk exists to avoid.
+                    const host = element;
+                    // Intrinsic shadow read (R23-05): in deep-scan mode this
+                    // descent is also the modal-collection path — a lying own
+                    // shadowRoot=null hides shadow-hosted dialogs from discovery
+                    // and their inertness scoping never applies.
+                    let hostShadow = null;
+                    const hostShadowGet = intrinsicShadowRootGet();
+                    try {
+                        hostShadow =
+                            typeof hostShadowGet === 'function'
+                                ? (hostShadowGet.call(host) ?? null)
+                                : (host.shadowRoot ?? null);
+                    }
+                    catch {
+                        hostShadow = null;
+                    }
+                    if (hostShadow && !visited.has(hostShadow)) {
+                        const shadowResults = findFocusablesDeep(hostShadow, config, groupContainers, visited, seen, budget, shadowDepth + 1, modals);
+                        // Do not use `results.push(...shadowResults)`: the scan budget
+                        // permits enough matches for spread arguments to hit engine
+                        // argument-count limits on hostile pages. A plain loop keeps
+                        // deep shadow traversal within the same bounded-memory model.
+                        for (const shadowResult of shadowResults) {
+                            results.push(shadowResult);
+                        }
+                    }
+                }
+                catch {
+                    return;
+                }
+            });
+        }
+        catch (e) {
+            warnThrottled(log$c, 'deep-scan-failed', 10000, 'deep DOM traversal error', e);
+        }
+        return results;
+    }
+    // ===== Virtual Scroll / Infinite List Support =====
+    /**
+     * Detect virtual scroll containers on the page.
+     *
+     * @param config - Configuration object with virtualContainerSelectors
+     * @returns Array of detected virtual containers
+     */
+    function detectVirtualContainers(config) {
+        if (!config || !config.observeVirtualContainers) {
+            return [];
+        }
+        const selectors = config.virtualContainerSelectors || [];
+        const containers = [];
+        if (selectors.length === 0) {
+            return containers;
+        }
+        // Validate selectors once on a detached probe (matches() throws on invalid
+        // syntax without touching the document), then find matches in a single lazy,
+        // budget-bounded walk testing the COMBINED selector list. This avoids
+        // querySelectorAll's full match-list materialization — a page matching many
+        // of the (default-on) virtual-container selectors cannot force a huge
+        // allocation during sentinel setup — while staying one matches() per element
+        // regardless of how many selectors are configured.
+        const probe = document.createElement('div');
+        const valid = selectors.filter((s) => {
+            try {
+                probe.matches(s);
+                return true;
+            }
+            catch {
+                return false;
+            }
+        });
+        if (valid.length === 0) {
+            return containers;
+        }
+        const combined = valid.join(', ');
+        const seen = new Set();
+        try {
+            walkElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el) => {
+                if (containers.length >= MAX_VIRTUAL_CONTAINERS)
+                    return false;
+                // Per-element isolation (R14-01): own throwing `matches` properties
+                // must not abort the scan — throwing elements are non-matches.
+                try {
+                    if (el.matches(combined)) {
+                        const host = el;
+                        if (!seen.has(host)) {
+                            seen.add(host);
+                            containers.push(host);
+                        }
+                    }
+                }
+                catch {
+                    return undefined;
+                }
+                return undefined;
+            });
+        }
+        catch (e) {
+            warnThrottled(log$c, 'virtual-container-scan-failed', 10000, 'virtual container scan failed', e);
+        }
+        return containers;
+    }
+    /**
+     * Attach sentinel observers to virtual scroll containers.
+     * Triggers refresh when sentinel elements become visible (indicating scroll near boundary).
+     *
+     * @param state - Global state object
+     */
+    function attachVirtualScrollSentinels(state) {
+        const config = state.config; // Assuming initialized state has config
+        if (!config.observeVirtualContainers) {
+            return;
+        }
+        // Disconnect existing observer
+        if (state.virtualSentinelObserver) {
+            state.virtualSentinelObserver.disconnect();
+            state.virtualSentinelObserver = null;
+        }
+        const containers = detectVirtualContainers(config);
+        state.virtualContainers = containers;
+        if (containers.length === 0) {
+            return;
+        }
+        debugLog(log$c, `detected ${containers.length} virtual scroll containers`);
+        const debounceMs = config.virtualScrollDebounce ?? 150;
+        let debounceTimer = null;
+        if (typeof IntersectionObserver !== 'function') {
+            debugLog(log$c, 'virtual scroll sentinels unavailable: IntersectionObserver missing');
+            return;
+        }
+        const observer = new IntersectionObserver((entries) => {
+            if (!isCurrentInstall(state.handlerId)) {
+                observer.disconnect();
+                if (state.virtualSentinelObserver === observer)
+                    state.virtualSentinelObserver = null;
+                return;
+            }
+            const shouldRefresh = entries.some((entry) => entry.isIntersecting);
+            if (shouldRefresh && !state.virtualScrollPending) {
+                state.virtualScrollPending = true;
+                if (debounceTimer) {
+                    clearTimeout(debounceTimer);
+                }
+                debounceTimer = setTimeout(() => {
+                    // A runtime config update, re-scan, or newer content-script
+                    // installation can detach this observer before its trailing
+                    // debounce fires. Do not let a stale timer resurrect scanning
+                    // work that the active config/installation disabled.
+                    if (state.virtualSentinelObserver !== observer)
+                        return;
+                    if (!isCurrentInstall(state.handlerId)) {
+                        observer.disconnect();
+                        if (state.virtualSentinelObserver === observer)
+                            state.virtualSentinelObserver = null;
+                        return;
+                    }
+                    debugLog(log$c, 'virtual scroll sentinel triggered refresh');
+                    state.dirty = true; // Invalidate precomputed cache before the scan
+                    refreshFocusables(state);
+                    state.dirty = false; // The scan just consumed the mutation state
+                    state.virtualScrollPending = false;
+                }, debounceMs);
+            }
+        }, {
+            rootMargin: '300px',
+            threshold: 0,
+        });
+        // Observe sentinel elements (first and last visible children)
+        for (const container of containers) {
+            // Per-container isolation (R15-05): children is an attacker-overridable
+            // accessor — a throwing container must not abort sentinel setup (which
+            // runs before key handler attachment during init) nor config updates.
+            // The ENTIRE per-container block stays inside the guard (R16-03): the
+            // accessor need not throw — it can return a throwing proxy or fake
+            // collection whose length/index reads throw, or non-Element entries.
+            try {
+                const children = container.children;
+                const observeIfElement = (candidate) => {
+                    if (candidate instanceof Element)
+                        observer.observe(candidate);
+                };
+                if (children.length > 2) {
+                    // Observe elements near the boundaries
+                    const sentinelIndexes = [1, Math.floor(children.length / 2), children.length - 2];
+                    for (const index of sentinelIndexes) {
+                        observeIfElement(children[index]);
+                    }
+                }
+                else if (children.length > 0) {
+                    observeIfElement(children[0]);
+                    if (children.length > 1) {
+                        observeIfElement(children[children.length - 1]);
+                    }
+                }
+            }
+            catch {
+                continue;
+            }
+        }
+        state.virtualSentinelObserver = observer;
+    }
+    /**
+     * Detach virtual-scroll sentinel tracking, including any stale-container state.
+     * Used by runtime config updates that disable `observeVirtualContainers`.
+     */
+    function detachVirtualScrollSentinels(state) {
+        if (state.virtualSentinelObserver) {
+            state.virtualSentinelObserver.disconnect();
+            state.virtualSentinelObserver = null;
+        }
+        state.virtualContainers = [];
+        state.virtualScrollPending = false;
+    }
+    // ===== Accessibility Announcer =====
+    /**
+     * Setup ARIA live region for accessibility announcements.
+     *
+     * @param state - Global state object
+     */
+    function setupAccessibilityAnnouncer(state) {
+        const config = state.config;
+        if (!config.enableAria) {
+            return;
+        }
+        let announcer = document.getElementById('spatnav-announcer');
+        const created = !announcer;
+        if (!announcer) {
+            announcer = document.createElement('div');
+            announcer.id = 'spatnav-announcer';
+            document.body.appendChild(announcer);
+        }
+        // Normalize even when reusing an existing node. The id is reserved extension
+        // chrome; a page-precreated node must not be able to remove the live-region
+        // semantics or visually expose announcement text/focusables.
+        announcer.setAttribute('aria-live', 'polite');
+        announcer.setAttribute('aria-atomic', 'true');
+        announcer.setAttribute('role', 'status');
+        announcer.className = 'sr-only';
+        announcer.style.cssText =
+            'position: absolute !important;' +
+                'width: 1px !important;' +
+                'height: 1px !important;' +
+                'padding: 0 !important;' +
+                'margin: -1px !important;' +
+                'overflow: hidden !important;' +
+                'clip: rect(0, 0, 0, 0) !important;' +
+                'white-space: nowrap !important;' +
+                'border: 0 !important;';
+        if (created) {
+            debugLog(log$c, 'accessibility announcer created');
+        }
+        state.announcer = announcer;
+    }
+    /**
+     * Announce a message via ARIA live region.
+     *
+     * @param message - Message to announce
+     * @param state - Global state object
+     * @param priority - 'polite' or 'assertive'
+     */
+    function announce(message, state, priority = 'polite') {
+        const config = state.config;
+        if (!config.enableAria || !state.announcer) {
+            return;
+        }
+        // Set priority
+        state.announcer.setAttribute('aria-live', priority);
+        // Clear then set to trigger announcement (required for repeated messages)
+        state.announcer.textContent = '';
+        requestAnimationFrame(() => {
+            if (!isCurrentInstall(state.handlerId))
+                return;
+            if (state.announcer) {
+                state.announcer.textContent = message;
+            }
+        });
+    }
+    /**
+     * Get a verbose description of an element for accessibility.
+     *
+     * @param el - Element to describe
+     * @param config - Configuration object
+     * @returns Verbose description
+     */
+    function getAccessibleDescription(el, config) {
+        // Fail-soft wrapper (R16-04): every read below is attacker-overridable and
+        // this runs on the live-region announcement path per navigation — one
+        // throwing accessor or non-string malicious return degrades the
+        // description to '' instead of escaping into the keydown handler.
+        try {
+            return getAccessibleDescriptionInner(el, config);
+        }
+        catch {
+            return '';
+        }
+    }
+    function getAccessibleDescriptionInner(el, config) {
+        let tagName;
+        try {
+            tagName = typeof el?.tagName === 'string' ? el.tagName : '';
+        }
+        catch {
+            return '';
+        }
+        if (!el || !tagName) {
+            return '';
+        }
+        const parts = [];
+        // Accessibility text is attacker-controlled and is copied into a live
+        // region on every navigation. Cap each source AT THE ATTRIBUTE — before any
+        // trim/split/compare touches it — so a huge label/title cannot amplify a
+        // keypress into a large transient copy.
+        const ACCESSIBLE_TEXT_MAX = 256;
+        const ariaLabelRaw = el.getAttribute('aria-label');
+        const ariaLabelledByRaw = el.getAttribute('aria-labelledby');
+        const titleRaw = el.getAttribute('title');
+        const ariaLabel = typeof ariaLabelRaw === 'string' ? ariaLabelRaw.slice(0, ACCESSIBLE_TEXT_MAX) : undefined;
+        const ariaLabelledBy = typeof ariaLabelledByRaw === 'string' ? ariaLabelledByRaw.slice(0, 512) : undefined;
+        const title = typeof titleRaw === 'string' ? titleRaw.slice(0, ACCESSIBLE_TEXT_MAX) : undefined;
+        if (ariaLabel) {
+            parts.push(ariaLabel.trim().substring(0, ACCESSIBLE_TEXT_MAX));
+        }
+        else if (ariaLabelledBy) {
+            const labelledText = ariaLabelledBy
+                .split(/\s+/)
+                .slice(0, 8)
+                .map((id) => {
+                const labelEl = document.getElementById(id);
+                // Bounded extraction: raw `textContent` materializes the label
+                // element's ENTIRE descendant text before the 256-char trim —
+                // a page pointing every focusable's aria-labelledby at one huge
+                // container turned each navigation into a multi-megabyte copy.
+                if (!labelEl)
+                    return '';
+                return getBoundedTextContent(labelEl, ACCESSIBLE_TEXT_MAX, 64)
+                    .trim()
+                    .substring(0, ACCESSIBLE_TEXT_MAX);
+            })
+                .filter(Boolean)
+                .join(' ')
+                .substring(0, ACCESSIBLE_TEXT_MAX);
+            if (labelledText) {
+                parts.push(labelledText);
+            }
+        }
+        else {
+            const text = getBoundedTextContent(el, 256, 256).trim().substring(0, 50);
+            if (text) {
+                parts.push(text);
+            }
+        }
+        if (title && !parts.includes(title)) {
+            parts.push(title.trim().substring(0, ACCESSIBLE_TEXT_MAX));
+        }
+        // Add role information
+        const role = (el.getAttribute('role') || el.tagName.toLowerCase()).substring(0, 32);
+        const roleNames = Object.assign(Object.create(null), {
+            a: 'link',
+            button: 'button',
+            input: el.type || 'text field',
+            select: 'dropdown',
+            textarea: 'text area',
+            checkbox: 'checkbox',
+            radio: 'radio button',
+        });
+        const roleName = roleNames[role] || role;
+        if (config && config.verboseDescriptions) {
+            return `${parts.join(', ')} (${roleName})`;
+        }
+        return parts.join(', ') || roleName;
+    }
+    /**
+     * Get the currently active element (focused).
+     * Ignores body/documentElement.
+     *
+     * @returns Active element or null
+     */
+    function getActiveElement() {
+        // Entry read inside a guard (R17-07): document.activeElement is itself an
+        // overridable accessor — a throwing document degrades to no-active-element
+        // rather than escaping every keydown/refresh caller.
+        let active;
+        try {
+            // Intrinsic-first (R23-01): this read is the ROOT nomination of the
+            // activation-target chain — an own document.activeElement getter can
+            // nominate any element as user-focused, and every downstream shadow
+            // step being intrinsic does not help if the root is forged. The
+            // intrinsic getter bypasses own/prototype tampering entirely; the own
+            // read is the harness-only fallback where no capture exists.
+            const docActiveGet = intrinsicDocumentActiveGet();
+            active = typeof docActiveGet === 'function' ? docActiveGet.call(document) : document.activeElement;
+        }
+        catch {
+            return null;
+        }
+        // `document.activeElement` stops at an open shadow host. Spatial navigation
+        // tracks focusables inside open shadow roots, so descend to the deepest
+        // active element with the same depth cap used for shadow traversal. Closed
+        // roots intentionally remain opaque at their host.
+        for (let depth = 0; active && depth < MAX_SHADOW_DEPTH; depth++) {
+            // R22-03: this descent decides which element activation treats as
+            // user-focused — own shadowRoot/activeElement reads let a lying getter
+            // NOMINATE an arbitrary element as the activation target. Descend
+            // intrinsically and verify each nominated active element is genuinely
+            // contained in that shadow tree; any unverifiable or foreign step
+            // stops at the last verified host rather than accepting the
+            // nomination. Per-step isolation from R16-01 is subsumed.
+            let shadow;
+            const shadowGet = intrinsicShadowRootGet();
+            try {
+                shadow =
+                    typeof shadowGet === 'function'
+                        ? (shadowGet.call(active) ?? null)
+                        : (active.shadowRoot ?? null);
+            }
+            catch {
+                break;
+            }
+            if (!shadow)
+                break;
+            let shadowActive;
+            const activeGet = intrinsicShadowActiveGet();
+            try {
+                shadowActive =
+                    typeof activeGet === 'function' ? activeGet.call(shadow) : (shadow.activeElement ?? null);
+            }
+            catch {
+                break;
+            }
+            if (!shadowActive || shadowActive === active)
+                break;
+            // Membership proof: the nominated element must belong to this shadow
+            // tree — a lying activeElement nomination outside it is rejected.
+            // DOM-tree contains is CORRECT here — verified platform truth, not an
+            // oversight: a shadow root's activeElement nomination is always
+            // shadow-tree-internal by construction. Slotted light-DOM content is
+            // never nominated (WHATWG html#4837 — rniwa: "activeElement wouldn't
+            // point to a slot even if the element inside the slot had focus";
+            // empirically verified in Chromium 2026-12: document.activeElement IS
+            // the slotted element itself, shadow.activeElement is null). Do not
+            // "fix" this to flat-tree — there is no scenario it would serve, and
+            // strict tree membership is the strictest correct forgery proof.
+            // Intrinsic contains (R23-03): in fallback embeddings where the
+            // nomination itself came from an own read, an own contains=()=>true
+            // would let the attacker verify their own forgery. Unverifiable
+            // containment fails closed — the descent stops at the last verified
+            // host rather than accepting the nomination.
+            let member;
+            const containsFn = intrinsicNodeContains();
+            try {
+                member =
+                    typeof containsFn === 'function'
+                        ? containsFn.call(shadow, shadowActive) === true
+                        : shadow.contains(shadowActive) === true;
+            }
+            catch {
+                member = false;
+            }
+            if (!member)
+                break;
+            active = shadowActive;
+        }
+        if (!active || active === document.body || active === document.documentElement) {
+            return null;
+        }
+        return active;
+    }
+    /**
+     * Create a short string description of an element for debugging.
+     * Format: tag#id.class1.class2
+     *
+     * @param el - Element to describe
+     * @returns Description string
+     */
+    function describeElement(el) {
+        // Fail-soft throughout (R16-04): every property read on a page element is
+        // attacker-overridable, and this descriptor runs on non-debug paths
+        // (position hints, preview data-target writes, instrumentation). A
+        // throwing accessor degrades that piece of the description, not the
+        // caller. Non-string malicious returns are type-checked the same way.
+        let tagName;
+        try {
+            tagName = typeof el?.tagName === 'string' ? el.tagName : '';
+        }
+        catch {
+            return '';
+        }
+        if (!el || !tagName) {
+            return '';
+        }
+        // ids/classes are attacker-controlled and this descriptor is copied into
+        // logs, position hints, and test instrumentation. Bound them so a huge
+        // attribute cannot amplify routine navigation into large string copies.
+        let rawId;
+        try {
+            rawId = typeof el.id === 'string' ? el.id : '';
+        }
+        catch {
+            rawId = '';
+        }
+        const id = rawId ? '#' + rawId.substring(0, 64) : '';
+        let classes = '';
+        // Slice before trim — the focus-recovery scan evaluates this once per
+        // entry, so an unbounded whitespace-heavy class multiplied a full-string
+        // trim by the candidate count (measured ~3.6ms per element pre-fix).
+        let rawClassName;
+        try {
+            rawClassName = typeof el.className === 'string' ? el.className : '';
+        }
+        catch {
+            rawClassName = '';
+        }
+        const boundedClassName = rawClassName.slice(0, 128);
+        if (boundedClassName.trim().length > 0) {
+            classes =
+                '.' +
+                    boundedClassName
+                        .trim()
+                        .split(/\s+/)
+                        .slice(0, 2)
+                        .map((cls) => cls.substring(0, 32))
+                        .join('.');
+        }
+        let boundedText;
+        try {
+            boundedText = getBoundedTextContent(el, 256, 256).trim();
+        }
+        catch {
+            boundedText = '';
+        }
+        const text = boundedText ? ` ("${boundedText.substring(0, 20)}")` : '';
+        return tagName.toLowerCase() + id + classes + text;
+    }
+    /**
+     * Upper bound on focusable candidates processed per refresh. Each candidate
+     * incurs a `getComputedStyle` plus geometry/group work in the loop below, so an
+     * uncapped list would let a hostile page that renders millions of focusable
+     * elements turn every focus refresh into a denial of service. 5,000 is already
+     * far beyond a usable D-pad navigation set and several times the benchmarked
+     * large-page target (1,000 nodes); legitimate virtualized UIs keep their DOM
+     * far below this bound.
+     */
+    const MAX_FOCUSABLE_NODES = 5000;
+    /**
+     * Truncate the focusable-candidate list to `max`, warning once on overflow.
+     * Returns the original array reference when under the cap (no copy on the hot
+     * path). Final guard on the per-node processing loop, after the bounded scan
+     * (which already caps elements visited) and any iframe additions.
+     */
+    function capFocusableNodes(nodes, max = MAX_FOCUSABLE_NODES) {
+        if (nodes.length <= max) {
+            return nodes;
+        }
+        warnThrottled(log$c, 'focusable-candidate-cap', 10000, `focusable candidates (${nodes.length}) exceed cap ${max}; truncating`);
+        return nodes.slice(0, max);
+    }
+    function invalidatePrecomputedTargets(state) {
+        state.precomputedTargets = null;
+        state.precomputedForIndex = -1;
+        state.precomputedTimestamp = 0;
+    }
+    /**
+     * Bounded `aria-hidden` ancestor check. Native `closest()` is linear in
+     * attacker-controlled DOM depth and runs once per focusable candidate; a very
+     * deeply nested page could otherwise multiply the scan cap by hundreds of
+     * thousands of ancestor steps. Beyond the bound we fail CLOSED: treating an
+     * unverifiable deep subtree as hidden is safer than letting a hostile page
+     * bypass `aria-hidden` merely by adding nesting.
+     */
+    function hasAriaHiddenAncestor(el) {
+        const MAX_ARIA_HIDDEN_ANCESTORS = 128;
+        let current = el;
+        for (let depth = 0; current && depth < MAX_ARIA_HIDDEN_ANCESTORS; depth++) {
+            // Intrinsic attribute read (R24-05) — unverifiable fails closed
+            // (hidden), matching the depth-cap policy.
+            const hidden = intrinsicAttr(current, 'aria-hidden');
+            if (hidden === undefined)
+                return true;
+            if (hidden === 'true')
+                return true;
+            current = getShadowAwareParent(current);
+        }
+        return current !== null;
+    }
+    /**
+     * Bounded `inert` ancestor check, mirroring the aria-hidden fail-closed depth
+     * policy. Inert descendants match the focusable selector and pass every other
+     * eligibility test, yet HTMLElement.focus() can never focus them — scoring
+     * keeps selecting geometrically-optimal inert decoys, focus application fails,
+     * and the keypress is consumed without progress. Attribute-based: the `inert`
+     * IDL property reflects the attribute, so one check covers both assignment
+     * paths. An unterminated chain (beyond the depth cap) is treated as inert —
+     * deep nesting must not bypass the exclusion. The implicit inertness an open
+     * modal <dialog> creates for background content is handled separately in
+     * buildEligibleFocusableEntry through the batch-memoized `:modal` lookup.
+     */
+    function hasInertAncestor(el, stopAtModal = null) {
+        const MAX_INERT_ANCESTORS = 128;
+        let current = el;
+        for (let depth = 0; current && depth < MAX_INERT_ANCESTORS; depth++) {
+            // Intrinsic attribute read (R24-05): a lying hasAttribute hides genuine
+            // inert state the browser still enforces — the decoy is admitted and
+            // focus() never reaches it. Unverifiable fails closed (inert).
+            const inert = intrinsicHasAttr(current, 'inert');
+            if (inert !== false)
+                return true;
+            // Modal-inertness escape: when a dialog is modal, the platform makes
+            // the whole document inert EXCEPT the dialog's flat-tree subtree — and
+            // that exception overrides inertness INHERITED from the dialog's own
+            // ancestors. A showModal() dialog inside an inert wrapper (directly or
+            // through a slot) still accepts browser focus, so walking above the
+            // active modal rejects controls the platform truthfully renders
+            // interactive. The modal itself is still checked above — explicit
+            // inert on the dialog element is not inherited inertness.
+            if (stopAtModal && current === stopAtModal)
+                return false;
+            current = getShadowAwareParent(current);
+        }
+        return current !== null;
+    }
+    /**
+     * Is this element a currently-modal <dialog>? `:modal` is the only reliable
+     * signal for showModal()-created implicit inertness; engines without the
+     * pseudo-class degrade to false (no modal filtering) rather than throwing.
+     */
+    function isModalDialog(el) {
+        // Intrinsic reads (R23-05): modality decides page-wide candidate
+        // exclusion, so its evidence must be ground truth — own tagName/matches
+        // reads let a genuine dialog hide (filtering silently absent) or a plain
+        // element masquerade (page-wide exclusion). Unverifiable fails closed to
+        // not-modal, matching the historical throwing-accessor degradation.
+        try {
+            const tagGet = intrinsicTagNameGet();
+            const tag = typeof tagGet === 'function' ? tagGet.call(el) : el.tagName;
+            if (tag !== 'DIALOG')
+                return false;
+            return intrinsicMatches(el, ':modal') === true;
+        }
+        catch {
+            return false;
+        }
+    }
+    /**
+     * Pick the effective modal dialog from all currently-open modals. Platforms
+     * do not expose the top-layer stack, so when several modal dialogs are open
+     * simultaneously the LAST in document/composed order is the heuristic — later
+     * dialogs are overwhelmingly appended later and opened later. The residual
+     * (pathological reordering of stacked modals) is documented in SECURITY.md;
+     * single-modal pages — the overwhelming case — are exact.
+     */
+    function topmostModal(modals) {
+        return modals.length > 0 ? modals[modals.length - 1] : null;
+    }
+    /**
+     * Light+shadow modal discovery for the incremental paths. The full scan does
+     * NOT use this — it collects dialogs from its own walked node array instead,
+     * at zero extra DOM cost and with exactly the scan's shadow-traversal policy.
+     * This bounded composed walk exists because document.querySelector never
+     * pierces shadow roots, where overlay frameworks sometimes host dialogs.
+     * Missing a deeper-than-budget shadow modal degrades to pre-modal-filtering
+     * behavior (candidates remain) — never to wrongful exclusion.
+     */
+    // Engine pseudo-class support probes (R24-04): the historical probe ran
+    // document.querySelector('dialog:modal') and discarded the result — but
+    // querySelector is a page-controlled own method, and a throwing one silently
+    // disabled ALL modal filtering on incremental flushes (the null was cached as
+    // authoritative). Probing through intrinsicMatches on a DETACHED element is
+    // page-invisible: the element is never inserted, the read is intrinsic, and
+    // the result is an engine property — cached once per pseudo.
+    // R26-04: probe results cache with TTL — positive proofs cache forever (an
+    // engine that supports a pseudo never stops supporting it), but inconclusive
+    // results cache only briefly: permanent caching could latch transient
+    // tampering, while never caching re-ran the full probe — intrinsic
+    // createElement plus a throwing matches call — for EVERY one of up to 5000
+    // candidates on every refresh, a per-element amplification. The TTL keeps
+    // the fail-closed posture while bounding probe cost to once per window.
+    const pseudoSupportCache = new Map();
+    const INCONCLUSIVE_PROBE_TTL_MS = 5000;
+    function probePseudoSupport(doc, pseudo) {
+        const cached = pseudoSupportCache.get(pseudo);
+        // R27-02: the freshness clock is the intrinsic time source — a redefined
+        // performance.now can neither freeze an inconclusive verdict into
+        // permanence nor NaN the expiry into per-candidate re-probing. A null
+        // (unverifiable) reading does NOT expire entries — that would re-probe
+        // per candidate, recreating the amplification the TTL exists to bound;
+        // the cached verdict stands until the clock recovers, which on genuine
+        // engines is never. Positive proofs cache permanently regardless.
+        const now = intrinsicNow();
+        if (cached !== undefined && (cached.supported !== null || now === null || cached.expiresAt > now)) {
+            return cached.supported;
+        }
+        // R25-02: the probe element must come from the INTRINSIC createElement —
+        // a page-controlled replacement returning a fake receiver makes
+        // intrinsicMatches throw, and treating that throw as 'unsupported' would
+        // poison the support verdict. Tri-state: true = the pseudo provably
+        // parses and evaluates (a boolean result in either direction is proof of
+        // support); null = inconclusive (genuinely unsupported engine OR
+        // unverifiable probe). Only positive proof caches permanently;
+        // inconclusive results cache for the short TTL above (R26-04).
+        const probeBase = intrinsicNow();
+        const probe = intrinsicCreateElement(doc, pseudo === ':modal' ? 'dialog' : 'button');
+        if (probe === null) {
+            pseudoSupportCache.set(pseudo, {
+                supported: null,
+                expiresAt: (probeBase ?? 0) + INCONCLUSIVE_PROBE_TTL_MS,
+            });
+            return null;
+        }
+        const result = intrinsicMatches(probe, pseudo);
+        if (result === null) {
+            pseudoSupportCache.set(pseudo, {
+                supported: null,
+                expiresAt: (probeBase ?? 0) + INCONCLUSIVE_PROBE_TTL_MS,
+            });
+            return null;
+        }
+        pseudoSupportCache.set(pseudo, { supported: true, expiresAt: Infinity });
+        return true;
+    }
+    function findOpenModalDialog(doc) {
+        // Uniform composed-order discovery — no light fast path: a light hit that
+        // short-circuits shadow discovery picks the wrong modal whenever a light
+        // dialog and a later shadow dialog are stacked (R8-1). Engines without
+        // :modal support degrade to no filtering, exactly as before; an
+        // inconclusive probe fails toward discovery (R24-04).
+        if (probePseudoSupport(doc, ':modal') !== true) {
+            // Inconclusive/unsupported: no incremental modal filtering — fail
+            // toward discovery semantics exactly as pre-probe versions did.
+            return null;
+        }
+        const modals = [];
+        try {
+            walkComposedElementsBounded(doc.documentElement, { nodes: MAX_SCAN_NODES }, (el) => {
+                if (isModalDialog(el))
+                    modals.push(el);
+            });
+        }
+        catch {
+            // walker failures degrade to no filtering
+        }
+        return topmostModal(modals);
+    }
+    /**
+     * O(1) modal resolution for incremental flushes (R8-6). The scan-cached value
+     * is authoritative because every observable modal-state transition forces the
+     * scan to re-run: showModal()/close() toggle the mutation-observed 'open'
+     * attribute, which is full-refresh-classified. The only incremental-visible
+     * transition is DETACHMENT (childList removal), caught by isConnected — a
+     * disconnected or no-longer-modal cache entry triggers exactly one bounded
+     * re-evaluation, amortizing the walk to genuine modal churn rather than every
+     * flush. Shadow-internal showModal is invisible to document-level observers
+     * platform-wide; that gap predates this design and bounds any implementation.
+     */
+    /**
+     * Re-evaluation throttle for unverifiable modal-cache probes (R16-07): a
+     * dialog with an own throwing isConnected getter made every probe throw, and
+     * treating that as proven-stale re-ran the full composed discovery walk on
+     * EVERY incremental flush — permanently defeating the O(1) scan cache the
+     * flush design depends on. Keyed per state so separate installations do not
+     * share the budget.
+     */
+    const modalReevalAt = new WeakMap();
+    const MODAL_REEVAL_MIN_INTERVAL_MS = 2000;
+    function resolveFlushModalDialog(state) {
+        const cached = state.scanModalDialog;
+        if (cached === null) {
+            // Authoritative negative: a modal can only appear through a transition
+            // that forces a full scan (open is full-refresh-classified), which
+            // re-populates this cache. Re-walking here would recreate the per-flush
+            // full-tree amplification this design exists to remove.
+            return null;
+        }
+        let valid = false;
+        let probeThrew = false;
+        // Prefer the intrinsic connection read: own isConnected overrides —
+        // throwing OR lying — are invisible to it (R18-06). Only when the intrinsic
+        // read is unavailable does the own property participate at all.
+        const intrinsic = intrinsicIsConnected(cached);
+        if (intrinsic !== null) {
+            try {
+                valid = intrinsic && isModalDialog(cached);
+            }
+            catch {
+                probeThrew = true;
+            }
+        }
+        else {
+            try {
+                valid = cached.isConnected && isModalDialog(cached);
+            }
+            catch {
+                probeThrew = true;
+            }
+        }
+        if (valid)
+            return cached;
+        // Throttle re-evaluation whenever the entry is verifiably CONNECTED but
+        // the probe nonetheless failed — whether the probe threw (R16-07) or
+        // modal-ness read as false (R19-05). The false-modality case covers lying
+        // or throwing tagName/matches reads inside isModalDialog, which fail-soft
+        // to not-modal indistinguishably from a genuine close. The throttle is
+        // safe for genuine light-DOM closes: closing toggles the observed
+        // 'open' attribute, which the mutation path already classifies as
+        // full-scan — the cache is authoritatively refreshed there, making
+        // per-flush re-evaluation pure amplification. Shadow-hosted closes are
+        // covered instead by resetting the throttle on every authoritative scan
+        // re-cache (R20-07).
+        const connectedButInvalid = intrinsic === true || probeThrew;
+        if (connectedButInvalid) {
+            // R28-03: the throttle clock is the intrinsic time source — a page-
+            // redefined Date.now could otherwise force per-flush composed-tree
+            // re-walks or freeze the throttle shut. On an unverifiable clock the
+            // cached verdict stands and no re-walk happens, matching the
+            // probe-TTL fail-bounded policy (R27-02).
+            const now = intrinsicNow();
+            // R30-01: a missing stamp means never re-evaluated — the first genuine
+            // invalidation must re-walk even inside the first interval after
+            // navigation, or a stale modal verdict persists exactly when cold-load
+            // modal churn is most likely.
+            const lastReeval = modalReevalAt.get(state);
+            if (now === null || (lastReeval !== undefined && now - lastReeval < MODAL_REEVAL_MIN_INTERVAL_MS)) {
+                return cached;
+            }
+            modalReevalAt.set(state, now);
+        }
+        // intrinsic === false (genuine detachment) and non-throwing invalid probes
+        // both land here without throttling — exactly the pre-existing amortized
+        // behavior for genuine modal churn. Lying own isConnected getters never
+        // reach this point at all (R18-06): the intrinsic read above either
+        // validated the cache or reported true detachment.
+        // The cached modal vanished through the one incremental-visible transition
+        // (detachment) or closed without a scan in between. Re-evaluate once and
+        // re-cache — the walk is amortized to genuine modal churn, not per-flush.
+        const reevaluated = findOpenModalDialog(document);
+        state.scanModalDialog = reevaluated;
+        return reevaluated;
+    }
+    /**
+     * Bounded composed containment: is `el` within `root`'s composed subtree?
+     * Light-DOM contains() covers the common case; the shadow-aware walk handles
+     * content composed across shadow boundaries (e.g. focusables inside a modal
+     * dialog's shadow tree or slotted content).
+     */
+    function isComposedlyWithin(el, root) {
+        if (root === el)
+            return true;
+        // R22-04: this proof decides modal implicit-inert admission — an own
+        // contains=()=>true on the modal fail-OPENS it (background candidates
+        // admitted despite browser inertness). Intrinsic containment is immune;
+        // unverifiable falls through to the bounded composed walk, which reads
+        // structure directly.
+        const intrinsic = intrinsicNodeContains();
+        if (typeof intrinsic === 'function') {
+            try {
+                if (intrinsic.call(root, el))
+                    return true;
+            }
+            catch {
+                // fall through to the composed walk
+            }
+        }
+        else {
+            try {
+                if (root.contains(el))
+                    return true;
+            }
+            catch {
+                // fall through to the composed walk
+            }
+        }
+        let current = el;
+        for (let depth = 0; current && depth < 128; depth++) {
+            if (current === root)
+                return true;
+            current = getShadowAwareParent(current);
+        }
+        return false;
+    }
+    /**
+     * Build a focusable entry only when the element satisfies the shared
+     * visibility/enabled/geometry criteria. Used by full scans and incremental
+     * updates so the two paths cannot drift apart.
+     *
+     * `modalDialog` is the batch-memoized result of findOpenModalDialog — callers
+     * compute it once per scan/flush rather than per element. While a modal
+     * dialog is open the browser makes everything outside it implicitly inert;
+     * candidates outside can never receive focus, so they are excluded exactly
+     * like explicitly-inert content (otherwise scoring keeps selecting geometric
+     * decoys behind the dialog and navigation stalls on failed focus attempts).
+     */
+    function isWithinExtensionChrome(el, state) {
+        let current = el;
+        for (let depth = 0; current && depth < 16; depth++) {
+            if (current === state.overlayHost || current === state.announcer)
+                return true;
+            current = getShadowAwareParent(current);
+        }
+        return false;
+    }
+    /**
+     * Resolve focus-group membership over the SAME slot-aware flat-tree ancestry
+     * the movement-time containment checks use (containsShadowAware) and the
+     * incremental insertion path uses (findFocusGroupContainer). Scan-time
+     * depth-tracking resolves DOM-tree ancestry instead, which diverges for
+     * slotted members: a light-DOM button rendering inside a shadow group through
+     * a slot is a member by every movement-time measure yet recorded as ungrouped,
+     * so boundary containment silently drops exactly when the member becomes the
+     * current element.
+     *
+     * Memoization preserves the scan-time exactness economics (R3-1): candidates
+     * are processed in scan order and every intermediate ancestor is cached with
+     * its resolution, so shared chains cost O(1) amortized per element rather than
+     * O(focusables × depth). The per-walk cap matches the incremental path exactly
+     * — one ancestry definition, one container definition, one bound.
+     */
+    function createGroupMembershipResolver() {
+        const cache = new Map();
+        const MAX_CHAIN_ANCESTORS = 256; // aligned with findFocusGroupContainer
+        return function resolve(element) {
+            const existing = cache.get(element);
+            if (existing !== undefined || cache.has(element))
+                return existing ?? null;
+            const chain = [];
+            let current = element;
+            let resolved = null;
+            let depth = 0;
+            while (current && depth < MAX_CHAIN_ANCESTORS) {
+                if (current !== element) {
+                    const hit = cache.get(current);
+                    if (hit !== undefined || cache.has(current)) {
+                        resolved = hit ?? null;
+                        break;
+                    }
+                }
+                if (current.hasAttribute('data-focus-group')) {
+                    // Container-focusable membership in ITSELF matches the prior
+                    // scan-tracker semantics exactly (visit() returns the element
+                    // when it carries the attribute).
+                    resolved = current;
+                    break;
+                }
+                // <body> is inspected BEFORE the walk stops — a page-level group
+                // declared on body is a legitimate container (the scan visits body
+                // like any other element and registers it), so terminating the
+                // climb at body without checking it orphaned the body's own group.
+                // Nothing above body is inspected: html/document-level groups are
+                // outside the contract, matching findFocusGroupContainer.
+                if (current === document.body)
+                    break;
+                chain.push(current);
+                current = getShadowAwareParent(current);
+                depth++;
+            }
+            // Every element passed en route shares the same nearest container —
+            // caching the intermediates is what makes repeated scans over shared
+            // ancestor chains amortized-linear rather than quadratic.
+            for (const intermediate of chain) {
+                if (!cache.has(intermediate))
+                    cache.set(intermediate, resolved);
+            }
+            cache.set(element, resolved);
+            return resolved;
+        };
+    }
+    function buildEligibleFocusableEntry(el, state, modalDialog = null) {
+        if (!el || typeof el.getBoundingClientRect !== 'function') {
+            return null;
+        }
+        if (modalDialog && !isComposedlyWithin(el, modalDialog)) {
+            return null;
+        }
+        // Overlay/live-region internals are extension chrome, not page navigation
+        // content. This also prevents a hostile page that injects focusables into
+        // those fixed containers from consuming the bounded page-scan budget.
+        if (isWithinExtensionChrome(el, state)) {
+            return null;
+        }
+        // Actually-disabled test. The `disabled` IDL property only reflects the
+        // element's own attribute; a control disabled through an ancestor
+        // <fieldset disabled> is unfocusable in reality yet passed the property
+        // check, producing phantom candidates that scoring kept selecting but
+        // HTMLElement.focus() could never focus. `:disabled` implements the
+        // full HTML semantics (fieldset ancestry, optgroup) for form elements
+        // and never matches non-form elements. Intrinsic classification (R24-05):
+        // lying own disabled/matches accessors hide genuine browser-enforced
+        // blocking state, admitting decoys focus() can never reach — where the
+        // engine provably supports :disabled an unverifiable element read fails
+        // closed (ineligible); the IDL fallback remains only for engines without
+        // the pseudo at all.
+        const idlDisabled = !!el.disabled;
+        let actuallyDisabled;
+        if (probePseudoSupport(document, ':disabled') === true) {
+            const intrinsicDisabled = intrinsicMatches(el, ':disabled');
+            if (intrinsicDisabled === null) {
+                return null; // unverifiable eligibility — fail closed
+            }
+            // Belt-and-suspenders composition: the IDL read can ADD blocking (a
+            // genuinely-disabled control stays ineligible even if classification
+            // is interfered with) and can never REMOVE it — in a genuine engine
+            // :disabled is a superset of the IDL state, so this composition is
+            // identical for untampered pages and stricter under tampering.
+            actuallyDisabled = idlDisabled || intrinsicDisabled;
+        }
+        else {
+            // R25-02: an inconclusive probe is fail-closed ineligible, not a
+            // fallback to own matches — the probe receiver is intrinsically
+            // genuine in every real deployment, so inconclusive means either a
+            // genuinely ancient engine (outside the supported GeckoView target)
+            // or active tampering with platform object graphs, and neither
+            // justifies trusting page-controlled classification for a security
+            // gate. The own-IDL `disabled` property read above is retained as
+            // belt-and-suspenders only — it can ADD blocking, never remove it.
+            return null;
+        }
+        // R25-03: visibility/display classification is a browser-enforced
+        // eligibility signal — reading it through page-controllable
+        // window.getComputedStyle lets a replaced global admit invisible decoys
+        // focus() can never reach. The intrinsic capture bypasses the
+        // replacement; unverifiable visibility fails closed (ineligible).
+        const style = intrinsicComputedStyle(el);
+        // R26-01: the declaration object is genuine, but direct property reads
+        // resolve through its prototype accessors — which shared-realm tampering
+        // can redefine AFTER bundle load. The captured getPropertyValue channel
+        // reads genuine declaration state regardless. Unverifiable reads (null)
+        // fail closed like every other axis of this gate — visibility is
+        // browser-enforced blocking state, and eligibility is provable-or-absent.
+        const visibility = style === null ? null : intrinsicStyleProperty(style, 'visibility');
+        const display = style === null ? null : intrinsicStyleProperty(style, 'display');
+        if (style === null ||
+            visibility === null ||
+            display === null ||
+            visibility === 'hidden' ||
+            visibility === 'collapse' ||
+            display === 'none' ||
+            actuallyDisabled ||
+            hasAriaHiddenAncestor(el) ||
+            hasInertAncestor(el, modalDialog)) {
+            return null;
+        }
+        const entry = { element: el, groupId: null };
+        updateEntryGeometry(entry, state);
+        const minSize = state.config.minElementSize ?? 1;
+        if (!entry.rect ||
+            entry.width <= 1 ||
+            entry.height <= 1 ||
+            entry.width < minSize ||
+            entry.height < minSize) {
+            return null;
+        }
+        return entry;
+    }
+    /**
+     * Refresh the list of focusable elements in the state.
+     * Scans DOM for elements matching focusableSelector and updates geometry.
+     * Supports Shadow DOM traversal and virtual scroll detection.
+     *
+     * @param state - Global state object
+     */
+    function refreshFocusables(state) {
+        // R30-02: scan timing uses the intrinsic clock like every other security-
+        // path read — an own performance.now replacement that throws would
+        // otherwise escape at scan entry, killing every refresh on the page.
+        // Null clock degrades to no timing sample rather than no scan.
+        const startTime = intrinsicNow();
+        const config = state.config;
+        const focusGroupsEnabled = config.focusGroups?.enabled !== false;
+        // Style/class mutations can change which ancestor is scrollable. WeakMap
+        // entries cannot be selectively invalidated, so a dirty refresh starts a
+        // fresh scroll-key cache rather than reusing stale overflow groupings.
+        if (state.dirty) {
+            state.scrollCache = new WeakMap();
+        }
+        // Use Shadow DOM traversal if enabled, otherwise a lazy bounded light-DOM scan.
+        // Group membership resolves per-candidate through the memoized flat-tree
+        // resolver (see createGroupMembershipResolver) — the same ancestry
+        // definition movement-time containment uses, exact at any depth, with
+        // amortized-linear cost from chain caching.
+        let nodes;
+        const groupContainers = [];
+        const scanModals = [];
+        let scanHasDialogOrShadow = true; // deep-scan mode collects modals regardless
+        const membershipResolver = focusGroupsEnabled ? createGroupMembershipResolver() : null;
+        if (config.traverseShadowDom) {
+            nodes = findFocusablesDeep(document, config, groupContainers, undefined, undefined, undefined, 0, scanModals);
+            debugLog(log$c, `shadow DOM traversal found ${nodes.length} focusables`);
+        }
+        else {
+            // Lazy, budget-bounded light scan (rather than querySelectorAll, which
+            // materializes the full match list) so a hostile page cannot force a
+            // complete DOM enumeration before the cap below. Light-only by design
+            // (R9-5): shadow content cannot consume this budget and starve light
+            // candidates — modal discovery runs as a separate pass with its own
+            // budget below.
+            const collected = [];
+            let sawDialog = false;
+            let sawShadowHost = false;
+            walkElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el, _depth) => {
+                // Per-element exception isolation (R14-01): own throwing
+                // matches/hasAttribute/tagName/shadowRoot properties abort the
+                // whole light scan otherwise — this visitor has no outer catch at
+                // all, so the throw escapes refreshFocusables. A throwing element
+                // is a non-match; it can only degrade its own page.
+                try {
+                    // Cheap one-read-per-element signals that gate the modal pass
+                    // below: without any dialog or shadow host in the light tree the
+                    // composed pass provably finds nothing, and most pages skip it.
+                    // Intrinsic signal reads (R23-05): these cheap gates decide
+                    // whether the composed modal pass runs at all — own reads
+                    // would let a lying element suppress the very scan that
+                    // discovers its modality. Unverifiable reads fail toward
+                    // RUNNING the pass (cost-positive, bounded, correctness-closed).
+                    if (!sawDialog) {
+                        const tagGet = intrinsicTagNameGet();
+                        let tag = null;
+                        let tagVerifiable = true;
+                        try {
+                            tag =
+                                typeof tagGet === 'function'
+                                    ? tagGet.call(el)
+                                    : el.tagName;
+                            if (typeof tagGet !== 'function')
+                                tagVerifiable = false;
+                        }
+                        catch {
+                            tagVerifiable = false;
+                        }
+                        if (tag === 'DIALOG' || !tagVerifiable)
+                            sawDialog = true;
+                    }
+                    // The extension's own overlay host always carries an open shadow
+                    // root; counting it would defeat this gate in every production
+                    // page. It is extension chrome, not page content (R10-01).
+                    if (!sawShadowHost && el !== state.overlayHost) {
+                        const gateShadowGet = intrinsicShadowRootGet();
+                        let hostShadow = null;
+                        let shadowVerifiable = true;
+                        try {
+                            hostShadow =
+                                typeof gateShadowGet === 'function'
+                                    ? gateShadowGet.call(el)
+                                    : el.shadowRoot;
+                            if (typeof gateShadowGet !== 'function')
+                                shadowVerifiable = false;
+                        }
+                        catch {
+                            shadowVerifiable = false;
+                        }
+                        if (hostShadow || !shadowVerifiable)
+                            sawShadowHost = true;
+                    }
+                    if (focusGroupsEnabled)
+                        collectGroupContainer(el, groupContainers);
+                    if (el.matches(focusableSelector)) {
+                        collected.push(el);
+                    }
+                }
+                catch {
+                    return;
+                }
+            });
+            scanHasDialogOrShadow = sawDialog || sawShadowHost;
+            nodes = collected;
+        }
+        debugLog(log$c, `candidate nodes found: ${nodes.length}`);
+        // Add iframes if iframe support is enabled. Lazy bounded scan (rather than
+        // querySelectorAll, which materializes the full match list) so a hostile page
+        // cannot force a complete enumeration on this opt-in path either.
+        if (config.iframeSupport && config.iframeSupport.enabled) {
+            // Probe-validate the selector once per refresh on a detached element
+            // (R13-04), mirroring detectVirtualContainers: an invalid-but-
+            // complexity-passing selector otherwise throws on the first element of
+            // EVERY refresh and the catch below emits an unthrottled prod-retained
+            // warn at mutation cadence.
+            const iframeProbe = document.createElement('div');
+            const selector = config.iframeSupport.selector || 'iframe';
+            let selectorValid = false;
+            try {
+                iframeProbe.matches(selector);
+                selectorValid = true;
+            }
+            catch {
+                warnThrottled(log$c, 'iframe-selector-invalid', 10000, 'iframe selector invalid; skipping iframe scan');
+            }
+            try {
+                const existing = new Set(nodes);
+                // Container DISCOVERY was completed by the primary scan; membership
+                // for these extra matches resolves per-candidate in the eligibility
+                // loop below through the same flat-tree resolver as everything else.
+                if (selectorValid) {
+                    walkElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el, _depth) => {
+                        // Per-element isolation (R14-01) — the probe validates
+                        // selector SYNTAX, not element behavior; own throwing
+                        // matches/hasAttribute properties must not abort the walk.
+                        try {
+                            if (el.matches(selector) && !existing.has(el)) {
+                                existing.add(el);
+                                nodes.push(el);
+                            }
+                        }
+                        catch {
+                            return;
+                        }
+                    });
+                }
+            }
+            catch (err) {
+                warnThrottled(log$c, 'iframe-selector-scan-failed', 10000, 'iframe selector scan failed', err);
+            }
+        }
+        // Bound the candidate list before the per-node getComputedStyle/geometry
+        // pass below — without this, a page rendering millions of focusable elements
+        // would make every refresh a DoS.
+        nodes = capFocusableNodes(nodes);
+        const results = [];
+        // Reset groups for fresh discovery
+        // We keep the objects if possible to preserve state (lastFocused), but for now simpler to rebuild
+        // TODO: Optimize to preserve group state across refreshes
+        const oldGroups = state.focusGroups || Object.create(null);
+        // Null-prototype map — focus-group ids are page-controlled (`data-focus-group`),
+        // so a plain `{}` would let keys like `__proto__`/`constructor` resolve to
+        // inherited members and throw on `group.addMember`. See core/state.ts.
+        state.focusGroups = Object.create(null);
+        let instantiatedGroups = 0;
+        const discoverFocusGroup = (groupContainer) => {
+            // getAttribute is attacker-overridable per element (R15-03): a throwing
+            // container is skipped — its members degrade to ungrouped rather than
+            // aborting the refresh mid-scan.
+            let attr;
+            try {
+                attr = groupContainer.getAttribute('data-focus-group');
+            }
+            catch {
+                return null;
+            }
+            // Non-string malicious returns (R16-02): an overridden getAttribute
+            // need not throw — returning an object breaks parseFocusGroupAttribute
+            // mid-refresh with the group map already reset.
+            if (typeof attr !== 'string')
+                return null;
+            const parsed = parseFocusGroupAttribute(attr);
+            if (!parsed || !parsed.id) {
+                return null;
+            }
+            let group = state.focusGroups[parsed.id];
+            if (!group) {
+                // Enforce the instantiation cap here — not only at container
+                // collection — so members of containers beyond the cap cannot
+                // bypass it by materializing additional FocusGroup objects.
+                if (instantiatedGroups >= MAX_FOCUS_GROUP_CONTAINERS) {
+                    warnThrottled(log$c, 'focus-group-container-cap', 10000, `focus-group container cap ${MAX_FOCUS_GROUP_CONTAINERS} reached; treating further members as ungrouped`);
+                    return null;
+                }
+                // Restore old group state if available to keep lastFocused
+                const oldGroup = oldGroups[parsed.id];
+                group = new FocusGroup(parsed.id, groupContainer, parsed.options);
+                if (oldGroup) {
+                    group.lastFocused = oldGroup.lastFocused;
+                }
+                state.focusGroups[parsed.id] = group;
+                instantiatedGroups++;
+                return group;
+            }
+            if (group.element !== groupContainer) {
+                // Duplicate ids must not merge physically separate containers into
+                // the first group's containment boundary. Fail closed: the first
+                // container owns the id for this scan and later duplicates are
+                // treated as ordinary ungrouped content.
+                warnThrottled(log$c, 'duplicate-focus-group-id', 10000, `duplicate data-focus-group id "${parsed.id}" ignored`);
+                return null;
+            }
+            return group;
+        };
+        // Register group containers independently of whether they are themselves
+        // focusable. Nested groups otherwise only come into existence when a
+        // descendant happens to be focusable, leaving ancestors absent from the
+        // hierarchy and breaking boundary/enter inheritance.
+        if (focusGroupsEnabled) {
+            for (const el of new Set(groupContainers)) {
+                discoverFocusGroup(el);
+            }
+        }
+        // Modal discovery in light-scan mode: inertness scoping is orthogonal to
+        // focusable traversal policy (the browser inerts the light document for a
+        // shadow-hosted modal regardless of host config), so a bounded modal-only
+        // composed pass completes discovery. It runs under its OWN budget (R9-5):
+        // sharing the candidate budget would let a large shadow tree starve light
+        // focusable coverage. In deep-scan mode the deep walker already collected
+        // modals across the shadow tree for free.
+        if (!config.traverseShadowDom && scanHasDialogOrShadow) {
+            try {
+                walkComposedElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el) => {
+                    if (isModalDialog(el))
+                        scanModals.push(el);
+                });
+            }
+            catch {
+                // walker failure degrades to light-only modal filtering
+            }
+        }
+        const scanModalDialog = topmostModal(scanModals);
+        // Cache for O(1) incremental-flush reuse: modal state changes only through
+        // paths that force this scan to re-run (open is full-refresh-classified),
+        // so the cached value stays authoritative between scans. See R8-6.
+        state.scanModalDialog = scanModalDialog;
+        // An authoritative scan resets the re-evaluation throttle (R20-07/R21-02):
+        // a window armed under a previous dialog must not suppress the first
+        // invalid-probe re-evaluation of the freshly cached one — the
+        // shadow-hosted-close edge where no document-observed 'open' mutation
+        // ever fires.
+        modalReevalAt.delete(state);
+        // Chain-registration completion set: an element enters once its inclusive
+        // upward group-container chain has been registered, so each ancestor
+        // segment is walked at most once per scan regardless of how many
+        // candidates share it.
+        // Same 256-ancestor bound as the membership resolver and incremental
+        // insertion path — one ancestry definition, one bound, everywhere.
+        const MAX_GROUP_CHAIN_ANCESTORS = 256;
+        const chainCompleted = new Set();
+        for (let i = 0; i < nodes.length; i++) {
+            const el = nodes[i];
+            if (!el)
+                continue;
+            // Per-candidate isolation (R15-02): buildEligibleFocusableEntry reads
+            // attacker-overridable properties (disabled, getAttribute, ancestor
+            // traversal) — one throwing element must not abort the batch midway
+            // through state reassignment, desynchronizing groups and candidates.
+            let entry;
+            try {
+                entry = buildEligibleFocusableEntry(el, state, scanModalDialog);
+            }
+            catch {
+                continue;
+            }
+            if (!entry) {
+                continue;
+            }
+            entry.index = i;
+            // Off-screen elements remain in the candidate list — many apps host
+            // legitimate off-screen content (carousels, virtual lists). The
+            // scorer applies an OFFSCREEN_PENALTY rather than excluding them.
+            // Focus Group Logic — membership resolved over slot-aware flat-tree
+            // ancestry, the same definition movement-time containment and the
+            // incremental insertion path use. A slotted member rendering inside a
+            // shadow group is a member by every measure; the DOM-depth tracker
+            // semantic it replaces could not represent slot reparenting. The
+            // memoized resolver keeps the amortized-linear scan cost the tracker
+            // was introduced for.
+            try {
+                const groupContainer = membershipResolver ? membershipResolver(el) : null;
+                if (groupContainer) {
+                    discoverFocusGroup(groupContainer)?.addMember(entry);
+                    // Enclosing-chain registration: the resolver can discover a
+                    // shadow-internal container through slot-aware ancestry even
+                    // when shadow scanning is off — the scan never visited that
+                    // container or the intermediate ones above it. Hierarchy
+                    // linking is dotted-id based, so a missing intermediate (e.g.
+                    // menu.section between menu.section.items and menu) silently
+                    // disconnects the member from outer containment rules. Walk
+                    // the container's slot-aware ancestry and register every
+                    // group container up to the scan boundary. Registration is
+                    // idempotent and each segment is walked once per scan via
+                    // chainCompleted — a completed ancestor implies its whole
+                    // inclusive upward chain is already registered, so the walk
+                    // stops there. This registers CONTAINERS only: no shadow
+                    // focusable becomes eligible in light-scan mode.
+                    let chainNode = groupContainer;
+                    let chainDepth = 0;
+                    while (chainNode && chainDepth < MAX_GROUP_CHAIN_ANCESTORS) {
+                        if (chainCompleted.has(chainNode))
+                            break;
+                        chainCompleted.add(chainNode);
+                        if (chainNode !== groupContainer && chainNode.hasAttribute('data-focus-group')) {
+                            discoverFocusGroup(chainNode);
+                        }
+                        if (chainNode === document.body)
+                            break;
+                        chainNode = getShadowAwareParent(chainNode);
+                        chainDepth++;
+                    }
+                }
+            }
+            catch {
+                // ungrouped membership is the fail-safe for a throwing container
+            }
+            results.push(entry);
+        }
+        // Build parent/child relationships after all groups are discovered. Without
+        // this, entries carry groupPath metadata but FocusGroup.parent/children stay
+        // empty and boundary/enter semantics cannot walk the hierarchy.
+        buildGroupHierarchy(state.focusGroups);
+        // Rebind preserved enterMode=last memory to the fresh entry objects.
+        // Entries are rebuilt on every scan, so object identity from the previous
+        // scan is stale even when the same element survived. Memory for elements
+        // that are no longer eligible members (hidden, disabled, removed, or now
+        // outside the group) must be dropped rather than pointing navigation at
+        // an ineligible target.
+        for (const group of Object.values(state.focusGroups)) {
+            const remembered = group.lastFocused;
+            if (!remembered)
+                continue;
+            group.lastFocused = group.members.find((member) => member.element === remembered.element) ?? null;
+        }
+        // Update indices in final array
+        results.forEach((entry, index) => {
+            entry.index = index;
+        });
+        state.focusables = results;
+        state.focusableElements = results.map((item) => item.element);
+        // Rebuild the element→entry index wholesale: entries are new objects each
+        // scan, so stale mappings must not survive.
+        const entryIndex = new WeakMap();
+        results.forEach((entry) => entryIndex.set(entry.element, entry));
+        state.focusableEntryByElement = entryIndex;
+        state.focusableCount = results.length;
+        // Timestamp every completed scan, not only caller-triggered recovery scans.
+        // Keydown/focus throttling otherwise cannot see mutation-driven refreshes
+        // and may immediately duplicate the same expensive DOM walk.
+        // R29-01: the stamp must live in the same clock domain as every reader —
+        // the intrinsic monotonic clock. An epoch write against monotonic reads
+        // yields permanently negative intervals, freezing the recovery throttles
+        // after the first ordinary scan. Null clock: keep the previous stamp —
+        // the scan cost was paid, but no honest time exists to record it; the
+        // prior stamp is the most conservative available approximation.
+        const scanStamp = intrinsicNow();
+        if (scanStamp !== null)
+            state.lastRefreshTime = scanStamp;
+        state.currentIndex = state.focusableElements.indexOf(getActiveElement());
+        syncIntersectionObserver(state);
+        // Update lastFocused for active group
+        if (state.currentIndex !== -1) {
+            const activeEntry = state.focusables[state.currentIndex];
+            if (activeEntry && activeEntry.groupId) {
+                const group = state.focusGroups[activeEntry.groupId];
+                if (group) {
+                    group.updateLastFocused(activeEntry);
+                }
+            }
+        }
+        // Record refresh timing into state.perf and warn on slow refreshes.
+        // Null clock (or a null start) yields no honest duration — skip the
+        // timing sample entirely rather than recording a lie or, worse, letting
+        // a throwing replacement escape the refresh at scan exit.
+        const endTime = intrinsicNow();
+        const duration = startTime !== null && endTime !== null ? endTime - startTime : null;
+        if (state.perf && duration !== null) {
+            state.perf.refreshCount++;
+            state.perf.totalRefreshTime += duration;
+            state.perf.averageRefreshTime = state.perf.totalRefreshTime / state.perf.refreshCount;
+            state.perf.lastRefreshTime = duration;
+            if (duration > SLOW_REFRESH_THRESHOLD_MS) {
+                state.perf.slowRefreshCount++;
+                warnThrottled(log$c, 'slow-focusable-refresh', 10000, `slow refresh: ${duration.toFixed(2)}ms (${results.length} elements)`);
+            }
+        }
+        // A completed full scan consumes every pending DOM-dirty signal and rebuilds
+        // every entry object. Cached directional candidates would otherwise keep
+        // references to the previous scan's entries, making the forced retry in the
+        // key handler reuse exactly the stale result it was meant to escape.
+        invalidatePrecomputedTargets(state);
+        state.dirty = false;
+    }
+    /**
+     * Simulate pointer events (hover) for an element transition.
+     * Dispatches mouseout/mouseleave on oldEl and mouseover/mouseenter on newEl.
+     *
+     * @param oldEl - Element losing focus
+     * @param newEl - Element gaining focus
+     */
+    function simulatePointerEvents(oldEl, newEl) {
+        if (oldEl) {
+            try {
+                oldEl.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, cancelable: true, view: window }));
+                oldEl.dispatchEvent(new MouseEvent('mouseleave', { bubbles: false, cancelable: false, view: window }));
+            }
+            catch {
+                /* ignore */
+            }
+        }
+        if (newEl) {
+            try {
+                newEl.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, cancelable: true, view: window }));
+                newEl.dispatchEvent(new MouseEvent('mouseenter', { bubbles: false, cancelable: false, view: window }));
+                // Some sites might need mousemove to trigger tooltips
+                newEl.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, cancelable: true, view: window }));
+            }
+            catch {
+                /* ignore */
+            }
+        }
+    }
+    /**
+     * Focus the initial element on the page.
+     *
+     * @param force - Force focus even if something is already focused
+     * @param state - Global state object
+     * @returns True if element was focused
+     */
+    function focusInitialElement(force, state) {
+        if (!state.focusables || state.focusables.length === 0) {
+            return false;
+        }
+        getActiveElement();
+        const firstEntry = state.focusables[0];
+        if (!firstEntry || !firstEntry.element) {
+            return false;
+        }
+        try {
+            firstEntry.element.focus({ preventScroll: true });
+            return true;
+        }
+        catch {
+            try {
+                firstEntry.element.focus();
+                return true;
+            }
+            catch {
+                return false;
+            }
+        }
+    }
+    /**
+     * Insert a new focusable entry into the state.
+     * LLM 2: Incremental diffing for attribute mutations.
+     *
+     * @param el - Element to insert
+     * @param state - Global state object
+     */
+    function insertEntry(el, state, modalDialog) {
+        if (!el || typeof el.getBoundingClientRect !== 'function') {
+            return;
+        }
+        if (state.focusables.length >= MAX_FOCUSABLE_NODES) {
+            warnThrottled(log$c, 'incremental-focusable-cap', 10000, `focusable cap ${MAX_FOCUSABLE_NODES} reached; incremental insert skipped`);
+            return;
+        }
+        // undefined = caller did not batch-hoist discovery (direct external callers);
+        // null is a meaningful batch result (no modal open) and must NOT recompute.
+        // The lazy path resolves through the same scan cache as flush batching so
+        // direct callers cannot bypass the per-flush cost discipline.
+        const entry = buildEligibleFocusableEntry(el, state, modalDialog === undefined ? resolveFlushModalDialog(state) : modalDialog);
+        if (!entry) {
+            return;
+        }
+        // Handle focus groups
+        const groupContainer = state.config.focusGroups?.enabled !== false ? findFocusGroupContainer(el) : null;
+        if (groupContainer) {
+            // Same guard as the full-scan discoverFocusGroup (R17-04): getAttribute
+            // is attacker-overridable — a throwing read or non-string malicious
+            // return must degrade this insertion to ungrouped, not escape the
+            // incremental path.
+            let attr;
+            try {
+                attr = groupContainer.getAttribute('data-focus-group');
+            }
+            catch {
+                attr = null;
+            }
+            const parsed = typeof attr === 'string' ? parseFocusGroupAttribute(attr) : null;
+            if (parsed && parsed.id) {
+                const group = state.focusGroups[parsed.id];
+                // Duplicate data-focus-group ids are fail-closed during full scans:
+                // the first container owns the id. Incremental insertion must not
+                // bypass that by merging members from a later duplicate container.
+                if (group && group.element === groupContainer) {
+                    group.addMember(entry);
+                }
+            }
+        }
+        // Keep incremental insertion in document order. Appending a newly focusable
+        // earlier sibling corrupts wrap ordering and enterMode=first semantics until
+        // the next full scan.
+        let insertAt = state.focusables.length;
+        for (let i = 0; i < state.focusables.length; i++) {
+            const existing = state.focusables[i]?.element;
+            if (!existing)
+                continue;
+            try {
+                if ((el.compareDocumentPosition(existing) & 4) !== 0) {
+                    insertAt = i;
+                    break;
+                }
+            }
+            catch {
+                // Detached/cross-document nodes fall back to append order.
+            }
+        }
+        invalidatePrecomputedTargets(state);
+        state.focusables.splice(insertAt, 0, entry);
+        state.focusableElements.splice(insertAt, 0, el);
+        state.focusableEntryByElement.set(el, entry);
+        // The splice shifts every entry at/after insertAt one position up. If the
+        // focused element sat at or past the insertion point, currentIndex must
+        // shift with it — otherwise it silently points at the inserted element
+        // (removeEntry already maintains the mirror-image invariant).
+        if (state.currentIndex >= insertAt) {
+            state.currentIndex += 1;
+        }
+        // Re-index all entries
+        state.focusables.forEach((e, i) => (e.index = i));
+        state.focusableCount = state.focusables.length;
+        observeNewElement(state, el);
+        debugLog(log$c, 'inserted entry', describeElement(el));
+    }
+    /**
+     * Remove a focusable entry from the state by index.
+     * LLM 2: Incremental diffing for attribute mutations.
+     *
+     * @param idx - Index to remove
+     * @param state - Global state object
+     */
+    function removeEntry(idx, state) {
+        if (idx < 0 || idx >= state.focusables.length) {
+            return;
+        }
+        const entry = state.focusables[idx];
+        if (!entry)
+            return;
+        debugLog(log$c, 'removing entry', describeElement(entry.element));
+        // Remove from focus group
+        if (entry.groupId) {
+            const group = state.focusGroups[entry.groupId];
+            if (group) {
+                group.removeMember(entry);
+            }
+        }
+        invalidatePrecomputedTargets(state);
+        state.focusables.splice(idx, 1);
+        state.focusableElements.splice(idx, 1);
+        state.focusableEntryByElement.delete(entry.element);
+        unobserveElement(state, entry.element);
+        if (state.lastFocusedElement === entry.element) {
+            state.lastFocusedElement = null;
+        }
+        // Re-index
+        state.focusables.forEach((e, i) => (e.index = i));
+        state.focusableCount = state.focusables.length;
+        // Update currentIndex if needed
+        if (state.currentIndex === idx) {
+            state.currentIndex = -1;
+        }
+        else if (state.currentIndex > idx) {
+            state.currentIndex--;
+        }
+    }
+    /**
+     * Refresh focusables based on attribute mutations (incremental update).
+     * LLM 2: Only updates elements that changed, avoiding full DOM scan.
+     * FIX (MEDIUM): Check visibility and disabled state, not just selector match
+     *
+     * @param state - Global state object
+     * @param mutationList - List of mutations from MutationObserver
+     */
+    function refreshAttributes(state, mutationList) {
+        if (mutationList.length > 0) {
+            // Attribute mutations can alter membership or attribute-selector-based
+            // layout. Even when the incremental path is sufficient for scan
+            // membership, directional caches keyed to the prior entries are not.
+            invalidatePrecomputedTargets(state);
+        }
+        // Batch-hoisted AND scan-cached: the cached scan value is authoritative
+        // between full scans (see resolveFlushModalDialog), so a modal-free page
+        // pays nothing per flush instead of a full composed walk at debounce cadence.
+        const flushModalDialog = resolveFlushModalDialog(state);
+        for (const mutation of mutationList) {
+            if (mutation.type === 'attributes') {
+                // Per-record isolation (R15-04): matches/eligibility/insertion all
+                // read attacker-overridable element properties. One throwing
+                // mutation target must not abort the rest of the batch nor escape
+                // into the observer callback as an unthrottled warn per flush —
+                // the record degrades to a no-op.
+                try {
+                    const el = mutation.target;
+                    const idx = state.focusableElements.indexOf(el);
+                    // FIX (MEDIUM): Check both selector AND visibility/disabled state
+                    const matchesSelector = el.matches && el.matches(focusableSelector);
+                    let isFocusableNow = false;
+                    if (matchesSelector) {
+                        // Reuse the exact full-scan visibility/disabled/geometry logic,
+                        // including inherited aria-hidden and minElementSize.
+                        isFocusableNow = buildEligibleFocusableEntry(el, state, flushModalDialog) !== null;
+                    }
+                    if (idx === -1 && isFocusableNow) {
+                        // Element became focusable
+                        insertEntry(el, state, flushModalDialog);
+                    }
+                    else if (idx !== -1 && !isFocusableNow) {
+                        // Element no longer focusable (hidden, disabled, or removed from DOM)
+                        removeEntry(idx, state);
+                    }
+                    else if (idx !== -1) {
+                        // Element still focusable, update geometry
+                        const entry = state.focusables[idx];
+                        if (entry)
+                            updateEntryGeometry(entry, state);
+                    }
+                }
+                catch {
+                    continue;
+                }
+            }
+        }
+        debugLog(log$c, `incremental refresh complete: ${state.focusables.length} focusables`);
+    }
+
+    /**
+     * Focus recovery and overlay update helpers for Spatial Navigation System
+     *
+     * These utilities are extracted from handlers.ts to reduce coupling
+     * and prevent circular dependencies with observer.ts.
+     */
+    const log$b = createLogger('Focus');
+    /**
+     * Minimum interval between expensive preview computations that were not caused
+     * by spatial navigation. Browser-generated focus events are `isTrusted` even
+     * when a page initiated them with `element.focus()`, so without this bound a
+     * page can cycle focus and turn each animation frame into four directional
+     * scoring passes. Navigation-driven updates bypass the throttle because the
+     * chevrons are part of immediate D-pad feedback; cached computations are cheap
+     * and also bypass it.
+     */
+    const EXPENSIVE_PREVIEW_MIN_INTERVAL_MS = 250;
+    const SUPPRESSED_WARNING_MIN_INTERVAL_MS = 1000;
+    const expensivePreviewAt = new WeakMap();
+    const suppressedWarningAt = new WeakMap();
+    function hasFreshPreviewCache(target, state, now) {
+        const index = state.focusableElements.indexOf(target);
+        if (index === -1 || !state.precomputedTargets)
+            return false;
+        if (state.config.precomputeCandidates === false)
+            return false;
+        const timeout = state.config.precomputeCacheTimeout ?? 500;
+        return (state.precomputedForIndex === index &&
+            !state.dirty &&
+            now - (state.precomputedTimestamp || 0) < timeout);
+    }
+    function isNavigationDrivenFocus(target, state, now) {
+        const lastMove = state.lastMove;
+        if (!lastMove || now - lastMove.timestamp > EXPENSIVE_PREVIEW_MIN_INTERVAL_MS)
+            return false;
+        return state.focusableElements.indexOf(target) === lastMove.toIndex;
+    }
+    /**
+     * Run the expensive 4-direction preview computation under the shared throttle:
+     * fresh precomputed cache, navigation-driven focus, or the minimum interval.
+     * Page-initiated focus cycling is already routed through here — and the
+     * page-dispatchable host bridge handlers must be as well, since alternating
+     * `spatnav-clear-suppress`/`spatnav-engage-overlay` events would otherwise
+     * sustain near-continuous directional scoring with no user input.
+     */
+    function updatePreviewVisualsThrottled(target, state) {
+        // R28-02: the expensive-preview throttle and its freshness inputs run on
+        // the intrinsic clock — page-initiated trusted focus events can arrive
+        // in a loop, and a redefined Date.now could reset the gate to per-event
+        // four-direction scoring. Null clock stays throttled (skip the preview).
+        const now = intrinsicNow();
+        if (now === null)
+            return;
+        const cacheFresh = hasFreshPreviewCache(target, state, now);
+        const navigationDriven = isNavigationDrivenFocus(target, state, now);
+        // R30-01: a missing stamp means the expensive pass has never run — not
+        // that it ran at time origin. Zero-init would wrongly suppress the first
+        // preview in the first interval after navigation.
+        const lastExpensivePreview = expensivePreviewAt.get(state);
+        if (cacheFresh ||
+            navigationDriven ||
+            lastExpensivePreview === undefined ||
+            now - lastExpensivePreview >= EXPENSIVE_PREVIEW_MIN_INTERVAL_MS) {
+            const dirMap = directionByName;
+            updatePreviewVisuals(target, null, findDirectionalCandidate, dirMap, describeElement, state);
+            if (!cacheFresh)
+                expensivePreviewAt.set(state, now);
+        }
+    }
+    /**
+     * Schedule an overlay update with requestAnimationFrame.
+     * Respects overlay suppression state for focus-exit scenarios.
+     *
+     * @param target - Target element to highlight
+     * @param state - Global state object
+     */
+    function scheduleOverlayUpdate(target, state) {
+        if (!isCurrentInstall(state.handlerId))
+            return;
+        if (state.overlaySuppressed) {
+            // [diag] If "ring vanished" coincides with this branch firing,
+            // the bug is upstream — someone set `overlaySuppressed = true`
+            // before scroll-tracking could re-position. Cross-reference the
+            // adjacent "suppressOverlay(reason=...)" log to identify the
+            // culprit.
+            // Promoted to log.warn so prod traces show when scheduleOverlayUpdate
+            // is gated (this is THE smoking-gun signal for "ring should be
+            // visible but isn`t" reports).
+            // R29-04: same intrinsic-clock migration as warnThrottled — null
+            // stays throttled rather than risking per-event console writes.
+            const now = intrinsicNow();
+            const lastSuppressedWarn = suppressedWarningAt.get(state);
+            if (now !== null &&
+                (lastSuppressedWarn === undefined ||
+                    now - lastSuppressedWarn >= SUPPRESSED_WARNING_MIN_INTERVAL_MS)) {
+                suppressedWarningAt.set(state, now);
+                log$b.warn(`scheduleOverlayUpdate: SKIPPED — overlaySuppressed=true target=${safeTagName(target)}`);
+            }
+            // Ensure no pending overlay update re-shows the overlay after an exit.
+            if (state.updateTimer) {
+                cancelAnimationFrame(state.updateTimer);
+                state.updateTimer = null;
+            }
+            if (target && target.nodeType === 1) {
+                state.lastFocusedElement = target;
+            }
+            return;
+        }
+        if (state.updateTimer) {
+            cancelAnimationFrame(state.updateTimer);
+        }
+        state.updateTimer = requestAnimationFrame(function () {
+            if (!isCurrentInstall(state.handlerId)) {
+                state.updateTimer = null;
+                return;
+            }
+            if (state.overlaySuppressed) {
+                state.updateTimer = null;
+                return;
+            }
+            showOverlay(target, state, true);
+            updatePreviewVisualsThrottled(target, state);
+            // Update instrumentation for tests
+            if (state.instrumentation) {
+                state.instrumentation.lastActive = describeElement(target) || 'EMPTY_DESC';
+                state.instrumentation.lastOverlay = describeElement(target);
+                state.instrumentation.activeIndex = state.focusableElements
+                    ? state.focusableElements.indexOf(target)
+                    : -1;
+                state.instrumentation.lastUpdate = Date.now();
+            }
+            if (target && target.nodeType === 1) {
+                state.lastFocusedElement = target;
+            }
+            state.updateTimer = null;
+        });
+    }
+    /**
+     * Store the current focus position as a hint for recovery.
+     * Called before DOM mutations to preserve geometric position.
+     * This prevents "popping to top" when virtual scroll recycles the focused element.
+     *
+     * @param state - Global state object
+     */
+    function storePositionHint(state) {
+        const active = getActiveElement();
+        if (!active || !(active instanceof HTMLElement)) {
+            return;
+        }
+        const currentIndex = state.focusableElements.indexOf(active);
+        if (currentIndex === -1) {
+            return;
+        }
+        const entry = state.focusables[currentIndex];
+        if (!entry || !entry.rect) {
+            return;
+        }
+        state.lastFocusPosition = {
+            centerX: entry.centerX,
+            centerY: entry.centerY,
+            top: entry.top,
+            left: entry.left,
+            elementDesc: describeElement(active),
+            timestamp: intrinsicNow() ?? 0,
+        };
+        {
+            debugLog(log$b, `Stored position hint: ${state.lastFocusPosition.elementDesc} at (${entry.centerX.toFixed(0)}, ${entry.centerY.toFixed(0)})`);
+        }
+    }
+    /**
+     * Suppress the focus overlay while focus is treated as having left web content.
+     *
+     * This is an internal state transition, not a page-command surface. In
+     * particular, untrusted documents must not be able to trigger it merely by
+     * dispatching the outbound `spatialNavigationExit` notification event. For
+     * real internal boundary exits the helper starts the bounded auto-recovery
+     * timer: if focus is still on a real element after host scrolling settles,
+     * the ring returns; if focus genuinely moved to browser/native chrome, it
+     * stays hidden.
+     */
+    function safeActiveTag() {
+        try {
+            return safeTagName(document.activeElement);
+        }
+        catch {
+            return '(unknown)';
+        }
+    }
+    function suppressOverlay(state, reason) {
+        const now = intrinsicNow();
+        const lastSuppressedWarn = suppressedWarningAt.get(state);
+        if (now !== null &&
+            (lastSuppressedWarn === undefined || now - lastSuppressedWarn >= SUPPRESSED_WARNING_MIN_INTERVAL_MS)) {
+            suppressedWarningAt.set(state, now);
+            log$b.warn(`suppressOverlay(reason=${reason}) scrollY=${window.scrollY} active=${safeActiveTag()}`);
+        }
+        state.overlaySuppressed = true;
+        if (state.updateTimer) {
+            cancelAnimationFrame(state.updateTimer);
+            state.updateTimer = null;
+        }
+        hideOverlay(state);
+        hidePreviewElements(state);
+        debugLog(log$b, `overlay suppressed (${reason})`);
+        if (state.suppressRecoveryTimer != null) {
+            clearTimeout(state.suppressRecoveryTimer);
+            state.suppressRecoveryTimer = null;
+        }
+        if (reason !== 'spatialNavigationExit')
+            return;
+        state.suppressRecoveryTimer = setTimeout(() => {
+            state.suppressRecoveryTimer = null;
+            if (!isCurrentInstall(state.handlerId))
+                return;
+            if (!state.overlaySuppressed)
+                return;
+            const active = getActiveElement();
+            if (!active || active === document.body || active === document.documentElement) {
+                return;
+            }
+            if (!(active instanceof HTMLElement))
+                return;
+            state.overlaySuppressed = false;
+            infoLog(log$b, 'suppressOverlay auto-recover firing', {
+                activeTag: active.tagName.toLowerCase(),
+            });
+            showOverlay(active, state);
+            debugLog(log$b, 'overlay auto-recovered after spatialNavigationExit settle');
+        }, 350);
+    }
+    /**
+     * Atomically clear `overlaySuppressed` AND any pending auto-recover timer.
+     *
+     * Centralizes the cleanup that the four ad-hoc clear sites used to
+     * duplicate (with subtly different completeness): the moveInDirection
+     * entry point, the auto-recover timer callback, the
+     * `spatnav-clear-suppress` event listener, and the
+     * `spatnav-engage-overlay` event listener. The latter two cancelled the
+     * pending timer; the former two did not. If a new
+     * `spatialNavigationExit` auto-recover is pending and the user
+     * successfully D-pads to a new target (movement.ts:247), the orphan
+     * timer would fire 350ms later, observe `!overlaySuppressed`, and
+     * harmlessly bail — but on a subsequent suppression race it could
+     * resurrect a stale state. One helper, one invariant.
+     *
+     * @param state - Global state object
+     */
+    function clearOverlaySuppression(state) {
+        state.overlaySuppressed = false;
+        if (state.suppressRecoveryTimer != null) {
+            clearTimeout(state.suppressRecoveryTimer);
+            state.suppressRecoveryTimer = null;
+        }
     }
 
     /**
@@ -3813,7 +7445,7 @@ body *:focus, body *:focus-visible {
      * Centralizes browser/chrome runtime messaging with consistent
      * Promise/callback handling and error formatting.
      */
-    const log$b = createLogger('Bridge');
+    const log$a = createLogger('Bridge');
     /**
      * Get the runtime API (browser.runtime or chrome.runtime).
      * Returns null if no extension bridge is available.
@@ -3852,14 +7484,14 @@ body *:focus, body *:focus-visible {
         const runtime = getRuntimeApi();
         if (!runtime) {
             if (options.debug) {
-                log$b.debug('No extension bridge available');
+                debugLog(log$a, 'No extension bridge available');
             }
             return { success: false, error: 'No extension bridge available' };
         }
         try {
             if (options.debug) {
                 // Log the message TYPE only — never the body (may carry URLs/coords).
-                log$b.debug(`Sending message type: ${String(message?.type)}`);
+                debugLog(log$a, `Sending message type: ${String(message?.type)}`);
             }
             if (isFirefoxStyle()) {
                 // Firefox-style Promise API
@@ -3868,13 +7500,13 @@ body *:focus, body *:focus-visible {
                     try {
                         const response = await result;
                         if (options.debug) {
-                            log$b.debug('Response received (promise)');
+                            debugLog(log$a, 'Response received (promise)');
                         }
                         return { success: true, response };
                     }
                     catch (error) {
                         const errorMessage = formatBridgeError(error);
-                        log$b.error(`Bridge error (promise): ${errorMessage}`);
+                        log$a.error(`Bridge error (promise): ${errorMessage}`);
                         return { success: false, error: errorMessage };
                     }
                 }
@@ -3889,12 +7521,12 @@ body *:focus, body *:focus-visible {
                         const lastError = runtimeWithError.lastError;
                         if (lastError) {
                             const errorMessage = formatBridgeError(lastError);
-                            log$b.error(`Bridge error (callback): ${errorMessage}`);
+                            log$a.error(`Bridge error (callback): ${errorMessage}`);
                             resolve({ success: false, error: errorMessage });
                         }
                         else {
                             if (options.debug) {
-                                log$b.debug('Response received (callback)');
+                                debugLog(log$a, 'Response received (callback)');
                             }
                             resolve({ success: true, response: typedResponse });
                         }
@@ -3904,7 +7536,7 @@ body *:focus, body *:focus-visible {
         }
         catch (error) {
             const errorMessage = formatBridgeError(error);
-            log$b.error(`Bridge exception: ${errorMessage}`);
+            log$a.error(`Bridge exception: ${errorMessage}`);
             return { success: false, error: errorMessage };
         }
     }
@@ -3922,25 +7554,20 @@ body *:focus, body *:focus-visible {
     }
     /**
      * Send a focus exit message to the native layer.
-     * Falls back to alert() when no extension bridge is available (injected scripts).
+     *
+     * The legacy alert('__FOCUS_EXIT__:*') fallback is intentionally gone: a page
+     * that can repeatedly steer focus to a boundary was able to use it as a modal
+     * dialog denial of service. Injected hosts should listen for the bubbling
+     * `spatialNavigationExit` CustomEvent instead.
      *
      * @param direction - Exit direction (up, down, left, right)
      * @param inTrap - Whether focus is in a trap (dialog, modal)
      * @param options - Optional configuration
      */
     async function sendFocusExit(direction, inTrap, options = { useFallback: true }) {
-        // Check if bridge is available
+        // Check if bridge is available. `useFallback` remains in the signature for
+        // source compatibility, but no longer triggers a modal alert.
         if (!canSendMessage()) {
-            // Fallback for injected scripts (no extension context)
-            if (options.useFallback) {
-                try {
-                    // Use globalThis.alert to ensure we use the mocked version in tests
-                    globalThis.alert?.(`__FOCUS_EXIT__:${direction}`);
-                }
-                catch {
-                    // Ignore if alert is not available
-                }
-            }
             return { success: false, error: 'No extension bridge available' };
         }
         return sendBridgeMessage({
@@ -3951,120 +7578,578 @@ body *:focus, body *:focus-visible {
     }
 
     /**
-     * Focus recovery and overlay update helpers for Spatial Navigation System
+     * Mutation Observer utilities for Spatial Navigation System
      *
-     * These utilities are extracted from handlers.ts to reduce coupling
-     * and prevent circular dependencies with observer.ts.
+     * Handles DOM mutation detection with buffered architecture and conditional refresh.
+     * Features framework-aware refresh scheduling for React/Vue/Angular.
      */
-    const log$a = createLogger('Focus');
+    const log$9 = createLogger('Observer');
+    /** Mutation attributes worth observing — narrow filter improves perf on busy SPAs. */
+    const RELEVANT_ATTRIBUTES = [
+        'style',
+        'class',
+        'disabled',
+        'hidden',
+        'aria-hidden',
+        // inert is ancestor-inherited focus exclusion (round 5): toggling it on a
+        // wrapper changes the eligibility of every focusable inside, exactly like
+        // aria-hidden — it must both be observed and force a full refresh.
+        'inert',
+        // open: <dialog> showModal()/close() lifecycle — a modal dialog inverts
+        // the implicit-inertness of the entire background, so open/close must
+        // rescan just like inert/aria-hidden flips. (<details open> is likewise
+        // visibility-affecting for its content.)
+        'open',
+        'tabindex',
+        'contenteditable',
+        'href',
+        'role',
+        'aria-haspopup',
+        'data-focus-group',
+    ];
+    // Mutation buffer for batching changes. A page can generate mutations faster
+    // than the debounce interval; without a cap those records are unbounded memory.
+    const MAX_BUFFERED_MUTATIONS = 500;
+    // Trailing debounce may be extended briefly by new mutations, but not forever —
+    // otherwise a continuously mutating page can starve focusable refresh.
+    const MAX_DEBOUNCE_EXTENSION_MS = 500;
+    // Above this many attribute mutations in one flush, a single bounded full scan
+    // is cheaper and more predictable than hundreds of O(n) incremental splices.
+    const MAX_INCREMENTAL_ATTRIBUTE_MUTATIONS = 16;
+    const mutationBuffer = [];
+    let mutationBufferOverflowed = false;
+    let mutationTimer = null;
+    let mutationTimerStartedAt = 0;
     /**
-     * Schedule an overlay update with requestAnimationFrame.
-     * Respects overlay suppression state for focus-exit scenarios.
+     * Framework adapters for delayed refresh after reconciliation.
+     */
+    const frameworkAdapters = {
+        react: {
+            name: 'React',
+            detect: () => {
+                const hasHook = typeof window !== 'undefined' && window.__REACT_DEVTOOLS_GLOBAL_HOOK__;
+                const reactRoot = document.querySelector('[data-reactroot]');
+                const reactId = document.querySelector('[data-reactid]');
+                return !!(hasHook || reactRoot || reactId);
+            },
+            scheduleRefresh: (callback) => {
+                // React uses scheduler internally; use postTask if available
+                if (typeof scheduler !== 'undefined' && scheduler.postTask) {
+                    scheduler.postTask(callback, { priority: 'background' });
+                }
+                else if (typeof requestIdleCallback !== 'undefined') {
+                    requestIdleCallback(callback, { timeout: 200 });
+                }
+                else {
+                    // Fallback: wait for microtask + rAF
+                    Promise.resolve().then(() => requestAnimationFrame(callback));
+                }
+            },
+        },
+        vue: {
+            name: 'Vue',
+            detect: () => {
+                const hasVue = typeof window !== 'undefined' && window.__VUE__;
+                const vueData = document.querySelector('[data-v-]');
+                const vueApp = document.querySelector('.__vue_app__');
+                return !!(hasVue || vueData || vueApp);
+            },
+            scheduleRefresh: (callback) => {
+                // Vue uses nextTick which schedules after microtasks
+                Promise.resolve().then(() => setTimeout(callback, 50));
+            },
+        },
+        angular: {
+            name: 'Angular',
+            detect: () => {
+                const hasTestability = typeof window !== 'undefined' && typeof window.getAllAngularTestabilities === 'function';
+                const ngVersion = document.querySelector('[ng-version]');
+                const appRoot = document.querySelector('app-root');
+                return !!(hasTestability || ngVersion || appRoot);
+            },
+            scheduleRefresh: (callback) => {
+                // Use Angular's testability API if available
+                if (typeof window.getAllAngularTestabilities === 'function') {
+                    const testabilities = window.getAllAngularTestabilities();
+                    const firstTestability = testabilities?.[0];
+                    if (firstTestability) {
+                        firstTestability.whenStable(callback);
+                        return;
+                    }
+                }
+                // Fallback: wait for zone.js to settle
+                setTimeout(callback, 100);
+            },
+        },
+        svelte: {
+            name: 'Svelte',
+            detect: () => {
+                return !!(typeof window !== 'undefined' && document.querySelector('[class*="svelte-"]'));
+            },
+            scheduleRefresh: (callback) => {
+                // Svelte is synchronous, just use microtask
+                Promise.resolve().then(callback);
+            },
+        },
+    };
+    /**
+     * Detect which framework is being used (cached).
      *
-     * @param target - Target element to highlight
+     * @param state - Global state object
+     * @returns Framework adapter or null
+     */
+    function detectFramework(state) {
+        // Use cached result if available
+        if (state.detectedFramework) {
+            return state.detectedFramework;
+        }
+        if (state.detectedFramework === false) {
+            return null;
+        }
+        for (const [, adapter] of Object.entries(frameworkAdapters)) {
+            try {
+                if (adapter.detect()) {
+                    debugLog(log$9, `detected framework: ${adapter.name}`);
+                    state.detectedFramework = adapter;
+                    return adapter;
+                }
+            }
+            catch {
+                // Detection failed, try next.
+            }
+        }
+        state.detectedFramework = false; // Mark as "no framework detected"
+        return null;
+    }
+    /**
+     * Schedule a refresh with framework-aware timing.
+     *
+     * @param callback - Refresh callback
      * @param state - Global state object
      */
-    function scheduleOverlayUpdate(target, state) {
-        if (state.overlaySuppressed) {
-            // [diag] If "ring vanished" coincides with this branch firing,
-            // the bug is upstream — someone set `overlaySuppressed = true`
-            // before scroll-tracking could re-position. Cross-reference the
-            // adjacent "suppressOverlay(reason=...)" log to identify the
-            // culprit.
-            // Promoted to log.warn so prod traces show when scheduleOverlayUpdate
-            // is gated (this is THE smoking-gun signal for "ring should be
-            // visible but isn`t" reports).
-            log$a.warn(`scheduleOverlayUpdate: SKIPPED — overlaySuppressed=true target=${target ? target.tagName.toLowerCase() : '(null)'}`);
-            // Ensure no pending overlay update re-shows the overlay after an exit.
-            if (state.updateTimer) {
-                cancelAnimationFrame(state.updateTimer);
-                state.updateTimer = null;
+    function scheduleFrameworkAwareRefresh(callback, state) {
+        const config = state.config;
+        const safeCallback = () => {
+            try {
+                callback();
             }
-            if (target && target.nodeType === 1) {
-                state.lastFocusedElement = target;
+            catch (error) {
+                log$9.warn('framework-aware refresh callback failed', error);
             }
+        };
+        if (!config.frameworkAwareRefresh) {
+            // Framework-aware refresh disabled, run immediately
+            safeCallback();
             return;
         }
-        if (state.updateTimer) {
-            cancelAnimationFrame(state.updateTimer);
+        const framework = detectFramework(state);
+        if (framework) {
+            let fired = false;
+            const runOnce = () => {
+                if (fired)
+                    return;
+                fired = true;
+                safeCallback();
+            };
+            try {
+                framework.scheduleRefresh(runOnce);
+                // Framework stability hooks are integration points controlled by the
+                // page/framework. A hook that never settles must not starve focusable
+                // refresh forever; the trailing fallback is idempotent when the
+                // framework callback runs first.
+                setTimeout(runOnce, MAX_DEBOUNCE_EXTENSION_MS);
+            }
+            catch (error) {
+                // Framework hooks are page/framework-controlled integration points.
+                // A throwing or broken hook must not escape the mutation flush or
+                // permanently drop the refresh.
+                log$9.warn(`framework scheduler ${framework.name} failed; using direct refresh`, error);
+                runOnce();
+            }
         }
-        state.updateTimer = requestAnimationFrame(function () {
-            if (state.overlaySuppressed) {
-                state.updateTimer = null;
+        else {
+            // No framework detected, run immediately
+            safeCallback();
+        }
+    }
+    /**
+     * Process buffered mutations with conditional refresh strategy.
+     * Uses framework-aware scheduling for optimal performance.
+     *
+     * @param state - Global state object
+     */
+    function flushMutations(state) {
+        if (mutationBuffer.length === 0)
+            return;
+        const config = state.config;
+        const debounce = config.mutationDebounce ?? 100;
+        // R28-04: the anti-starvation window runs on the intrinsic clock — a
+        // frozen or manipulated page clock could defeat the extension bound
+        // (starving refreshes forever) or collapse it (per-mutation scans).
+        // A null reading preserves the existing timer schedule exactly as-is:
+        // no further extension, no reset — the pending flush fires on its
+        // original timer.
+        const now = intrinsicNow();
+        if (mutationTimer) {
+            // Preserve normal trailing debounce for short bursts, but stop resetting
+            // the timer after MAX_DEBOUNCE_EXTENSION_MS. This bounds refresh latency
+            // even if the page mutates forever.
+            if (now === null) {
                 return;
             }
-            showOverlay(target, state, true);
-            const dirMap = directionByName;
-            updatePreviewVisuals(target, null, findDirectionalCandidate, dirMap, describeElement, state);
-            // Update instrumentation for tests
-            if (state.instrumentation) {
-                state.instrumentation.lastActive = describeElement(target) || 'EMPTY_DESC';
-                state.instrumentation.lastOverlay = describeElement(target);
-                state.instrumentation.activeIndex = state.focusableElements
-                    ? state.focusableElements.indexOf(target)
-                    : -1;
-                state.instrumentation.lastUpdate = Date.now();
+            if (now - mutationTimerStartedAt < MAX_DEBOUNCE_EXTENSION_MS) {
+                clearTimeout(mutationTimer);
             }
-            if (target && target.nodeType === 1) {
-                state.lastFocusedElement = target;
+            else {
+                return;
             }
-            state.updateTimer = null;
+        }
+        else {
+            mutationTimerStartedAt = now ?? 0;
+        }
+        mutationTimer = setTimeout(() => {
+            if (state.mutationObserver && staleObserverDisconnect(state, state.mutationObserver))
+                return;
+            // Snapshot and clear BEFORE framework-aware scheduling. React/Angular
+            // callbacks are asynchronous; clearing the shared buffer first used to
+            // erase the very attribute records the incremental path needed.
+            const bufferedMutations = mutationBuffer.splice(0);
+            const overflowed = mutationBufferOverflowed;
+            mutationBufferOverflowed = false;
+            mutationTimer = null;
+            mutationTimerStartedAt = 0;
+            // CRITICAL: Store position hint BEFORE any refresh to enable geometric recovery
+            // This prevents "popping to top" when virtual scroll recycles the focused element
+            storePositionHint(state);
+            // Force a full refresh whenever the DOM tree changes OR a visibility-
+            // affecting attribute flips. The incremental path inspects only the
+            // mutation target, but aria-hidden/hidden/style/class on a wrapper
+            // transitively excludes/restores every focusable inside (class and
+            // style commonly control display/visibility through selectors or
+            // inline CSS). Without this, toggling a tab panel's wrapper leaves
+            // stale focusables until the next childList mutation.
+            const wasAlreadyDirty = state.dirty;
+            const attributeMutationCount = bufferedMutations.filter((m) => m.type === 'attributes').length;
+            const needsFullRefresh = wasAlreadyDirty ||
+                overflowed ||
+                attributeMutationCount > MAX_INCREMENTAL_ATTRIBUTE_MUTATIONS ||
+                bufferedMutations.some((m) => {
+                    if (m.type === 'childList')
+                        return true;
+                    if (m.type === 'attributes') {
+                        if (m.internal) {
+                            // Internal marks exist for leaf-ish feedback writes
+                            // (spatnav-pressed, scroll-margin). When the marked
+                            // target is a CONTAINER of tracked candidates, the
+                            // mark is indistinguishable from a page class/style
+                            // change affecting those descendants — a per-target
+                            // recheck would leave them stale (R8-3). Escalate.
+                            if (m.target && internalTargetContainsFocusable(m.target)) {
+                                return true;
+                            }
+                            return false;
+                        }
+                        return (m.attributeName === 'aria-hidden' ||
+                            m.attributeName === 'inert' ||
+                            m.attributeName === 'open' ||
+                            // disabled is ancestor-inherited through <fieldset>: a
+                            // toggle on the fieldset changes every descendant
+                            // control's eligibility, which the per-target incremental
+                            // path cannot see. (The same mutation on a leaf control
+                            // over-triggers a full scan — bounded and rare.)
+                            m.attributeName === 'disabled' ||
+                            m.attributeName === 'hidden' ||
+                            m.attributeName === 'style' ||
+                            m.attributeName === 'class' ||
+                            m.attributeName === 'data-focus-group');
+                    }
+                    return false;
+                });
+            // Invalidate precomputed cache
+            state.dirty = true;
+            state.precomputedTargets = null;
+            const doRefresh = () => {
+                // Framework-aware scheduling (React/Angular callbacks, or the
+                // fallback timeout) defers execution past the staleness check
+                // above. Re-check currency at execution time so a world superseded
+                // between scheduling and execution never runs one more full scan —
+                // the check every other deferred path in this codebase performs.
+                if (!isCurrentInstall(state.handlerId)) {
+                    debugLog(log$9, 'deferred refresh dropped — installation superseded');
+                    return;
+                }
+                if (needsFullRefresh) {
+                    debugLog(log$9, 'childList mutation → full refresh');
+                    refreshFocusables(state);
+                }
+                else {
+                    debugLog(log$9, 'attribute mutation → incremental update');
+                    refreshAttributes(state, bufferedMutations);
+                    state.dirty = false;
+                }
+                const active = getActiveElement();
+                // Earlier versions hid the overlay whenever `state.focusableElements`
+                // didn't include the active element. That over-fires:
+                //   - React/Vue/etc. re-mount focused elements with new node
+                //     identity during render — same logical focus, different
+                //     node reference; the new node hadn't yet been picked up
+                //     by `refreshFocusables` at this point in the mutation.
+                //   - Scroll-driven lazy-loads on rich pages (e.g. dart.art's
+                //     hero animations) fire frequent childList mutations
+                //     that trigger a full refresh; transient races between
+                //     the refresh and the host's still-attached focus
+                //     element caused the user-reported "focus ring vanishes
+                //     after viewport shift" bug.
+                //
+                // Only hide if the active element is genuinely no longer a
+                // valid focus target — disconnected from the DOM or fallen
+                // back to body / documentElement. Otherwise reposition.
+                const isValidFocus = !!active &&
+                    active instanceof HTMLElement &&
+                    safeIsConnected(active) &&
+                    active !== document.body &&
+                    active !== document.documentElement;
+                if (isValidFocus) {
+                    scheduleOverlayUpdate(active, state);
+                }
+                else if (state.overlay) {
+                    debugLog(log$9, 'current focus invalidated by mutation, hiding overlay', {
+                        hasActive: !!active,
+                        isConnected: active ? safeIsConnected(active) : false,
+                        isBody: active === document.body,
+                    });
+                    hideOverlay(state);
+                }
+            };
+            // Use framework-aware scheduling
+            scheduleFrameworkAwareRefresh(doRefresh, state);
+        }, debounce);
+    }
+    const MAX_OWNED_CHILDLIST_NODES = 8;
+    function childListInvolvesElementNodes(nodeList) {
+        // Over-cap lists fail toward FOREIGN (R10-03): an element at index 8+
+        // must not launder the record into the exemption — the extension's
+        // announcer writes are single text nodes, so anything this large is
+        // suspicious by construction.
+        if (nodeList.length > MAX_OWNED_CHILDLIST_NODES)
+            return true;
+        for (let i = 0; i < nodeList.length; i++) {
+            if (nodeList[i]?.nodeType === 1)
+                return true;
+        }
+        return false;
+    }
+    function isExtensionOwnedMutation(mutation, state) {
+        // Structural ownership (R9-3): the exemption must cover exactly what the
+        // extension itself mutates, nothing more. Everything the overlay renders
+        // lives in the host's SHADOW tree — invisible to this document-level
+        // observer — so any light-DOM node inside the host is foreign by
+        // construction, and a page planting a <dialog> (or anything else) there
+        // can no longer launder its mutations through the exemption.
+        const target = mutation.target;
+        if (target === state.overlayHost) {
+            // The extension writes host attributes (z-index, theme). It never
+            // inserts light children — a childList record on the host is foreign.
+            return mutation.type === 'attributes';
+        }
+        if (target === state.announcer) {
+            // The announcer is leaf text: the extension replaces its textContent
+            // per navigation. Element insertions inside it are foreign-planted.
+            if (mutation.type !== 'childList')
+                return false;
+            return (!childListInvolvesElementNodes(mutation.addedNodes) &&
+                !childListInvolvesElementNodes(mutation.removedNodes));
+        }
+        return false;
+    }
+    const internalAttributeMutationUntil = new WeakMap();
+    /**
+     * Mark an attribute mutation that the extension itself is about to perform.
+     *
+     * Navigation uses temporary inline `scroll-margin` and press-feedback classes.
+     * Those implementation details are not page visibility changes, but they flow
+     * through the same subtree observer and would otherwise force a full focusable
+     * rescan after every successful activation/movement. Suppression is narrowly
+     * scoped to one element/attribute for a short microtask-scale window; external
+     * mutations on other elements (or later mutations on this one) still refresh.
+     */
+    function markInternalAttributeMutation(element, attributeName, durationMs = 50) {
+        let attrs = internalAttributeMutationUntil.get(element);
+        if (!attrs) {
+            attrs = new Map();
+            internalAttributeMutationUntil.set(element, attrs);
+        }
+        attrs.set(attributeName, (intrinsicNow() ?? 0) + durationMs);
+    }
+    function isInternalAttributeMutation(element, attributeName) {
+        if (!attributeName)
+            return false;
+        const attrs = internalAttributeMutationUntil.get(element);
+        if (!attrs)
+            return false;
+        const expiry = attrs.get(attributeName);
+        if (expiry === undefined)
+            return false;
+        const now = intrinsicNow();
+        if (now === null)
+            return false;
+        if (now <= expiry)
+            return true;
+        attrs.delete(attributeName);
+        if (attrs.size === 0)
+            internalAttributeMutationUntil.delete(element);
+        return false;
+    }
+    function staleObserverDisconnect(state, observer) {
+        if (isCurrentInstall(state.handlerId))
+            return false;
+        observer.disconnect();
+        if (state.mutationObserver === observer)
+            state.mutationObserver = null;
+        mutationBuffer.length = 0;
+        mutationBufferOverflowed = false;
+        mutationTimerStartedAt = 0;
+        if (mutationTimer) {
+            clearTimeout(mutationTimer);
+            mutationTimer = null;
+        }
+        return true;
+    }
+    /**
+     * Does `target` contain any focusable-matching descendant — tracked or not?
+     * (R9-4: the tracked-only check missed the exact exploit — a page class/style
+     * change on the marked container that REVEALS a previously hidden, therefore
+     * untracked, focusable descendant.) Composed-aware so shadow-internal
+     * descendants count too. Early-terminating bounded walk; only evaluated for
+     * internal-marked records, which the extension itself rate-limits to a few
+     * per user action.
+     */
+    function internalTargetContainsFocusable(target, _state) {
+        let found = false;
+        let visited = 0;
+        const budget = 2000;
+        try {
+            walkComposedElementsBounded(target, { nodes: budget }, (el) => {
+                visited++;
+                if (el.matches(focusableSelector)) {
+                    found = true;
+                    return false; // stop the walk
+                }
+                return undefined;
+            });
+        }
+        catch {
+            // Matcher/walker failures fail open toward escalation — the safe side.
+            return true;
+        }
+        if (found)
+            return true;
+        // Budget exhaustion is not a proof of absence (R10-04): a container
+        // larger than the walk budget could hide the match past the truncation
+        // point. Escalate — the conservative direction, and bounded in frequency
+        // because internal marks are rare.
+        return visited >= budget;
+    }
+    /**
+     * Attach MutationObserver with buffered architecture.
+     *
+     * @param state - Global state object
+     */
+    function attachMutationObserver(state) {
+        if (state.mutationObserver)
+            return;
+        const config = state.config;
+        if (config.observeMutations === false) {
+            debugLog(log$9, 'mutation observer disabled by config');
+            return;
+        }
+        const observer = new MutationObserver((mutations) => {
+            if (staleObserverDisconnect(state, observer))
+                return;
+            const relevantMutations = mutations
+                .filter((mutation) => {
+                if (isExtensionOwnedMutation(mutation, state))
+                    return false;
+                if (mutation.type === 'childList') {
+                    // Head tree churn (title/meta/script insertions) is
+                    // visibility-irrelevant to focusable scanning and was never
+                    // covered when the observer was body-rooted. Modal state
+                    // does not depend on childList insertion — only showModal()
+                    // creates modal-ness, and that 'open' attribute record is
+                    // observed regardless of where the dialog sits — so this
+                    // filter cannot launder modal transitions.
+                    // Identity, not tag name (R10-02): closest('head') would
+                    // match a page-planted fake <head> anywhere in the tree,
+                    // letting page-controlled tag names decide mutation
+                    // ownership. Only the document's actual head counts.
+                    const t = mutation.target;
+                    const realHead = document.head;
+                    if (realHead && t instanceof Node && realHead.contains(t))
+                        return false;
+                    return mutation.addedNodes.length > 0 || mutation.removedNodes.length > 0;
+                }
+                if (mutation.type === 'attributes') {
+                    return RELEVANT_ATTRIBUTES.includes(mutation.attributeName || '');
+                }
+                return false;
+            })
+                // Copy only the fields the refresh path needs. Retaining the raw
+                // MutationRecord would also retain its added/removed NodeLists,
+                // which can be very large on virtualized or chaotic pages.
+                .map((mutation) => {
+                if (mutation.type === 'attributes') {
+                    return {
+                        type: 'attributes',
+                        target: mutation.target,
+                        attributeName: mutation.attributeName,
+                        internal: isInternalAttributeMutation(mutation.target, mutation.attributeName),
+                    };
+                }
+                return { type: 'childList', target: null, attributeName: null };
+            });
+            if (relevantMutations.length > 0) {
+                const capacity = Math.max(0, MAX_BUFFERED_MUTATIONS - mutationBuffer.length);
+                if (capacity > 0) {
+                    mutationBuffer.push(...relevantMutations.slice(0, capacity));
+                }
+                if (relevantMutations.length > capacity) {
+                    mutationBufferOverflowed = true;
+                }
+                flushMutations(state);
+            }
         });
+        // Rooted at documentElement, not body (R9-2): a dialog appended to <html>
+        // or <head> is connected and showModal()-capable, and a body-only observer
+        // never sees its 'open' transition — silently breaking the scan-cache
+        // invariant that modal state changes force full scans. documentElement
+        // covers <head>, <body>, and direct html children; the head-childList
+        // filter below preserves the historical non-coverage of head tree churn.
+        observer.observe(document.documentElement, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: RELEVANT_ATTRIBUTES,
+        });
+        state.mutationObserver = observer;
+        debugLog(log$9, 'mutation observer attached');
     }
     /**
-     * Store the current focus position as a hint for recovery.
-     * Called before DOM mutations to preserve geometric position.
-     * This prevents "popping to top" when virtual scroll recycles the focused element.
+     * Detach mutation observer (for cleanup).
      *
      * @param state - Global state object
      */
-    function storePositionHint(state) {
-        const active = getActiveElement();
-        if (!active || !(active instanceof HTMLElement)) {
-            return;
-        }
-        const currentIndex = state.focusableElements.indexOf(active);
-        if (currentIndex === -1) {
-            return;
-        }
-        const entry = state.focusables[currentIndex];
-        if (!entry || !entry.rect) {
-            return;
-        }
-        state.lastFocusPosition = {
-            centerX: entry.centerX,
-            centerY: entry.centerY,
-            top: entry.top,
-            left: entry.left,
-            elementDesc: describeElement(active),
-            timestamp: Date.now(),
-        };
-        {
-            log$a.debug(`Stored position hint: ${state.lastFocusPosition.elementDesc} at (${entry.centerX.toFixed(0)}, ${entry.centerY.toFixed(0)})`);
-        }
-    }
-    /**
-     * Atomically clear `overlaySuppressed` AND any pending auto-recover timer.
-     *
-     * Centralizes the cleanup that the four ad-hoc clear sites used to
-     * duplicate (with subtly different completeness): the moveInDirection
-     * entry point, the auto-recover timer callback, the
-     * `spatnav-clear-suppress` event listener, and the
-     * `spatnav-engage-overlay` event listener. The latter two cancelled the
-     * pending timer; the former two did not. If a new
-     * `spatialNavigationExit` auto-recover is pending and the user
-     * successfully D-pads to a new target (movement.ts:247), the orphan
-     * timer would fire 350ms later, observe `!overlaySuppressed`, and
-     * harmlessly bail — but on a subsequent suppression race it could
-     * resurrect a stale state. One helper, one invariant.
-     *
-     * @param state - Global state object
-     */
-    function clearOverlaySuppression(state) {
-        state.overlaySuppressed = false;
-        if (state.suppressRecoveryTimer != null) {
-            clearTimeout(state.suppressRecoveryTimer);
-            state.suppressRecoveryTimer = null;
+    function detachMutationObserver(state) {
+        if (state.mutationObserver) {
+            state.mutationObserver.disconnect();
+            state.mutationObserver = null;
+            mutationBuffer.length = 0;
+            mutationBufferOverflowed = false;
+            mutationTimerStartedAt = 0;
+            if (mutationTimer) {
+                clearTimeout(mutationTimer);
+                mutationTimer = null;
+            }
+            debugLog(log$9, 'mutation observer detached');
         }
     }
 
@@ -4074,7 +8159,7 @@ body *:focus, body *:focus-visible {
      * Handles directional movement, focus updates, and scroll alignment.
      * Features focus trap detection, accessibility announcements, and candidate caching.
      */
-    const log$9 = createLogger('Movement');
+    const log$8 = createLogger('Movement');
     /** Position-hint expiry — older hints are stale for recovery. */
     const POSITION_HINT_EXPIRY_MS = 2000;
     /**
@@ -4098,19 +8183,50 @@ body *:focus, body *:focus-visible {
             '.ReactModal__Content', // react-modal
             '.chakra-modal__content', // Chakra UI
         ];
+        // Close-button search budget. Trap containers are commonly dialog roots
+        // wrapping very large application subtrees, and detection runs on every
+        // boundary keypress — an unbounded querySelector over a hostile subtree
+        // turns ordinary arrow input into sustained main-thread stalls. The
+        // bounded lazy walk preserves first-in-document-order match semantics
+        // and simply finds no close button past the cap.
+        const CLOSE_BUTTON_SEARCH_BUDGET = 2000;
+        const CLOSE_BUTTON_SELECTOR = '[data-dismiss], [aria-label*="close" i], [aria-label*="Close" i], ' +
+            'button[class*="close" i], .close-button, [data-testid*="close" i]';
         for (const selector of trapSelectors) {
             try {
-                const trap = element.closest(selector);
+                // Flat-tree membership proof (slot coherence): a member rendering
+                // inside the trap through slot assignment is inside it by every
+                // user-visible measure — DOM-tree closest() silently drops trap
+                // semantics for exactly the compositional dialogs that need them.
+                const trap = closestShadowAware(element, selector);
                 if (trap) {
-                    // Find escape mechanism
-                    const closeButton = trap.querySelector('[data-dismiss], [aria-label*="close" i], [aria-label*="Close" i], ' +
-                        'button[class*="close" i], .close-button, [data-testid*="close" i]');
-                    const escapeKey = trap.dataset.escapeKey || 'Escape';
+                    // Find escape mechanism — budget-bounded rather than raw
+                    // querySelector over the trap's whole subtree.
+                    let closeButton = null;
+                    const budget = { nodes: CLOSE_BUTTON_SEARCH_BUDGET };
+                    // Rendered-descendant search (flat tree): the trap itself is
+                    // found through slot-aware ancestry, so its visible close
+                    // control may equally arrive through a slot — the DOM-tree
+                    // walk would report the slot's UNRENDERED fallback content
+                    // and miss the visible slotted control entirely (Devin
+                    // Review round 4 — same coherence class as the trap
+                    // membership proof above).
+                    walkElementsFlatBounded(trap, budget, (node) => {
+                        if (node.matches?.(CLOSE_BUTTON_SELECTOR)) {
+                            closeButton = node;
+                            return false;
+                        }
+                        return undefined;
+                    });
+                    // Attacker-controlled strings interpolated into ARIA
+                    // announcements on every boundary hit — bound at the source
+                    // (R11-02), consistent with the label/class/id caps elsewhere.
+                    const escapeKey = (trap.dataset.escapeKey || 'Escape').slice(0, 64);
                     return {
                         trap,
                         escapeKey,
                         closeButton,
-                        trapId: trap.id || trap.getAttribute('aria-labelledby') || 'dialog',
+                        trapId: (trap.id || trap.getAttribute('aria-labelledby') || 'dialog').slice(0, 128),
                     };
                 }
             }
@@ -4139,6 +8255,8 @@ body *:focus, body *:focus-visible {
             }
         };
         schedulePrecompute(() => {
+            if (!isCurrentInstall(state.handlerId))
+                return;
             const active = getActiveElement();
             // active may be Element, but state.focusableElements is HTMLElement[]
             const currentIndex = active && active instanceof HTMLElement ? state.focusableElements.indexOf(active) : -1;
@@ -4158,9 +8276,10 @@ body *:focus, body *:focus-visible {
             // runtime targets shape always covers all four directions.
             state.precomputedTargets = targets;
             state.precomputedForIndex = currentIndex;
-            state.precomputedTimestamp = Date.now();
-            state.dirty = false;
-            log$9.debug(`pre-computed candidates for index ${currentIndex}`);
+            state.precomputedTimestamp = intrinsicNow() ?? 0;
+            // Candidate computation is not a DOM scan. `dirty` remains owned by
+            // refreshFocusables so a mutation cannot be hidden by an idle cache fill.
+            debugLog(log$8, `pre-computed candidates for index ${currentIndex}`);
         });
     }
     /**
@@ -4173,17 +8292,26 @@ body *:focus, body *:focus-visible {
      */
     function getCachedOrComputeCandidate(currentIndex, direction, state) {
         const config = state.config;
-        const cacheTimeout = config.precomputeCacheTimeout || 500;
-        const cacheAge = Date.now() - (state.precomputedTimestamp || 0);
-        const cacheValid = state.precomputedForIndex === currentIndex &&
+        const cacheTimeout = config.precomputeCacheTimeout ?? 500;
+        // R28-02: cache freshness arithmetic runs on the intrinsic clock —
+        // the same domain as the writes. A null reading treats the cache as
+        // stale (recompute), never as fresh.
+        const cacheNow = intrinsicNow();
+        const cacheAge = cacheNow === null ? Infinity : cacheNow - (state.precomputedTimestamp || 0);
+        const cacheValid = config.precomputeCandidates !== false &&
+            state.precomputedForIndex === currentIndex &&
             !state.dirty &&
             cacheAge < cacheTimeout &&
             state.precomputedTargets;
-        if (cacheValid &&
-            state.precomputedTargets &&
-            state.precomputedTargets[direction.name]) {
-            log$9.debug(`using cached candidate for ${direction.name}`);
-            return state.precomputedTargets[direction.name];
+        if (cacheValid && state.precomputedTargets) {
+            const cached = state.precomputedTargets[direction.name];
+            // Null is a meaningful cache entry: it means this direction was
+            // already scored as a boundary. Treating null as a cache miss used
+            // to make boundary keys re-scan the entire candidate list.
+            if (cached !== undefined) {
+                debugLog(log$8, `using cached candidate for ${direction.name}`);
+                return cached;
+            }
         }
         return findDirectionalCandidate(currentIndex, direction, state);
     }
@@ -4213,6 +8341,9 @@ body *:focus, body *:focus-visible {
             clearOverlaySuppression(state);
         }
         const currentEntry = state.focusables[currentIndex];
+        if (!currentEntry) {
+            return false;
+        }
         updateEntryGeometry(currentEntry, state);
         // Use cached candidate if available and fresh
         const target = getCachedOrComputeCandidate(currentIndex, direction, state);
@@ -4226,13 +8357,33 @@ body *:focus, body *:focus-visible {
             // Focus trap detection
             const trapInfo = detectFocusTrap(currentEntry.element, config);
             // Dispatch navnotarget event with trap info
-            dispatchNavEvent('navnotarget', currentEntry.element, {
+            const navEventDetails = {
                 dir: direction.name,
                 inTrap: !!trapInfo,
-                trapElement: trapInfo?.trap,
-                escapeElement: trapInfo?.closeButton ?? undefined,
-                escapeKey: trapInfo?.escapeKey,
-            });
+            };
+            if (trapInfo?.trap)
+                navEventDetails.trapElement = trapInfo.trap;
+            if (trapInfo?.closeButton)
+                navEventDetails.escapeElement = trapInfo.closeButton;
+            if (trapInfo?.escapeKey !== undefined)
+                navEventDetails.escapeKey = trapInfo.escapeKey;
+            dispatchNavEvent('navnotarget', currentEntry.element, navEventDetails);
+            // Focus-group containment is part of the boundary decision, not just
+            // candidate scoring. Otherwise a `boundary=contain` or `boundary=stop`
+            // group would filter every outside candidate and then paradoxically
+            // emit the very focus-exit notification the boundary mode exists to
+            // prevent. `boundary=wrap` still reports canExit=true: when wrapping
+            // is impossible (for example a one-member group), normal exit remains
+            // available as a recovery path.
+            const currentGroup = currentEntry.groupId ? state.focusGroups[currentEntry.groupId] : undefined;
+            if (currentGroup && !currentGroup.canExit()) {
+                if (state.nextTargets) {
+                    state.nextTargets[direction.name] = null;
+                }
+                state.currentTrap = trapInfo;
+                debugLog(log$8, `boundary ${direction.name}: focus group ${currentGroup.id} mode ${currentGroup.getEffectiveOptions().boundary} suppresses exit`);
+                return false;
+            }
             if (notifyOnBoundary) {
                 // `boundaryScrollBehavior` controls what happens here:
                 //   - 'scroll': scroll the page by half a viewport in
@@ -4271,10 +8422,10 @@ body *:focus, body *:focus-visible {
                                 top: delta,
                                 behavior: reducedMotion ? 'auto' : 'smooth',
                             });
-                            log$9.debug(`boundary scroll: ${direction.name} by ${delta}px`);
+                            debugLog(log$8, `boundary scroll: ${direction.name} by ${delta}px`);
                         }
                         catch (e) {
-                            log$9.debug('boundary scroll failed', e);
+                            debugLog(log$8, 'boundary scroll failed', e);
                         }
                         if (state.nextTargets) {
                             state.nextTargets[direction.name] = null;
@@ -4287,7 +8438,7 @@ body *:focus, body *:focus-visible {
                     // address bar above the WebView). Mark the fall-through
                     // so we skip the local overlay suppress below.
                     fellThroughFromScroll = true;
-                    log$9.debug(`boundary ${direction.name}: no scroll room, falling through to exit`);
+                    debugLog(log$8, `boundary ${direction.name}: no scroll room, falling through to exit`);
                 }
                 if (boundaryBehavior === 'none') {
                     // Silent boundary — no exit dispatch, no scroll.
@@ -4309,15 +8460,15 @@ body *:focus, body *:focus-visible {
                         announce(`Edge of content. Cannot move ${direction.name}.`, state, 'polite');
                     }
                 }
-                log$9.debug(`boundary reached, notifying native: ${direction.name}`);
+                debugLog(log$8, `boundary reached, notifying native: ${direction.name}`);
                 sendFocusExit(direction.name, !!trapInfo)
                     .then((result) => {
                     if (!result.success) {
-                        log$9.debug('focusExit relay error', result.error);
+                        debugLog(log$8, 'focusExit relay error', result.error);
                     }
                 })
                     .catch((e) => {
-                    log$9.debug('focusExit error', e);
+                    debugLog(log$8, 'focusExit error', e);
                 });
                 if (!fellThroughFromScroll) {
                     // Real exit (boundaryScrollBehavior:'exit' OR a
@@ -4337,20 +8488,18 @@ body *:focus, body *:focus-visible {
                         document.dispatchEvent(exitEvent);
                     }
                     catch (e) {
-                        log$9.warn('failed to dispatch exit event', e);
+                        log$8.warn('failed to dispatch exit event', e);
                     }
                     // Hide overlay & previews while focus exits to native UI.
-                    // Without suppression, mutation/scroll observers can re-show the overlay.
-                    state.overlaySuppressed = true;
-                    if (state.updateTimer) {
-                        cancelAnimationFrame(state.updateTimer);
-                        state.updateTimer = null;
-                    }
-                    hideOverlay(state);
-                    hidePreviewElements(state);
+                    // This is deliberately an internal call rather than a listener
+                    // on the outbound CustomEvent: page scripts can dispatch that
+                    // event type themselves, so it must not be an unauthenticated
+                    // command channel back into overlay state. The helper also
+                    // starts the bounded auto-recovery timer for real exits.
+                    suppressOverlay(state, 'spatialNavigationExit');
                 }
                 else {
-                    log$9.debug('scroll-fall-through exit — skipping local overlay suppress; ' +
+                    debugLog(log$8, 'scroll-fall-through exit — skipping local overlay suppress; ' +
                         'host handler decides whether focus actually leaves');
                 }
             }
@@ -4368,7 +8517,7 @@ body *:focus, body *:focus-visible {
         });
         if (!canMove) {
             // Web app called preventDefault() on navbeforefocus — cancel navigation.
-            log$9.debug('navigation cancelled by navbeforefocus handler');
+            debugLog(log$8, 'navigation cancelled by navbeforefocus handler');
             if (event) {
                 event.preventDefault();
                 event.stopPropagation();
@@ -4384,14 +8533,21 @@ body *:focus, body *:focus-visible {
             toIndex: target.index,
             direction: direction.name,
             passIndex: typeof target.passIndex === 'number' ? target.passIndex : 0,
-            timestamp: Date.now(),
+            // R29-02: intrinsic clock — isNavigationDrivenFocus measures age in
+            // the monotonic domain; an epoch stamp reads as permanently fresh,
+            // bypassing the expensive-preview interval for the target forever.
+            // Null clock stamps 0, which reads as maximally stale — the safe
+            // direction for a freshness proof.
+            timestamp: intrinsicNow() ?? 0,
         };
         // log.info (stripped from prod bundle) so debug builds show which
         // element wins the directional scoring without flooding prod
         // logcat at navigation rate. Switch to the .debug.js bundle to
         // capture these via adb when diagnosing "DOWN went somewhere
         // unexpected" reports.
-        log$9.info(`moveInDirection(${direction.name}) from=${describeElement(currentEntry.element)} to=${describeElement(target.data.element)} passIndex=${target.passIndex ?? 0}`);
+        {
+            infoLog(log$8, `moveInDirection(${direction.name}) from=${describeElement(currentEntry.element)} to=${describeElement(target.data.element)} passIndex=${target.passIndex ?? 0}`);
+        }
         simulatePointerEvents(currentEntry.element, target.data.element);
         const focusApplied = applyFocus(target.data.element, state);
         if (!focusApplied) {
@@ -4400,6 +8556,11 @@ body *:focus, body *:focus-visible {
         // FIX: Update state.currentIndex immediately so scroll listeners and other logic
         // see the correct active element.
         state.currentIndex = target.index;
+        // Keep focus-group enterMode=last memory current without waiting for the
+        // next full/incremental scan to observe the focus change.
+        if (target.data.groupId) {
+            state.focusGroups[target.data.groupId]?.updateLastFocused(target.data);
+        }
         // Clear trap state when successfully moving
         state.currentTrap = null;
         // Accessibility announcement for successful navigation
@@ -4418,6 +8579,8 @@ body *:focus, body *:focus-visible {
         // Schedule pre-computation for next navigation
         precomputeCandidates(state);
         requestAnimationFrame(function () {
+            if (!isCurrentInstall(state.handlerId))
+                return;
             try {
                 const style = window.getComputedStyle(target.data.element);
                 const snapAlign = style.scrollSnapAlign;
@@ -4459,6 +8622,11 @@ body *:focus, body *:focus-visible {
                 const SCROLL_BUFFER = '16px';
                 const prevScrollMargin = el.style.scrollMargin;
                 try {
+                    // This temporary implementation detail is not a page-driven
+                    // visibility mutation. Mark it before assignment so the
+                    // extension's own observer does not turn every successful
+                    // move into a trailing full DOM rescan.
+                    markInternalAttributeMutation(el, 'style');
                     el.style.scrollMargin = SCROLL_BUFFER;
                     el.scrollIntoView({ block: block, inline: inline });
                 }
@@ -4509,7 +8677,7 @@ body *:focus, body *:focus-visible {
                 return lastElement;
             }
         }
-        log$9.debug('focus lost, attempting recovery');
+        debugLog(log$8, 'focus lost, attempting recovery');
         // 1. Recover via stored element description from the last overlay update.
         const lastOverlay = state.instrumentation?.lastOverlay;
         if (lastOverlay) {
@@ -4517,7 +8685,7 @@ body *:focus, body *:focus-visible {
                 return describeElement(entry.element) === lastOverlay;
             });
             if (recovered?.element && applyFocus(recovered.element, state)) {
-                log$9.debug(`recovered via lastOverlay: ${lastOverlay}`);
+                debugLog(log$8, `recovered via lastOverlay: ${lastOverlay}`);
                 state.currentIndex = state.focusableElements.indexOf(recovered.element);
                 return recovered.element;
             }
@@ -4525,9 +8693,10 @@ body *:focus, body *:focus-visible {
         // 2. Position-based recovery using a stored geometric hint.
         // Prevents "popping to top" when virtual scroll recycles the focused element.
         const positionHint = state.lastFocusPosition;
-        const hintAgeMs = positionHint ? Date.now() - positionHint.timestamp : Infinity;
+        const hintNow = intrinsicNow();
+        const hintAgeMs = positionHint && hintNow !== null ? hintNow - positionHint.timestamp : Infinity;
         if (positionHint && hintAgeMs < POSITION_HINT_EXPIRY_MS && state.focusables.length > 0) {
-            log$9.debug(`using position hint (${hintAgeMs}ms old)`);
+            debugLog(log$8, `using position hint (${hintAgeMs}ms old)`);
             let bestEntry = null;
             let bestDistance = Infinity;
             for (const entry of state.focusables) {
@@ -4542,7 +8711,7 @@ body *:focus, body *:focus-visible {
                 }
             }
             if (bestEntry?.element && applyFocus(bestEntry.element, state)) {
-                log$9.debug(`position-based recovery: ${describeElement(bestEntry.element)} at ${bestDistance.toFixed(0)}px`);
+                debugLog(log$8, `position-based recovery: ${describeElement(bestEntry.element)} at ${bestDistance.toFixed(0)}px`);
                 state.currentIndex = state.focusableElements.indexOf(bestEntry.element);
                 state.lastFocusPosition = null;
                 return bestEntry.element;
@@ -4555,19 +8724,41 @@ body *:focus, body *:focus-visible {
             : state.focusables.find((entry) => entry.rect && isRectVisible(entry.rect, 0)) ||
                 state.focusables[0];
         if (fallbackEntry?.element && applyFocus(fallbackEntry.element, state)) {
-            log$9.debug(`fallback recovery: ${describeElement(fallbackEntry.element)}`);
+            debugLog(log$8, `fallback recovery: ${describeElement(fallbackEntry.element)}`);
             state.currentIndex = state.focusableElements.indexOf(fallbackEntry.element);
             return fallbackEntry.element;
         }
         return null;
+    }
+    /**
+     * Focus-verification success check. `getActiveElement` resolves through open
+     * shadow roots, so a plain equality check would misreport two legitimate
+     * outcomes: focus landing on the target itself, and focus delegated INTO the
+     * target's own shadow tree (delegatesFocus hosts) — both mean the target
+     * received focus in composed terms.
+     */
+    function isFocusWithin(active, element) {
+        if (!active)
+            return false;
+        if (active === element)
+            return true;
+        try {
+            return containsShadowAware(element, active);
+        }
+        catch {
+            return false;
+        }
     }
     function applyFocus(element, state) {
         if (!element) {
             return null;
         }
         const htmlEl = element;
-        const tagName = (htmlEl.tagName || '').toLowerCase();
+        // Read inside the guard (R17-03): tagName is attacker-overridable and this
+        // sat before the try, letting a throwing focus target escape applyFocus.
+        let tagName;
         try {
+            tagName = typeof htmlEl.tagName === 'string' ? htmlEl.tagName.toLowerCase() : '';
             // Handle IFrames separately
             if (tagName === 'iframe' && state.config?.iframeSupport?.enabled) {
                 const iframeEl = htmlEl;
@@ -4597,61 +8788,37 @@ body *:focus, body *:focus-visible {
             };
             // Standard focus call
             focusWithFallback();
-            // Verify focus was accepted
-            if (document.activeElement !== htmlEl) {
+            // Verify focus was accepted. Verification must use the shadow-aware
+            // active-element resolution: for a candidate inside an open shadow
+            // root, document.activeElement is the HOST, never the target — raw
+            // comparison would report every successful shadow focus as failure
+            // (and needlessly mutate native shadow buttons with tabindex="-1").
+            if (!isFocusWithin(getActiveElement(), htmlEl)) {
                 // Attempt to make it focusable if it's not
                 if (!htmlEl.hasAttribute('tabindex')) {
-                    log$9.debug(`element not accepting focus, setting tabindex="-1": ${describeElement(htmlEl)}`);
+                    debugLog(log$8, `element not accepting focus, setting tabindex="-1": ${describeElement(htmlEl)}`);
                     htmlEl.setAttribute('tabindex', '-1');
                     focusWithFallback();
                 }
             }
-            if (document.activeElement === htmlEl) {
+            if (isFocusWithin(getActiveElement(), htmlEl)) {
                 state.lastFocusedElement = htmlEl;
                 return element;
             }
-            log$9.debug(`focus call failed to change activeElement for ${describeElement(htmlEl)}; current=${describeElement(document.activeElement)}`);
+            debugLog(log$8, `focus call failed to change activeElement for ${describeElement(htmlEl)}; current=${describeElement(document.activeElement)}`);
         }
         catch (e) {
-            log$9.warn('error during applyFocus', e);
+            warnThrottled(log$8, 'apply-focus-error', 10000, 'error during applyFocus', e);
         }
         // Fallback: update state anyway if we're sure this is what we want?
         // Usually it's better to NOT update state if focus didn't move,
         // but some apps manage focus manually on click/keydown.
         // For now, only update if it's actually active.
-        if (document.activeElement === htmlEl) {
+        if (isFocusWithin(getActiveElement(), htmlEl)) {
             state.lastFocusedElement = htmlEl;
             return element;
         }
         return null;
-    }
-
-    /**
-     * JSON utilities for Spatial Navigation System
-     *
-     * Provides safe JSON serialization shared across all modules.
-     */
-    /**
-     * Safely serialize any value to JSON, handling Error objects and circular references.
-     * This is used for logging and debugging across the entire spatial navigation system.
-     *
-     * @param value - The value to serialize
-     * @returns JSON string representation
-     */
-    /**
-     * Safely get an attribute from an element, handling any exceptions.
-     *
-     * @param el - The element to get the attribute from
-     * @param attr - The attribute name
-     * @returns The attribute value or null
-     */
-    function safeGetAttr(el, attr) {
-        try {
-            return el.getAttribute(attr);
-        }
-        catch {
-            return null;
-        }
     }
 
     /**
@@ -4671,23 +8838,210 @@ body *:focus, body *:focus-visible {
             y: clamp(y, 0, maxY),
         };
     }
+    /**
+     * Elements whose rendered area is a window into a DIFFERENT browsing context
+     * or principal: iframes/frames (child documents, potentially cross-origin),
+     * object/embed (nested documents or plugins), fencedframe/portal/webview
+     * (isolated embeds). Hit-testing never pierces them — elementFromPoint returns
+     * the element itself — but a native MotionEvent at those coordinates is
+     * delivered to the embedded context. Spending a trusted click there makes the
+     * extension a clickjacking deputy: the user focused and vetted the wrapper,
+     * yet the gesture lands inside a principal the content script cannot inspect.
+     */
+    const FRAME_LIKE_TAGS = new Set(['iframe', 'frame', 'object', 'embed', 'fencedframe', 'portal', 'webview']);
+    /**
+     * The intrinsic tagName getter, captured at module load (R17-01). An own
+     * property override — even a non-throwing, plausible LYING string getter
+     * ('DIV' on a real cross-origin IFRAME) — cannot affect the prototype
+     * accessor invoked through .call(). This is the only tag read in the codebase
+     * that feeds a cross-principal security gate, so it is the one place identity
+     * must be intrinsic rather than merely throw-guarded.
+     */
+    function isFrameLikeElement(el) {
+        if (!el)
+            return false;
+        // Every consumer is a security gate (hit classification, trusted-click
+        // eligibility), so unreadability must fail CLOSED: an own throwing
+        // tagName getter, non-string malicious return (R16-06), or plausible
+        // lying override (R17-01) makes the element unverifiable-as-non-frame —
+        // treat it as frame-like rather than either propagating the throw or
+        // opening the cross-principal click gate for a tampered frame.
+        const intrinsicGet = intrinsicTagNameGet();
+        if (typeof intrinsicGet !== 'function')
+            return true;
+        let tagName;
+        try {
+            tagName = intrinsicGet.call(el);
+        }
+        catch {
+            return true;
+        }
+        if (typeof tagName !== 'string')
+            return true;
+        return FRAME_LIKE_TAGS.has(tagName.toLowerCase());
+    }
+    /** Cap on shadow-boundary crossings when resolving the composed recipient of a point. */
+    const MAX_COMPOSED_HIT_DEPTH = 16;
+    /**
+     * Resolve the composed recipient of a viewport point. `document.elementFromPoint`
+     * retargets shadow-included content to the host, but a native MotionEvent is
+     * physically delivered into the shadow tree — a host hit says nothing about
+     * what is really at the point, including cross-origin frames. Descend through
+     * open shadow roots with `ShadowRoot.elementFromPoint` (part of the
+     * DocumentOrShadowRoot mixin in real engines) until the deepest recipient is
+     * found, recording whether any level embeds a browsing context. Shadow roots
+     * whose hit-testing API is unavailable make the chain unverifiable.
+     */
+    function resolveComposedHit(x, y) {
+        // The document-level entry is equally instance-overridable (R20-01 self-
+        // review): a fake elementFromPoint on document could substitute a benign
+        // outer hit for the real frame-like one. Prefer the captured intrinsic;
+        // a throwing hit-test is unverifiable — outer null with fullyResolved
+        // FALSE, since "no hit" and "unverifiable hit" must not share a verdict.
+        let outer;
+        let entryUnverifiable = false;
+        const docHitTest = intrinsicDocumentHitTest();
+        try {
+            if (typeof docHitTest === 'function') {
+                outer = docHitTest.call(document, x, y);
+            }
+            else {
+                outer = document.elementFromPoint(x, y);
+            }
+        }
+        catch {
+            outer = null;
+            entryUnverifiable = true;
+        }
+        if (!outer) {
+            return { outer: null, deepest: null, frameLikeInChain: false, fullyResolved: !entryUnverifiable };
+        }
+        let deepest = outer;
+        let frameLikeInChain = isFrameLikeElement(outer);
+        let fullyResolved = true;
+        let depth = 0;
+        for (; depth < MAX_COMPOSED_HIT_DEPTH; depth++) {
+            // R20-01: this loop is a SECURITY PROOF — its output decides whether a
+            // trusted cross-principal-capable native click is spent. Every step
+            // that cannot be verified must therefore fail CLOSED
+            // (fullyResolved=false), never degrade to a resolved-looking partial
+            // answer. Pre-fix, a throwing or null-lying own shadowRoot getter (or
+            // a throwing/fake shadow hit-test) silently broke the loop with
+            // fullyResolved still true, and the compositor physically delivered
+            // the trusted event into an uninspected shadow-hosted iframe.
+            let shadow;
+            const intrinsicShadowGet = intrinsicShadowRootGet();
+            if (typeof intrinsicShadowGet === 'function') {
+                try {
+                    shadow = intrinsicShadowGet.call(deepest) ?? null;
+                }
+                catch {
+                    fullyResolved = false;
+                    break;
+                }
+            }
+            else {
+                // Fallback for non-standard embeddings: the own read is the only
+                // option, but any irregularity is unverifiable — fail closed.
+                try {
+                    shadow = deepest.shadowRoot ?? null;
+                }
+                catch {
+                    fullyResolved = false;
+                    break;
+                }
+            }
+            if (!shadow)
+                break; // genuine absence of an open shadow — resolved
+            // Hit-test inside the shadow: the captured intrinsic method is immune
+            // to post-load prototype replacement and instance fakes; instance
+            // properties are consulted only when no intrinsic exists in the
+            // embedding at all (test shims — production browsers always expose
+            // ShadowRoot.prototype.elementFromPoint, so the fallback is dead code
+            // in real deployments).
+            let shadowHitTest = intrinsicShadowHitTest();
+            if (typeof shadowHitTest !== 'function') {
+                shadowHitTest = shadow.elementFromPoint;
+            }
+            if (typeof shadowHitTest !== 'function') {
+                fullyResolved = false;
+                break;
+            }
+            let inner;
+            try {
+                inner = shadowHitTest.call(shadow, x, y);
+            }
+            catch {
+                // A throwing hit-test is unverifiable, not empty (R20-01).
+                fullyResolved = false;
+                break;
+            }
+            if (!inner || inner === deepest)
+                break; // genuine termination — nothing deeper hit
+            // A hit result outside the shadow tree is proof of a fake hit-test —
+            // unverifiable, fail closed. Intrinsic contains (R23-03): wherever the
+            // hit-test itself fell back to an own read, an own contains=()=>true
+            // would be the attacker verifying their own forgery.
+            let innerIsComposedMember;
+            const containsFn = intrinsicNodeContains();
+            try {
+                innerIsComposedMember =
+                    typeof containsFn === 'function'
+                        ? containsFn.call(shadow, inner) === true
+                        : shadow.contains(inner) === true;
+            }
+            catch {
+                innerIsComposedMember = false;
+            }
+            if (!innerIsComposedMember) {
+                fullyResolved = false;
+                break;
+            }
+            deepest = inner;
+            if (isFrameLikeElement(inner))
+                frameLikeInChain = true;
+        }
+        if (depth >= MAX_COMPOSED_HIT_DEPTH)
+            fullyResolved = false;
+        return { outer, deepest, frameLikeInChain, fullyResolved };
+    }
     function isHitWithinTarget(hit, target) {
         if (!hit)
             return false;
         if (hit === target)
             return true;
+        // R21-01: this is a containment PROOF gating trusted clicks — an own
+        // contains=()=>true on the target validates foreign hits at face value.
+        // Slot-aware flat-tree containment: hit-testing is a RENDERED-position
+        // concept, and rendered ancestry is the flat tree — a hit slotted into the
+        // target's shadow tree genuinely renders inside it, and the DOM-tree proof
+        // wrongly suppressed legitimate activation in compositional components
+        // (the same coherence class as the slotted modal/focus-group findings).
+        // The broadening grants no attacker power: flat-tree membership means the
+        // hit visibly renders inside the target, and a same-origin page could
+        // already arrange any visual overlap it wanted (SECURITY.md) — what this
+        // proof continues to refuse is hits whose RENDERING is outside. Every hop
+        // is intrinsic-verified through getShadowAwareParent; an unreadable or
+        // over-deep chain fails CLOSED (not within target — no click), exactly as
+        // the intrinsic-contains proof did before.
         try {
-            return target.contains(hit);
+            return containsShadowAware(target, hit);
         }
         catch {
             return false;
         }
     }
     function pickClickPoint(target) {
-        const rect = target.getBoundingClientRect();
+        // Routed through the guarded helper (R16-06): an own throwing
+        // getBoundingClientRect on the target otherwise propagates through
+        // handleActivationKey, which has no guard around this call — breaking even
+        // the untrusted JS-click fallback. The safe helper degrades to a zero rect,
+        // and downstream finite/withinTarget checks then refuse trusted injection.
+        const rect = safeGetBoundingClientRect(target);
         const inset = 1;
+        const centerPoint = { label: 'center', x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
         const points = [
-            { label: 'center', x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 },
+            centerPoint,
             { label: 'top-left', x: rect.left + inset, y: rect.top + inset },
             { label: 'top-right', x: rect.right - inset, y: rect.top + inset },
             { label: 'bottom-left', x: rect.left + inset, y: rect.bottom - inset },
@@ -4699,17 +9053,41 @@ body *:focus, body *:focus-visible {
         ];
         for (const point of points) {
             const clamped = clampToViewport(point.x, point.y);
-            const hit = document.elementFromPoint(clamped.x, clamped.y);
-            if (isHitWithinTarget(hit, target)) {
-                return { x: clamped.x, y: clamped.y, label: point.label, hit };
+            if (!Number.isFinite(clamped.x) || !Number.isFinite(clamped.y))
+                continue;
+            const composed = resolveComposedHit(clamped.x, clamped.y);
+            // A frame-like hit anywhere in the composed chain — light DOM or any
+            // open shadow level — delivers the native event to a different
+            // principal; unverifiable chains (missing hit-test API, pathological
+            // nesting) cannot be proven same-document either. Both are treated as
+            // occluded — keep scanning for a provably same-document point.
+            if (isHitWithinTarget(composed.outer, target) &&
+                composed.deepest !== null &&
+                composed.fullyResolved &&
+                !composed.frameLikeInChain) {
+                return {
+                    x: clamped.x,
+                    y: clamped.y,
+                    label: point.label,
+                    hit: composed.deepest,
+                    outerHit: composed.outer,
+                    withinTarget: true,
+                };
             }
         }
-        const fallback = clampToViewport(points[0].x, points[0].y);
+        const fallback = clampToViewport(centerPoint.x, centerPoint.y);
+        const fallbackHit = Number.isFinite(fallback.x) && Number.isFinite(fallback.y)
+            ? document.elementFromPoint(fallback.x, fallback.y)
+            : null;
         return {
             x: fallback.x,
             y: fallback.y,
             label: 'center',
-            hit: document.elementFromPoint(fallback.x, fallback.y),
+            hit: fallbackHit,
+            outerHit: fallbackHit,
+            // Center fallback means every verified target point was occluded or
+            // untestable. Callers must not spend a trusted native click there.
+            withinTarget: false,
         };
     }
 
@@ -4722,7 +9100,7 @@ body *:focus, body *:focus-visible {
      * closes them. We try a hover-exit first (cheap, doesn't move focus); if the
      * menu is still open we fall back to a synthetic "outside click".
      */
-    const log$8 = createLogger('MenuToggle');
+    const log$7 = createLogger('MenuToggle');
     const NAV_ROOT_DEPTH_LIMIT = 12;
     const HOVER_EXIT_INSET_PX = 8;
     const FALLBACK_FOCUS_RESTORE_DELAY_MS = 120;
@@ -4734,16 +9112,31 @@ body *:focus, body *:focus-visible {
     function isElementVisible(el) {
         if (!el)
             return false;
-        try {
-            const style = window.getComputedStyle(el);
-            if (style.display === 'none' || style.visibility === 'hidden')
-                return false;
-            if (typeof style.opacity === 'string' && style.opacity.length && parseFloat(style.opacity) <= 0)
-                return false;
-        }
-        catch {
-            // Fall through to geometry checks below.
-        }
+        // R26-03/R28-06: intrinsic classification — this read decides menu-open
+        // state when aria-expanded is absent, and therefore whether the
+        // hover-exit and deferred outside-click fallback fire. A page-replaceable
+        // global getComputedStyle must not participate, and unverifiable reads
+        // fail toward not-visible rather than letting geometry alone prove a
+        // menu open.
+        const style = intrinsicComputedStyle(el);
+        // R28-06: when the whole style read is unverifiable the geometry fallback
+        // must not alone prove open state — visibility classification is the
+        // menu-open signal and geometry cannot corroborate what was never
+        // measured. This matches the eligibility posture (style null → closed).
+        if (style === null)
+            return false;
+        const display = intrinsicStyleProperty(style, 'display');
+        const visibility = intrinsicStyleProperty(style, 'visibility');
+        const opacity = intrinsicStyleProperty(style, 'opacity');
+        // R27-03: unverifiable display/visibility reads (null) must not let
+        // the geometry fallback alone prove open state — a visibility:hidden
+        // submenu has a non-zero rect. Null fails toward not-visible.
+        if (display === null || visibility === null)
+            return false;
+        if (display === 'none' || visibility === 'hidden' || visibility === 'collapse')
+            return false;
+        if (opacity !== null && opacity.length > 0 && parseFloat(opacity) <= 0)
+            return false;
         try {
             const rect = el.getBoundingClientRect();
             return rect.width > 0 && rect.height > 0;
@@ -4752,76 +9145,172 @@ body *:focus, body *:focus-visible {
             return false;
         }
     }
-    function looksLikeSubmenu(el) {
-        const tag = el.tagName.toLowerCase();
+    function hasInteractiveDescendant(el, selector, budget) {
+        let found = false;
+        try {
+            walkElementsBounded(el, budget, (node) => {
+                if (node.matches(selector)) {
+                    found = true;
+                    return false;
+                }
+                return undefined;
+            });
+        }
+        catch {
+            return false;
+        }
+        return found;
+    }
+    function looksLikeSubmenu(el, budget) {
+        if (budget.nodes <= 0)
+            return false;
+        // Guarded per R18-04: classification reads on page-owned elements degrade
+        // to non-matching rather than escaping the close path.
+        let tag;
+        try {
+            tag = typeof el.tagName === 'string' ? el.tagName.toLowerCase() : '';
+        }
+        catch {
+            return false;
+        }
         if (tag === 'ul' || tag === 'ol')
             return true;
         const role = safeGetAttr(el, 'role');
         if (role === 'menu' || role === 'listbox')
             return true;
-        const className = safeGetAttr(el, 'class') || '';
+        // Slice before regex: this runs per sibling/child candidate during
+        // escalation, so an unbounded whitespace/token-heavy class would multiply
+        // a full-string scan across the container's children (R10-05). The regex
+        // is a heuristic — precision-only tradeoff, same as the key/descriptor caps.
+        const className = (safeGetAttr(el, 'class') || '').slice(0, 512);
         if (/(menu|submenu|dropdown|child)/i.test(className))
             return true;
-        try {
-            return !!el.querySelector?.('a[href], button, [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]');
-        }
-        catch {
-            return false;
-        }
+        return hasInteractiveDescendant(el, 'a[href], button, [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]', budget);
     }
-    function findNavigationRoot(start) {
+    function findNavigationRoot(start, budget) {
         let current = start;
         let depth = 0;
         while (current && depth < NAV_ROOT_DEPTH_LIMIT) {
-            const tagName = current.tagName?.toLowerCase();
+            if (budget.nodes <= 0)
+                return null;
+            // Optional chaining does not contain a throwing own getter or a
+            // non-string return (R18-04) — degrade this node to non-matching.
+            let tagName;
+            try {
+                tagName = typeof current.tagName === 'string' ? current.tagName.toLowerCase() : '';
+            }
+            catch {
+                tagName = '';
+            }
             if (tagName === 'nav' || tagName === 'header')
                 return current;
             const role = safeGetAttr(current, 'role');
             if (role === 'navigation')
                 return current;
+            // Length-gate BEFORE the regex (R11-03): the unguarded test scanned
+            // the full attacker-controlled id on every menu-close before the
+            // 48-char bound could reject it — the guard never bounded anything.
             const id = safeGetAttr(current, 'id') || '';
-            if (id && /nav/i.test(id) && id.length <= 48) {
-                try {
-                    if (current.querySelector?.('a, [role="menuitem"], [role="link"]')) {
-                        return current;
-                    }
-                }
-                catch {
+            if (id && id.length <= 48 && /nav/i.test(id)) {
+                if (hasInteractiveDescendant(current, 'a, [role="menuitem"], [role="link"]', budget)) {
                     return current;
                 }
             }
-            current = current.parentElement;
+            // Guarded per R20-05: parentElement is attacker-overridable per
+            // element — a throwing ancestor ends the ascent (degrading to
+            // no-nav-root-found) rather than escaping the close path.
+            try {
+                current = current.parentElement;
+            }
+            catch {
+                return null;
+            }
             depth += 1;
         }
         return null;
     }
-    function findAssociatedSubmenu(toggle) {
+    function findAssociatedSubmenu(toggle, budget, hint) {
         const ariaControls = safeGetAttr(toggle, 'aria-controls');
         if (ariaControls) {
-            const controlled = document.getElementById(ariaControls);
-            if (controlled && controlled.nodeType === 1)
-                return controlled;
+            // nodeType participates in the overridable surface (R21-04) — a
+            // throwing read here escaped the activation path.
+            try {
+                const controlled = document.getElementById(ariaControls);
+                if (controlled && controlled.nodeType === 1)
+                    return controlled;
+            }
+            catch {
+                // degrade to the sibling/child search below
+            }
         }
-        const nextSibling = toggle.nextElementSibling;
-        if (nextSibling && nextSibling.nodeType === 1 && looksLikeSubmenu(nextSibling)) {
-            return nextSibling;
+        // Submenu identity rarely changes across the three detection passes of a
+        // single activation (initial, post-hover-exit, deferred fallback) — only
+        // its visibility/expanded state does. Reusing a still-connected hint
+        // avoids repeating the bounded-but-expensive sibling/child search.
+        if (hint && safeIsConnected(hint))
+            return hint;
+        // Sibling/child structural reads are attacker-overridable (R20-05) —
+        // a throwing read degrades to no-associated-submenu rather than escaping
+        // the activation path.
+        let nextSibling;
+        try {
+            nextSibling = toggle.nextElementSibling;
         }
-        // Common wrappers for drop-down menus.
-        const container = toggle.closest?.('.folder-parent, li, nav, header, [role="menuitem"]');
+        catch {
+            nextSibling = null;
+        }
+        if (nextSibling) {
+            // nodeType sits inside its own guard too (R22-05) — a throwing own
+            // getter on the sibling escaped even the guarded sibling read.
+            let isElementSibling;
+            try {
+                isElementSibling = nextSibling.nodeType === 1;
+            }
+            catch {
+                isElementSibling = false;
+            }
+            if (isElementSibling && looksLikeSubmenu(nextSibling, budget)) {
+                return nextSibling;
+            }
+        }
+        // Common wrappers for drop-down menus. The child scan shares ONE node
+        // budget with every other walk in this activation: per-walk caps alone
+        // still allowed ~512 x 1000 node visits per detection (x3 detections per
+        // keypress) — a main-thread stall on low-power TV hardware. The children
+        // cap is also lowered; real menu containers have a handful of children.
+        let container;
+        try {
+            container = toggle.closest?.('.folder-parent, li, nav, header, [role="menuitem"]');
+        }
+        catch {
+            container = null;
+        }
         if (container) {
-            for (const child of Array.from(container.children)) {
-                if (child === toggle)
-                    continue;
-                if (child.nodeType === 1 && looksLikeSubmenu(child)) {
-                    return child;
+            // The children collection is attacker-overridable per element — the
+            // whole scan sits inside one guard, degrading to no-submenu-found.
+            try {
+                const children = container.children;
+                const maxChildren = Math.min(children.length, 64);
+                for (let i = 0; i < maxChildren; i++) {
+                    if (budget.nodes <= 0)
+                        return null;
+                    const child = children[i];
+                    if (!child || child === toggle)
+                        continue;
+                    if (child.nodeType === 1 && looksLikeSubmenu(child, budget)) {
+                        return child;
+                    }
                 }
+            }
+            catch {
+                return null;
             }
         }
         return null;
     }
-    function detectMenuToggleState(toggle) {
+    function detectMenuToggleState(toggle, budget, hintSubmenu) {
         const ariaExpanded = safeGetAttr(toggle, 'aria-expanded');
-        const submenu = findAssociatedSubmenu(toggle);
+        const submenu = findAssociatedSubmenu(toggle, budget, hintSubmenu);
         if (ariaExpanded === 'true') {
             return { isOpen: true, ariaExpanded, submenu, reason: 'aria-expanded' };
         }
@@ -4844,38 +9333,64 @@ body *:focus, body *:focus-visible {
                 continue;
             if (hit === root)
                 return true;
+            // Intrinsic containment (R24-03): exclusion verification is a safety
+            // classification for synthetic click delivery — an own contains
+            // =()=>false on the toggle/submenu would steer the fallback INTO the
+            // very regions it must avoid. Unverifiable containment fails toward
+            // exclusion (the point is skipped), never toward clicking blind.
+            const contains = intrinsicNodeContains();
+            let within;
             try {
-                if (root.contains(hit))
-                    return true;
+                within =
+                    typeof contains === 'function'
+                        ? contains.call(root, hit) === true
+                        : root.contains(hit) === true;
             }
             catch {
-                // ignore
+                within = null;
             }
+            if (within === null)
+                return true; // unverifiable — treat as excluded
+            if (within)
+                return true;
         }
         return false;
     }
     function looksInteractive(el) {
         if (!el)
             return false;
-        try {
-            const tagName = el.tagName?.toLowerCase();
-            if (!tagName)
-                return false;
-            if (tagName === 'a')
-                return safeGetAttr(el, 'href') !== null;
-            if (tagName === 'button' || tagName === 'input' || tagName === 'select' || tagName === 'textarea')
+        // Intrinsic classification throughout (R24-03): this predicate decides
+        // whether a synthetic click may be DELIVERED to the hit — own matches
+        // =()=>false plus closest=()=>null makes a genuinely interactive hit
+        // classify as passive background and RECEIVE the click. Unverifiable
+        // reads fail toward interactive (the click is suppressed), never toward
+        // delivery. The closest() ancestor query is replaced by a bounded
+        // intrinsic-ancestry walk — closest itself is an own read.
+        const MAX_ANCESTORS = 32;
+        let current = el;
+        for (let depth = 0; current && depth < MAX_ANCESTORS; depth++) {
+            let interactive;
+            try {
+                interactive = intrinsicMatches(current, INTERACTIVE_DESCENDANT_SELECTOR);
+            }
+            catch {
+                interactive = null;
+            }
+            // true = interactive proven; null = unverifiable — both suppress the
+            // click. Only a verified false descends further.
+            if (interactive !== false)
                 return true;
-            const role = safeGetAttr(el, 'role');
-            if (role === 'button' || role === 'menuitem' || role === 'link')
-                return true;
-            const tabIndex = safeGetAttr(el, 'tabindex');
-            if (tabIndex !== null && tabIndex !== '-1')
-                return true;
-            return false;
+            try {
+                current = getShadowAwareParent(current);
+            }
+            catch {
+                return true; // ancestry unverifiable — suppress
+            }
         }
-        catch {
-            return false;
-        }
+        // An unterminated chain (depth cap) cannot be proven passive — suppress.
+        if (current)
+            return true;
+        return false;
     }
     function pickOutsidePoint(options) {
         const inset = HOVER_EXIT_INSET_PX;
@@ -4921,7 +9436,23 @@ body *:focus, body *:focus-visible {
         let fallback = null;
         for (const point of points) {
             const clamped = clampToViewport(point.x, point.y);
-            const hit = document.elementFromPoint(clamped.x, clamped.y);
+            // Fail-soft hit-tests (R21-04): a throwing elementFromPoint degrades
+            // the point to a null hit (non-interactive, excludable) rather than
+            // escaping the activation path.
+            let hit;
+            try {
+                // Intrinsic hit-test (R24-03): the fallback's target acquisition —
+                // an own elementFromPoint steers the synthetic click at
+                // attacker-chosen elements.
+                const hitTest = intrinsicDocumentHitTest();
+                hit =
+                    typeof hitTest === 'function'
+                        ? hitTest.call(document, clamped.x, clamped.y)
+                        : document.elementFromPoint(clamped.x, clamped.y);
+            }
+            catch {
+                hit = null;
+            }
             if (isWithinAny(hit, exclusions))
                 continue;
             const candidate = { x: clamped.x, y: clamped.y, label: point.label, hit };
@@ -4934,11 +9465,22 @@ body *:focus, body *:focus-visible {
         if (fallback)
             return fallback;
         const center = clampToViewport(toggleRect.left + toggleRect.width / 2, toggleRect.top + toggleRect.height / 2);
+        let centerHit;
+        try {
+            const hitTest = intrinsicDocumentHitTest();
+            centerHit =
+                typeof hitTest === 'function'
+                    ? hitTest.call(document, center.x, center.y)
+                    : document.elementFromPoint(center.x, center.y);
+        }
+        catch {
+            centerHit = null;
+        }
         return {
             x: center.x,
             y: center.y,
             label: 'toggle-center',
-            hit: document.elementFromPoint(center.x, center.y),
+            hit: centerHit,
         };
     }
     function dispatchHoverExit(target, clientX, clientY) {
@@ -4967,20 +9509,46 @@ body *:focus, body *:focus-visible {
         target.dispatchEvent(new MouseEvent('mouseleave', commonOptions));
     }
     function tryCloseOpenMenuToggle(options) {
-        const { actionElement, state, event, handlerId, runtimeApi, canRequestNativeClick } = options;
-        const menuState = detectMenuToggleState(actionElement);
+        const { actionElement, state, event, handlerId } = options;
+        // One shared node budget for every walk this activation performs —
+        // initial detection, the post-hover-exit recheck, the navigation-root
+        // search, and the deferred fallback. Per-walk caps alone still permitted
+        // roughly half a million element visits per keypress on a hostile page.
+        const searchBudget = { nodes: 4000 };
+        const menuState = detectMenuToggleState(actionElement, searchBudget);
         if (!menuState.isOpen)
             return false;
         const closeHandlerId = handlerId;
-        const menuContainer = actionElement.closest?.('.folder-parent') ||
-            actionElement.parentElement ||
-            actionElement;
-        const navRoot = findNavigationRoot(actionElement);
+        // Fail-soft structural resolution (R21-04): a throwing parentElement or
+        // closest degrades to the action element itself as container rather than
+        // escaping the whole Enter/Space activation — including the untrusted
+        // JS-click fallback the escalation exists to preserve.
+        let parent;
+        let closestFolder;
+        try {
+            parent = actionElement.parentElement;
+        }
+        catch {
+            parent = null;
+        }
+        try {
+            closestFolder = (actionElement.closest?.('.folder-parent') ||
+                null);
+        }
+        catch {
+            closestFolder = null;
+        }
+        const parentContainer = parent && parent !== document.body && parent !== document.documentElement ? parent : null;
+        const menuContainer = closestFolder || parentContainer || actionElement;
+        const navRoot = findNavigationRoot(actionElement, searchBudget);
         const exclusions = [menuContainer, menuState.submenu, actionElement, navRoot].filter(Boolean);
-        const submenuRect = menuState.submenu ? menuState.submenu.getBoundingClientRect() : null;
-        const toggleRect = actionElement.getBoundingClientRect();
+        // Safe rect reads (R17-05): throwing own getters here escaped the close
+        // path entirely — an unclosable menu trap. Zero rects degrade the
+        // outside-point geometry instead.
+        const submenuRect = menuState.submenu ? safeGetBoundingClientRect(menuState.submenu) : null;
+        const toggleRect = safeGetBoundingClientRect(actionElement);
         const outside = pickOutsidePoint({ toggleRect, submenuRect, exclusions });
-        log$8.debug(`menu toggle OPEN (${menuState.reason}) — closing via hover-exit + outside click`, {
+        debugLog(log$7, `menu toggle OPEN (${menuState.reason}) — closing via hover-exit + outside click`, {
             toggle: describeElement(actionElement),
             ariaExpanded: menuState.ariaExpanded,
             submenu: menuState.submenu ? describeElement(menuState.submenu) : null,
@@ -4994,9 +9562,9 @@ body *:focus, body *:focus-visible {
         }
         // 2. If hover-exit closed the menu, skip the outside click entirely.
         //    Outside clicks can steal focus or accidentally trigger nav chrome.
-        const afterHover = detectMenuToggleState(actionElement);
+        const afterHover = detectMenuToggleState(actionElement, searchBudget, menuState.submenu);
         if (!afterHover.isOpen) {
-            log$8.debug(`menu closed via hover-exit (${menuState.reason}) — skipping outside click`);
+            debugLog(log$7, `menu closed via hover-exit (${menuState.reason}) — skipping outside click`);
             state.dirty = true;
             try {
                 actionElement.focus?.();
@@ -5012,20 +9580,21 @@ body *:focus, body *:focus-visible {
         // 3. Still open — synthetic outside click as fallback. Defer to a later
         //    task to let any close transitions settle and avoid re-entrancy.
         setTimeout(() => {
-            const currentDomHandlerId = document.documentElement.getAttribute('data-spatnav-handler-id');
-            if (String(closeHandlerId) !== currentDomHandlerId)
+            // Latch-aware staleness guard — a raw stamp compare would re-validate
+            // on replay of this world's own recorded id after supersession.
+            if (!isCurrentInstall(closeHandlerId))
                 return;
-            const stillOpen = detectMenuToggleState(actionElement);
+            const stillOpen = detectMenuToggleState(actionElement, searchBudget, menuState.submenu);
             if (!stillOpen.isOpen)
                 return;
-            const toggleRectNow = actionElement.getBoundingClientRect();
-            const submenuRectNow = stillOpen.submenu ? stillOpen.submenu.getBoundingClientRect() : submenuRect;
+            const toggleRectNow = safeGetBoundingClientRect(actionElement);
+            const submenuRectNow = stillOpen.submenu ? safeGetBoundingClientRect(stillOpen.submenu) : submenuRect;
             const outsideNow = pickOutsidePoint({
                 toggleRect: toggleRectNow,
                 submenuRect: submenuRectNow,
                 exclusions,
             });
-            log$8.debug('menu still open — outside-click fallback', {
+            debugLog(log$7, 'menu still open — outside-click fallback', {
                 toggle: describeElement(actionElement),
                 outside: {
                     label: outsideNow.label,
@@ -5034,39 +9603,23 @@ body *:focus, body *:focus-visible {
                     hit: describeElement(outsideNow.hit),
                 },
             });
-            const runtime = runtimeApi;
-            // Native injection produces a Trusted MotionEvent — many sites only
-            // close menus on real input. Falls back to JS click otherwise.
-            if (canRequestNativeClick && runtime && typeof runtime.sendMessage === 'function') {
-                const dpr = window.devicePixelRatio || 1;
-                const physicalX = outsideNow.x * dpr;
-                const physicalY = outsideNow.y * dpr;
-                try {
-                    log$8.debug('closing menu toggle via NATIVE outside click', {
-                        css: { x: outsideNow.x, y: outsideNow.y, point: outsideNow.label },
-                        dpr,
-                        final: { x: physicalX, y: physicalY },
-                    });
-                    const message = {
-                        type: 'simulateClick',
-                        x: physicalX,
-                        y: physicalY,
-                        debug: {
-                            cssX: outsideNow.x,
-                            cssY: outsideNow.y,
-                            point: outsideNow.label,
-                            hit: describeElement(outsideNow.hit),
-                            context: 'menuToggleClose',
-                        },
-                    };
-                    runtime.sendMessage(message);
-                }
-                catch (e) {
-                    log$8.warn('native outside-click failed, using JS fallback', e);
-                }
+            // SECURITY: never spend a trusted native click on an arbitrary "outside"
+            // coordinate. Unlike activation of the focused element, the user did not
+            // intend to activate whatever happens to be there; a hostile page could
+            // use that trusted user activation as a popup/fullscreen/permission
+            // oracle. The fallback below is deliberately untrusted. It is also
+            // skipped when the hit is interactive or inside an excluded menu root,
+            // because even an untrusted `.click()` on an occluder could navigate or
+            // submit something the user did not focus.
+            const hit = outsideNow.hit;
+            const safeOutsideHit = !looksInteractive(hit) && !isWithinAny(hit, exclusions);
+            if (!safeOutsideHit) {
+                log$7.warn('outside-click fallback suppressed: no safe non-interactive hit', {
+                    hit: describeElement(hit),
+                    point: outsideNow.label,
+                });
             }
             else {
-                const hit = outsideNow.hit;
                 try {
                     if (hit && typeof hit.dispatchEvent === 'function') {
                         hit.dispatchEvent(new MouseEvent('mousedown', {
@@ -5102,8 +9655,7 @@ body *:focus, body *:focus-visible {
             // Restore focus to the toggle after the outside-click has propagated.
             // Native injection typically moves focus to the clicked element.
             setTimeout(() => {
-                const currentId2 = document.documentElement.getAttribute('data-spatnav-handler-id');
-                if (String(closeHandlerId) !== currentId2)
+                if (!isCurrentInstall(closeHandlerId))
                     return;
                 try {
                     actionElement.focus?.();
@@ -5140,7 +9692,7 @@ body *:focus, body *:focus-visible {
      *    and clear it at the end of the current task (microtask if available).
      *    The lock release is critical — without it, subsequent presses get blocked.
      */
-    const log$7 = createLogger('Handlers');
+    const log$6 = createLogger('Handlers');
     // --- Constants -------------------------------------------------------------
     /** Discard rapid same-key repeats fired within this many milliseconds. */
     const RAPID_REPEAT_THRESHOLD_MS = 50;
@@ -5148,8 +9700,6 @@ body *:focus, body *:focus-visible {
     const REFRESH_THROTTLE_MS = 150;
     /** Click-animation pulse duration. */
     const CLICK_ANIMATION_MS = 150;
-    /** DOM attributes used for cross-world coordination. */
-    const HANDLER_ID_ATTR = 'data-spatnav-handler-id';
     const HANDLER_COUNTER_ATTR = 'data-spatnav-handler-counter';
     const EVENT_LOCK_ATTR = 'data-spatnav-event-lock';
     // Tags that should receive a Trusted-event native click rather than a JS .click().
@@ -5168,22 +9718,41 @@ body *:focus, body *:focus-visible {
     function handleKeyDown(event, state) {
         if (!event)
             return;
+        // Page-dispatched KeyboardEvents are untrusted. Treating them as user input
+        // would let hostile page JS use the extension as a confused deputy: one
+        // synthetic Enter keydown could be upgraded into a trusted native click.
+        // Real Gecko/GeckoView input is trusted; happy-dom does not implement the
+        // property at all, so only an explicit false is rejected.
+        if (event.isTrusted === false) {
+            debugLog(log$6, `ignoring untrusted keydown: ${event.key}`);
+            return;
+        }
         // 1. Stale-handler guard — see file header.
         const myHandlerId = state.handlerId;
-        const currentDomHandlerId = document.documentElement.getAttribute(HANDLER_ID_ATTR);
-        if (String(myHandlerId) !== currentDomHandlerId) {
-            log$7.debug(`stale handler blocked: my=${myHandlerId} current=${currentDomHandlerId}`);
+        // Routed through the type-checking safe helper (R19-03): a throwing or
+        // non-string getAttribute on documentElement degrades to absent stamps —
+        // isCurrentInstall then fails closed — instead of escaping the keydown
+        // entry point for every key.
+        const currentDomHandlerId = safeGetAttr(document.documentElement, HANDLER_ID_ATTR);
+        if (!isCurrentInstall(myHandlerId)) {
+            debugLog(log$6, `stale handler blocked: my=${myHandlerId} current=${currentDomHandlerId}`);
             return;
         }
         // 2. Atomic event lock — see file header.
         const timeStamp = Number.isFinite(event.timeStamp) ? event.timeStamp : 0;
         const eventLockKey = `${event.type || 'keydown'}:${event.key || ''}:${timeStamp.toFixed(3)}`;
-        const currentLock = document.documentElement.getAttribute(EVENT_LOCK_ATTR);
+        const currentLock = safeGetAttr(document.documentElement, EVENT_LOCK_ATTR);
         if (currentLock === eventLockKey) {
-            log$7.debug(`event lock hit: ${eventLockKey}`);
+            debugLog(log$6, `event lock hit: ${eventLockKey}`);
             return;
         }
-        document.documentElement.setAttribute(EVENT_LOCK_ATTR, eventLockKey);
+        try {
+            document.documentElement.setAttribute(EVENT_LOCK_ATTR, eventLockKey);
+        }
+        catch {
+            // A throwing setAttribute on documentElement skips locking for this
+            // event rather than escaping the keydown listener (R19-03).
+        }
         const clearLock = () => {
             try {
                 const lockValue = document.documentElement.getAttribute(EVENT_LOCK_ATTR);
@@ -5201,54 +9770,97 @@ body *:focus, body *:focus-visible {
         else {
             setTimeout(clearLock, 0);
         }
-        // 3. Stop other handlers (older handlers without the lock check) from running.
-        event.stopImmediatePropagation();
-        // 4. Track keydown stats for the debug API.
-        const debugNow = Date.now();
+        // 3. Track keydown stats for the debug API. The window globals are
+        // debug-display surface only — the page can write them, so no security
+        // decision may read them back (R29-03).
         window.__SPATIAL_NAV_KEYDOWN_COUNT__ = (window.__SPATIAL_NAV_KEYDOWN_COUNT__ || 0) + 1;
         const callCount = window.__SPATIAL_NAV_KEYDOWN_COUNT__;
-        const lastTime = window.__SPATIAL_NAV_LAST_KEY_TIME__ || 0;
-        const lastKey = window.__SPATIAL_NAV_LAST_KEY__ || '';
-        const timeSinceLast = debugNow - lastTime;
-        log$7.debug(`keydown #${callCount} key="${event.key}" handler=${myHandlerId} since=${timeSinceLast}ms`);
-        window.__SPATIAL_NAV_LAST_KEY_TIME__ = debugNow;
+        // R29-03: the repeat-suppression decision runs on the intrinsic clock
+        // with state-scoped prior-key state. The previous implementation read a
+        // page-redefinable wall clock through page-writable window globals — a
+        // forward-jumping Date.now (or a page-written last-key time) made every
+        // interval dwarf the threshold, so the synthetic-duplicate suppression
+        // layer never engaged. Null clock: treat as a repeat — the conservative
+        // direction for a duplicate-suppression heuristic in an embedding with
+        // no honest clock at all.
+        const repeatNow = intrinsicNow();
+        const timeSinceLast = repeatNow !== null ? repeatNow - state.lastRepeatKeyTime : 0;
+        debugLog(log$6, `keydown #${callCount} key="${event.key}" handler=${myHandlerId} since=${timeSinceLast}ms`);
+        window.__SPATIAL_NAV_LAST_KEY_TIME__ = repeatNow ?? 0;
         window.__SPATIAL_NAV_LAST_KEY__ = event.key;
-        // 5. Drop rapid same-key repeats — likely synthetic-event duplicates.
-        if (event.key === lastKey && timeSinceLast < RAPID_REPEAT_THRESHOLD_MS && timeSinceLast > 0) {
-            log$7.debug(`rapid repeat blocked: "${event.key}" within ${timeSinceLast}ms`);
+        // 4. Drop rapid same-key repeats — likely synthetic-event duplicates.
+        // Scope the filter to keys this handler can consume. Applying it to typing
+        // keys would swallow fast legitimate input such as a double letter inside
+        // a text field; ordinary typing must always continue to the page.
+        const isNavigationOrActivationKey = directionByKey[event.key] !== undefined || event.key === 'Enter' || event.key === ' ';
+        if (isNavigationOrActivationKey &&
+            event.key === state.lastRepeatKey &&
+            (repeatNow === null || (timeSinceLast < RAPID_REPEAT_THRESHOLD_MS && timeSinceLast > 0))) {
+            debugLog(log$6, `rapid repeat blocked: "${event.key}" within ${timeSinceLast}ms`);
+            // R30-03: bound the null-clock policy — rotate the record so it can
+            // never fire twice in a row. Immediate duplicate dispatch (the first
+            // repeat) stays suppressed, but genuine consecutive same-key presses
+            // in a persistently clockless embedding recover on the next press
+            // instead of being swallowed forever.
+            if (repeatNow === null) {
+                state.lastRepeatKey = '';
+            }
             event.preventDefault();
             event.stopPropagation();
             event.stopImmediatePropagation();
             return;
         }
-        // 6. ENTER and SPACE — activate the focused element.
+        // The key itself is recorded even when the clock is null — otherwise the
+        // null-clock drop policy above could never engage (nothing would ever
+        // compare equal). Only the timestamp is gated on an honest reading.
+        if (repeatNow !== null) {
+            state.lastRepeatKeyTime = repeatNow;
+        }
+        state.lastRepeatKey = event.key;
+        // 5. ENTER and SPACE — activate the focused element. Editable elements are
+        // deliberately left alone so typing a space/newline still reaches page and
+        // browser handlers.
         if (event.key === 'Enter' || event.key === ' ') {
-            // Mark hardware-nav so the next real pointer event flips us back to
-            // touch (the modality watcher in `main.ts` reads this).
-            state.lastReportedModality = 'hardware-nav';
-            handleActivationKey(event, state, myHandlerId);
+            const activeElement = getActiveElement();
+            if (!activeElement || !isEditableElement(activeElement)) {
+                // Mark hardware-nav so the next real pointer event flips us back to
+                // touch (the modality watcher in `main.ts` reads this). Stop same-target
+                // duplicate handlers only now that we know this key is ours; unrelated
+                // typing keys must continue to propagate to the page.
+                state.lastReportedModality = 'hardware-nav';
+                event.stopImmediatePropagation();
+                handleActivationKey(event, state, myHandlerId);
+            }
             return;
         }
-        // 7. Arrow keys — directional navigation.
-        const keyMap = directionByKey;
-        if (!keyMap[event.key])
+        // 6. Arrow keys — directional navigation.
+        const direction = directionByKey[event.key];
+        if (!direction)
             return;
         // We're committed to handling a directional key; mark hardware-nav so the
-        // pointer watcher resumes transition reporting.
+        // pointer watcher resumes transition reporting, and suppress duplicate
+        // same-target handlers without interfering with ordinary typing keys.
         state.lastReportedModality = 'hardware-nav';
-        log$7.debug(`directional key: ${event.key}`);
-        const now = Date.now();
+        event.stopImmediatePropagation();
+        debugLog(log$6, `directional key: ${event.key}`);
+        // R28-02: the keypress refresh throttle runs on the intrinsic clock —
+        // null stays throttled for the time-based path; genuine dirty state
+        // always refreshes regardless.
+        const now = intrinsicNow();
         const lastRefresh = state.lastRefreshTime || 0;
-        if (state.dirty || now - lastRefresh > REFRESH_THROTTLE_MS) {
+        if (state.dirty || (now !== null && now - lastRefresh > REFRESH_THROTTLE_MS)) {
             refreshFocusables(state);
-            state.lastRefreshTime = now;
+            if (now !== null)
+                state.lastRefreshTime = now;
             state.dirty = false;
         }
         if (state.focusables.length === 0) {
             refreshFocusables(state);
-            state.lastRefreshTime = Date.now();
+            const forcedNow = intrinsicNow();
+            if (forcedNow !== null)
+                state.lastRefreshTime = forcedNow;
             if (state.focusables.length === 0) {
-                log$7.debug('no focusable elements found');
+                debugLog(log$6, 'no focusable elements found');
                 // Block default to keep focus from escaping to the address bar.
                 event.preventDefault();
                 event.stopPropagation();
@@ -5257,24 +9869,29 @@ body *:focus, body *:focus-visible {
         }
         const validActive = ensureValidFocus(state);
         if (!validActive) {
-            log$7.warn('unable to recover focus — aborting navigation');
+            log$6.warn('unable to recover focus — aborting navigation');
             event.preventDefault();
             event.stopPropagation();
             return;
         }
         const currentActive = validActive;
         const currentIndex = currentActive ? state.focusableElements.indexOf(currentActive) : -1;
-        log$7.debug(`current focus: ${describeElement(currentActive)} (index=${currentIndex})`);
+        debugLog(log$6, `current focus: ${describeElement(currentActive)} (index=${currentIndex})`);
         const dirMap = directionByName;
-        const targets = updatePreviewTargets(currentIndex, findDirectionalCandidate, dirMap, state);
-        log$7.debug('next targets', {
+        // Directional chevrons require all four candidates. When previews are
+        // disabled, computing them on every keypress would quadruple scoring work
+        // for no observable benefit; movement below computes only the requested
+        // direction.
+        const targets = (state.previewEnabled
+            ? updatePreviewTargets(currentIndex, findDirectionalCandidate, dirMap, state)
+            : { up: null, down: null, left: null, right: null });
+        debugLog(log$6, 'next targets', {
             up: targets.up?.data ? describeElement(targets.up.data.element) : null,
             down: targets.down?.data ? describeElement(targets.down.data.element) : null,
             left: targets.left?.data ? describeElement(targets.left.data.element) : null,
             right: targets.right?.data ? describeElement(targets.right.data.element) : null,
         });
-        const direction = keyMap[event.key];
-        log$7.debug(`moving direction: ${direction.name}`);
+        debugLog(log$6, `moving direction: ${direction.name}`);
         // First attempt — silent on boundary so we don't fire focusExit
         // twice per user keypress. The retry below carries the boundary
         // notification (sendFocusExit + spatialNavigationExit dispatch +
@@ -5283,27 +9900,29 @@ body *:focus, body *:focus-visible {
         const moved = moveInDirection(direction, event, state, { notifyOnBoundary: false });
         const afterActive = getActiveElement();
         if (!moved) {
-            log$7.debug('movement failed — retrying with forced refresh');
+            debugLog(log$6, 'movement failed — retrying with forced refresh');
             refreshFocusables(state);
-            state.lastRefreshTime = Date.now();
+            // refreshFocusables already stamped the scan in the intrinsic domain;
+            // no second stamp here — a re-write in the wrong clock domain was the
+            // R29-01 mixed-domain defect.
             // Retry attempt — this one DOES notify on boundary, so the
             // single user keypress produces at most one focusExit.
             const retryMoved = moveInDirection(direction, event, state, { notifyOnBoundary: true });
             if (!retryMoved) {
-                log$7.debug(`boundary reached: ${direction.name}`);
+                debugLog(log$6, `boundary reached: ${direction.name}`);
                 state.lastBoundary = direction.name;
                 event.preventDefault();
                 event.stopPropagation();
             }
             else {
-                log$7.debug('retry succeeded');
+                debugLog(log$6, 'retry succeeded');
                 const newActive = getActiveElement();
                 if (newActive)
                     scheduleOverlayUpdate(newActive, state);
             }
         }
         else {
-            log$7.debug(`new focus: ${describeElement(afterActive)}`);
+            debugLog(log$6, `new focus: ${describeElement(afterActive)}`);
             if (afterActive)
                 scheduleOverlayUpdate(afterActive, state);
         }
@@ -5311,46 +9930,191 @@ body *:focus, body *:focus-visible {
     // =============================================================================
     // Enter / Space activation
     // =============================================================================
+    function isEditableElement(element) {
+        // Fail-soft (R17-02): these reads are attacker-overridable — a throwing
+        // element degrades to non-editable (the activation path), never escaping
+        // the keydown handler.
+        try {
+            const tagName = typeof element.tagName === 'string' ? element.tagName.toLowerCase() : '';
+            const htmlElement = element;
+            const inputElement = element;
+            return (htmlElement.isContentEditable ||
+                tagName === 'textarea' ||
+                (tagName === 'input' && !NON_EDITABLE_INPUT_TYPES.has(inputElement.type || '')));
+        }
+        catch {
+            return false;
+        }
+    }
+    /**
+     * Independently-interactive elements that must not exist inside a menu toggle
+     * for activation escalation to be safe. Includes frame-like embeds (a click
+     * there is delivered to a different principal), label elements (activation
+     * forwards to the labelled control), control-bearing media, and the wider
+     * ARIA widget roles — conservatively over-broad, since when in doubt
+     * escalation is refused and the click simply bubbles to the toggle's own
+     * handlers from the focused element.
+     */
+    const INTERACTIVE_DESCENDANT_SELECTOR = 'a[href], button, input, select, textarea, summary, label, iframe, frame, object, embed, fencedframe, portal, webview, video[controls], audio[controls], [contenteditable], [tabindex], [role="button"], [role="link"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="tab"], [role="option"], [role="switch"], [role="checkbox"], [role="radio"], [role="treeitem"], [role="combobox"], [role="listbox"], [role="textbox"], [role="searchbox"], [role="slider"], [role="spinbutton"]';
+    /**
+     * Decide whether activation may escalate from the focused element to an
+     * ancestor menu toggle. HTML/ARIA nesting validity cannot be relied on for a
+     * hostile/script-built DOM: createElement/appendChild bypasses parser rules,
+     * and role=button containers validly nest arbitrary content. If any
+     * independently interactive element exists inside the toggle other than the
+     * focused element itself — whether a sibling control or an interactive
+     * wrapper between the focused element and the toggle — a click point derived
+     * from the toggle's rect could resolve onto that element instead of the
+     * control the user focused. The walk is composed-tree-aware: hit-testing
+     * retargets shadow content to its host while physical clicks pierce into it,
+     * so open shadow roots are walked under the same shared budget. Closed shadow
+     * roots are undetectable from outside, and built-in elements (div/span/…)
+     * can carry them — any custom element descendant is therefore disqualifying
+     * as a potential unverifiable host. The walk is budget-bounded; hitting the
+     * budget fails closed (no escalation), which is always safe because
+     * activation of the focused element still bubbles through the toggle's
+     * handlers. Residual: a hostile page can plant a CLOSED shadow root on a
+     * plain built-in descendant, which no inspection can detect — the impact is
+     * bounded to same-principal redirection, which the page can already achieve
+     * through the trusted keydown's own user activation (documented in
+     * SECURITY.md).
+     */
+    function isSafeToggleEscalation(toggle, focused) {
+        let safe = true;
+        const budget = { nodes: 1000 };
+        walkComposedElementsBounded(toggle, budget, (el) => {
+            if (el === focused)
+                return undefined;
+            // Intrinsic identity/classification reads (R22-01/R24-01): a lying
+            // tagName hides custom-element status (muse verified end-to-end: an
+            // own tagName getter returning 'DIV' on a truthful my-widget re-
+            // enabled escalation) and a lying matches hides interactive
+            // descendants — either reopens the redirection this scan exists to
+            // prevent. Unverifiable reads disqualify (fail closed).
+            let tagName;
+            const tagGet = intrinsicTagNameGet();
+            try {
+                const raw = typeof tagGet === 'function' ? tagGet.call(el) : el.tagName;
+                tagName = typeof raw === 'string' ? raw.toLowerCase() : '';
+            }
+            catch {
+                safe = false;
+                return false;
+            }
+            if (tagName === '') {
+                // Non-string malicious tagName — unverifiable — disqualify.
+                safe = false;
+                return false;
+            }
+            // Custom elements can host CLOSED shadow roots whose contents no
+            // inspection can verify — disqualify unconditionally.
+            if (tagName.includes('-')) {
+                safe = false;
+                return false;
+            }
+            if (intrinsicMatches(el, INTERACTIVE_DESCENDANT_SELECTOR) !== false) {
+                // true = interactive descendant proven; null = unverifiable —
+                // both disqualify.
+                safe = false;
+                return false;
+            }
+            return undefined;
+        });
+        // An incomplete scan cannot prove the subtree is free of independent
+        // controls, so budget exhaustion fails closed like a positive match.
+        if (budget.nodes <= 0)
+            return false;
+        return safe;
+    }
     function handleActivationKey(event, state, handlerId) {
         const activeElement = getActiveElement();
         if (!activeElement)
             return;
-        const tagName = activeElement.tagName.toLowerCase();
+        let tagName;
+        try {
+            tagName = typeof activeElement.tagName === 'string' ? activeElement.tagName.toLowerCase() : '';
+        }
+        catch {
+            return; // unreadable active element — no safe activation decision (R17-02)
+        }
         const htmlElement = activeElement;
-        const inputElement = activeElement;
-        const isEditable = htmlElement.isContentEditable ||
-            tagName === 'textarea' ||
-            (tagName === 'input' && !NON_EDITABLE_INPUT_TYPES.has(inputElement.type || ''));
+        const isEditable = isEditableElement(activeElement);
         if (isEditable)
             return;
         const href = safeGetAttr(activeElement, 'href');
         const role = safeGetAttr(activeElement, 'role');
         const ariaHasPopup = safeGetAttr(activeElement, 'aria-haspopup');
         const ariaExpanded = safeGetAttr(activeElement, 'aria-expanded');
-        log$7.debug(`${event.key === ' ' ? 'SPACE' : 'ENTER'} on ${describeElement(activeElement)}`, {
+        debugLog(log$6, `${event.key === ' ' ? 'SPACE' : 'ENTER'} on ${describeElement(activeElement)}`, {
             tagName,
             role,
             hasHref: !!href,
             ariaHasPopup,
             ariaExpanded,
         });
-        // Prefer the nearest menu-toggle element; many nav menus attach handlers to the toggle.
+        // Prefer the nearest menu-toggle element; many nav menus attach handlers
+        // to the toggle. Escalation is restricted two ways because the DOM is
+        // hostile: the ancestor must itself be a semantic interactive toggle AND
+        // its subtree must be free of independent interactive descendants.
+        // HTML/ARIA nesting validity cannot be relied on — script-built DOM
+        // bypasses parser rules, and role=button containers validly nest
+        // anything — so isSafeToggleEscalation verifies empirically that no
+        // sibling control exists for a center-derived click point to redirect
+        // onto. A plain wrapper carrying aria-haspopup/aria-expanded on a large
+        // container likewise fails escalation. Those cases activate the
+        // actually-focused element; click events still bubble to the toggle's
+        // own handlers, preserving menu behavior.
+        const INTERACTIVE_TOGGLE_SELECTOR = 'a, button, summary, input, select, [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="option"], [role="switch"], [role="checkbox"], [role="radio"]';
         let actionElement = activeElement;
         try {
             const menuToggle = activeElement.closest?.('[aria-haspopup], [aria-expanded]');
-            if (menuToggle)
-                actionElement = menuToggle;
+            if (menuToggle) {
+                // R22-01: every link in this escalation proof is verified
+                // intrinsically because the DOM lies. (a) closest() can nominate a
+                // non-ancestor — the toggle must genuinely contain the focused
+                // element. (b) matches() can lie about interactive classification —
+                // read intrinsically, unverifiable fails closed (no escalation).
+                // (c) the subtree scan is hardened inside isSafeToggleEscalation.
+                let ancestryVerified = menuToggle === activeElement;
+                if (!ancestryVerified) {
+                    const contains = intrinsicNodeContains();
+                    try {
+                        ancestryVerified =
+                            typeof contains === 'function'
+                                ? contains.call(menuToggle, activeElement) === true
+                                : menuToggle.contains(activeElement);
+                    }
+                    catch {
+                        ancestryVerified = false;
+                    }
+                }
+                const toggleIsInteractive = intrinsicMatches(menuToggle, INTERACTIVE_TOGGLE_SELECTOR);
+                if (ancestryVerified &&
+                    toggleIsInteractive === true &&
+                    (menuToggle === activeElement || isSafeToggleEscalation(menuToggle, activeElement))) {
+                    actionElement = menuToggle;
+                }
+            }
         }
         catch {
             // ignore
         }
-        const actionTag = actionElement.tagName.toLowerCase();
+        let actionTag;
+        try {
+            // Guarded per R18-03: the escalated action element is as attacker-
+            // controlled as the active element — an unreadable tag degrades to
+            // the empty tag (non-native activation path), never escapes.
+            actionTag = typeof actionElement.tagName === 'string' ? actionElement.tagName.toLowerCase() : '';
+        }
+        catch {
+            actionTag = '';
+        }
         const actionRole = safeGetAttr(actionElement, 'role');
         const isMenuToggle = isMenuToggleElement(actionElement);
         // Native click is needed for elements that gate behavior on Trusted events:
         // anchors without href, role=button divs/spans, custom interactive elements,
         // or media (lightboxes/players). See NATIVE_CLICK_TAGS.
-        const wantsNativeClick = (actionTag === 'a' && !actionElement.hasAttribute('href')) ||
+        const wantsNativeClick = (actionTag === 'a' && safeGetAttr(actionElement, 'href') === null) ||
             NATIVE_CLICK_TAGS.has(actionTag) ||
             actionRole === 'button';
         // `browser` (Firefox) and `chrome` (Chromium) may both be undeclared in
@@ -5360,33 +10124,66 @@ body *:focus, body *:focus-visible {
         const runtimeApi = g.browser?.runtime ?? g.chrome?.runtime;
         const canRequestNativeClick = !!runtimeApi && typeof runtimeApi.sendMessage === 'function';
         if (isMenuToggle) {
-            const didClose = tryCloseOpenMenuToggle({
-                actionElement,
-                state,
-                event,
-                handlerId,
-                runtimeApi,
-                canRequestNativeClick,
-            });
+            // Call-site containment (R22-05): a close-path failure must not kill
+            // the whole activation — the untrusted JS-click fallback is the
+            // ordinary outcome for elements without an open menu.
+            let didClose;
+            try {
+                didClose = tryCloseOpenMenuToggle({
+                    actionElement,
+                    state,
+                    event,
+                    handlerId,
+                });
+            }
+            catch {
+                didClose = false;
+            }
             if (didClose)
                 return;
         }
         const useNativeClick = canRequestNativeClick && wantsNativeClick;
-        log$7.debug(`click strategy: ${useNativeClick ? 'NATIVE' : 'JS .click()'}`, {
+        debugLog(log$6, `click strategy: ${useNativeClick ? 'NATIVE' : 'JS .click()'}`, {
             actionTag,
             actionRole,
             isMenuToggle,
             runtimeMode: state.runtime?.mode,
         });
-        // Pick a coordinate that hits the visible target.
-        const actionRect = actionElement.getBoundingClientRect();
+        // Pick a coordinate that hits the visible target. Routed through the safe
+        // helper (R17-02): an own throwing getBoundingClientRect here escaped the
+        // keydown listener entirely — even the untrusted JS-click fallback was
+        // lost. The zero-rect degradation flows into the untestable-click path.
+        const actionRect = safeGetBoundingClientRect(actionElement);
         const actionCenter = clampToViewport(actionRect.left + actionRect.width / 2, actionRect.top + actionRect.height / 2);
-        const initialHit = document.elementFromPoint(actionCenter.x, actionCenter.y) || actionElement;
-        const clickTarget = isMenuToggle ? actionElement : initialHit;
+        // Routed through the intrinsic hit-test (R21-01): an own fake
+        // elementFromPoint on document could substitute a benign in-target hit for
+        // the real occluding/frame one at the very entry of the proof.
+        let initialHitRaw;
+        const docHitTest = intrinsicDocumentHitTest();
+        try {
+            initialHitRaw =
+                typeof docHitTest === 'function'
+                    ? docHitTest.call(document, actionCenter.x, actionCenter.y)
+                    : document.elementFromPoint(actionCenter.x, actionCenter.y);
+        }
+        catch {
+            initialHitRaw = null;
+        }
+        const initialHit = initialHitRaw || actionElement;
+        // If the center hit-test is an occluder rather than the focused target or
+        // one of its descendants, do not click the occluder. The activation target
+        // remains the element the user actually focused; trusted native injection
+        // additionally requires a verified in-target hit below.
+        // Frame-like hits are excluded even when contained: the native event at
+        // those coordinates would be delivered into the embedded context, a
+        // different principal the vetted focused element never authorized.
+        const clickTarget = isHitWithinTarget(initialHit, actionElement) && !isFrameLikeElement(initialHit)
+            ? initialHit
+            : actionElement;
         const picked = pickClickPoint(clickTarget);
         const x = picked.x;
         const y = picked.y;
-        log$7.debug('hit-test', {
+        debugLog(log$6, 'hit-test', {
             action: describeElement(actionElement),
             clickTarget: describeElement(clickTarget),
             actionCenter: { x: actionCenter.x, y: actionCenter.y, hit: describeElement(initialHit) },
@@ -5401,21 +10198,114 @@ body *:focus, body *:focus-visible {
             buttons: 1,
             detail: 1,
         };
-        if (useNativeClick) {
+        // The frame-like guard is defense in depth: pickClickPoint already refuses
+        // frame-like hits, but if the activation target itself embeds a browsing
+        // context there is no same-principal recipient anywhere in its rect.
+        const canUseTrustedNativeClick = useNativeClick &&
+            picked.withinTarget &&
+            Number.isFinite(picked.x) &&
+            Number.isFinite(picked.y) &&
+            !isFrameLikeElement(actionElement) &&
+            !isFrameLikeElement(clickTarget) &&
+            !isFrameLikeElement(picked.hit);
+        if (useNativeClick && !canUseTrustedNativeClick) {
+            log$6.warn('native click suppressed: target point is occluded or untestable; using untrusted JS click');
+        }
+        let primeRevalidated = true;
+        // R22-02/R25-01: devicePixelRatio is a page-controllable accessor in
+        // shared-realm deployments. The trusted-click proof is performed in CSS
+        // pixels but delivery multiplies by this scale — any attacker-influenced
+        // value makes the physically delivered MotionEvent diverge from the
+        // proved point, re-opening cross-principal delivery. Read the INTRINSIC
+        // platform value before the prime sequence (nothing page-visible may run
+        // after the last proof), and fail closed to untrusted JS activation when
+        // no genuine value is available — never substitute an arbitrary scale.
+        const cachedDpr = canUseTrustedNativeClick ? intrinsicDevicePixelRatio() : null;
+        if (canUseTrustedNativeClick && cachedDpr === null) {
+            log$6.warn('native click suppressed: devicePixelRatio unverifiable; using untrusted JS click');
+        }
+        // trustedClickReady folds DPR availability into the trusted gate — a
+        // derived const so TS's aliased-condition narrowing of runtimeApi and
+        // cachedDpr survives into the delivery block.
+        const trustedClickReady = canUseTrustedNativeClick && cachedDpr !== null;
+        if (trustedClickReady) {
             dispatchHoverPrime(clickTarget, commonOptions);
             if (typeof htmlElement.focus === 'function')
                 htmlElement.focus();
-            log$7.debug('requesting native MotionEvent injection');
-            // Convert CSS px → physical px for Android MotionEvent.
-            const dpr = window.devicePixelRatio || 1.0;
+            // CRITICAL revalidation: dispatchHoverPrime and focus() above
+            // synchronously execute page-visible handlers (pointerover/focus),
+            // and the hover events carry the exact pending click coordinates.
+            // A hostile handler therefore knows precisely where the trusted
+            // MotionEvent will land and can synchronously rearrange layout so
+            // those coordinates now hit an attacker-chosen element — a
+            // deterministic target substitution, not merely an IPC-in-flight
+            // race. Re-hit-test the SAME point after the last page-visible
+            // side effect and refuse to spend the trusted click unless the hit
+            // is EXACTLY the pre-prime hit element. Strict identity — not
+            // within-target containment — because a prime handler could insert
+            // or move an interactive child of clickTarget over the point, and
+            // containment would accept the planted substitute. Nothing after
+            // this check may touch page-visible DOM state before sendMessage.
+            //
+            // Residual: the MotionEvent is injected asynchronously after IPC,
+            // so microtask/timer-deferred rearrangement can still substitute
+            // the target — that race is inherent to coordinate-based injection
+            // across a process boundary and is documented in SECURITY.md. This
+            // revalidation closes the entire SYNCHRONOUS window.
+            // Identity is compared at BOTH levels of the hit resolution: the
+            // document-tree hit (retargeted) and the deepest composed hit. Either
+            // level can be swapped independently by a prime handler — swapping
+            // shadow children keeps the outer host identical, and swapping light
+            // content keeps nothing meaningful — so both must be stable, and the
+            // composed chain must still be verifiably frame-free.
+            const reverified = resolveComposedHit(x, y);
+            // Containment re-proof (R21-01): identity stability alone never
+            // re-proves the hit is actually INSIDE the vetted target — the
+            // intrinsic containment check closes the substitution window.
+            primeRevalidated =
+                reverified.deepest !== null &&
+                    reverified.deepest === picked.hit &&
+                    reverified.outer === picked.outerHit &&
+                    reverified.fullyResolved &&
+                    !reverified.frameLikeInChain &&
+                    isHitWithinTarget(reverified.outer, clickTarget);
+            if (!primeRevalidated) {
+                log$6.warn('native click suppressed: target moved during hover/focus prime; using untrusted JS click');
+            }
+        }
+        if (trustedClickReady && primeRevalidated) {
+            debugLog(log$6, 'requesting native MotionEvent injection');
+            // Convert CSS px → physical px for Android MotionEvent. Uses the
+            // pre-prime cached value (R22-02) — no page-visible reads after
+            // revalidation.
+            const dpr = cachedDpr;
             const finalX = x * dpr;
             const finalY = y * dpr;
-            log$7.debug('native injection request', {
+            debugLog(log$6, 'native injection request', {
                 css: { x, y, point: picked.label },
                 dpr,
                 final: { x: finalX, y: finalY },
             });
             try {
+                // R25-01: validate the final physical coordinates against the
+                // intrinsic viewport size in physical pixels — a proved point
+                // that lands outside the genuine viewport cannot be the proved
+                // target. Unverifiable viewport fails closed.
+                const viewport = intrinsicViewportSize();
+                const physWidth = viewport === null ? null : viewport.width * dpr;
+                const physHeight = viewport === null ? null : viewport.height * dpr;
+                if (!Number.isFinite(finalX) ||
+                    !Number.isFinite(finalY) ||
+                    finalX < 0 ||
+                    finalY < 0 ||
+                    finalX > 100000 ||
+                    finalY > 100000 ||
+                    physWidth === null ||
+                    physHeight === null ||
+                    finalX > physWidth ||
+                    finalY > physHeight) {
+                    throw new Error('native click coordinate outside safe bounds');
+                }
                 const message = {
                     type: 'simulateClick',
                     x: finalX,
@@ -5431,10 +10321,10 @@ body *:focus, body *:focus-visible {
                     if (result && typeof result.then === 'function') {
                         result
                             .then((response) => {
-                            log$7.debug('background relay success (promise)', response);
+                            debugLog(log$6, 'background relay success (promise)', response);
                         })
                             .catch((error) => {
-                            log$7.error('background relay failed (promise)', error);
+                            log$6.error('background relay failed (promise)', error);
                         });
                     }
                 }
@@ -5443,16 +10333,16 @@ body *:focus, body *:focus-visible {
                     sendMessage(message, (response) => {
                         const error = runtimeApi.lastError;
                         if (error) {
-                            log$7.error('background relay failed (lastError)', error);
+                            log$6.error('background relay failed (lastError)', error);
                         }
                         else {
-                            log$7.debug('background relay success (callback)', response);
+                            debugLog(log$6, 'background relay success (callback)', response);
                         }
                     });
                 }
             }
             catch (e) {
-                log$7.warn('native injection unavailable, falling back to JS .click()', e);
+                log$6.warn('native injection unavailable, falling back to JS .click()', e);
                 try {
                     if (typeof clickTarget.click === 'function') {
                         clickTarget.click();
@@ -5544,11 +10434,16 @@ body *:focus, body *:focus-visible {
         state.overlay.classList.remove('click-animate');
         void state.overlay.offsetWidth; // force reflow so the animation restarts
         state.overlay.classList.add('click-animate');
+        const pressedClassWasPresent = activeElement.classList.contains('spatnav-pressed');
+        markInternalAttributeMutation(activeElement, 'class');
         activeElement.classList.add('spatnav-pressed');
         setTimeout(() => {
             if (state.overlay)
                 state.overlay.classList.remove('click-animate');
-            activeElement.classList.remove('spatnav-pressed');
+            if (!pressedClassWasPresent) {
+                markInternalAttributeMutation(activeElement, 'class');
+                activeElement.classList.remove('spatnav-pressed');
+            }
         }, CLICK_ANIMATION_MS);
     }
     // =============================================================================
@@ -5566,15 +10461,31 @@ body *:focus, body *:focus-visible {
     function attachScrollListener(state) {
         const config = state.config;
         if (config.observeScroll === false) {
-            log$7.debug('scroll listener disabled by config');
+            debugLog(log$6, 'scroll listener disabled by config');
+            return;
+        }
+        if (state.scrollListenerAttached) {
+            debugLog(log$6, 'scroll listener already attached');
             return;
         }
         const scrollPositions = new WeakMap();
         let scrollTimer = null;
         window.addEventListener('scroll', (event) => {
+            // This listener is singleton-per-state (`state.scrollListenerAttached`
+            // is never reset on same-world re-init), so it deliberately reads the
+            // live state id: same-world re-stamping keeps the singleton active,
+            // while a cross-world stale closure retains its old id and stays inert.
+            if (!isCurrentInstall(state.handlerId))
+                return;
+            if (state.config.observeScroll === false)
+                return;
             if (scrollTimer)
                 return;
             scrollTimer = requestAnimationFrame(() => {
+                if (!isCurrentInstall(state.handlerId) || state.config.observeScroll === false) {
+                    scrollTimer = null;
+                    return;
+                }
                 const rawTarget = event && event.target ? event.target : window;
                 if (!rawTarget) {
                     scrollTimer = null;
@@ -5603,6 +10514,7 @@ body *:focus, body *:focus-visible {
                     scrollTimer = null;
                     return;
                 }
+                const hadCachedPosition = scrollPositions.has(target);
                 const cached = scrollPositions.get(target) || {
                     scrollY: currentScrollY,
                     scrollX: currentScrollX,
@@ -5629,34 +10541,37 @@ body *:focus, body *:focus-visible {
                 // increase the worst-case overhead — it just keeps the
                 // ring honest during smooth-scroll animations.
                 //
-                // Kept the `cached`/`deltaY`/`deltaX` plumbing because
-                // a 0-px scroll event means nothing meaningful changed
-                // (e.g., the page emits a stub scroll event right after
-                // an instant scrollIntoView that already landed); skip
-                // those.
-                if (deltaY > 0 || deltaX > 0) {
+                // The first scroll event observed for a target is treated as
+                // movement even though there is no prior baseline: using the
+                // already-scrolled position as its own baseline used to swallow
+                // exactly the first (and sometimes only, for instant scrolling)
+                // update. Subsequent 0-px stub events still skip because their
+                // deltas compare against the cached position.
+                if (!hadCachedPosition || deltaY > 0 || deltaX > 0) {
                     const active = getActiveElement();
                     if (active && state.currentIndex !== -1) {
                         const currentEntry = state.focusables[state.currentIndex];
-                        if (currentEntry) {
-                            const rect = active.getBoundingClientRect();
-                            currentEntry.left = rect.left;
-                            currentEntry.top = rect.top;
-                            currentEntry.right = rect.right;
-                            currentEntry.bottom = rect.bottom;
-                            currentEntry.centerX = rect.left + rect.width / 2;
-                            currentEntry.centerY = rect.top + rect.height / 2;
-                            currentEntry.rect = rect;
+                        // Focus events normally keep currentIndex synchronized,
+                        // but a removal/recycle race can leave the index
+                        // pointing at a different entry. Never write the active
+                        // element's geometry into that mismatched entry.
+                        if (currentEntry && currentEntry.element === active) {
+                            updateEntryGeometry(currentEntry, state);
+                            const rect = currentEntry.rect;
+                            if (!rect) {
+                                scrollTimer = null;
+                                return;
+                            }
                             // [diag] Scroll tick → overlay update path.
                             // log.debug: fires on every requestAnimationFrame
                             // scroll batch, so log.info would flood debug
                             // bundles. Production strips this entirely.
-                            log$7.debug(`scroll listener: update dY=${deltaY} dX=${deltaX} rectT=${rect.top.toFixed(1)} VPh=${window.innerHeight} suppressed=${state.overlaySuppressed} active=${active.tagName.toLowerCase()}${active.id ? '#' + active.id : ''}`);
+                            debugLog(log$6, `scroll listener: update dY=${deltaY} dX=${deltaX} rectT=${rect.top.toFixed(1)} VPh=${window.innerHeight} suppressed=${state.overlaySuppressed} active=${safeTagWithId(active)}`);
                             scheduleOverlayUpdate(active, state);
                         }
                     }
                     else {
-                        log$7.debug(`scroll listener: NO active focusable hasActive=${!!active} currentIndex=${state.currentIndex}`);
+                        debugLog(log$6, `scroll listener: NO active focusable hasActive=${!!active} currentIndex=${state.currentIndex}`);
                     }
                 }
                 scrollTimer = null;
@@ -5683,304 +10598,116 @@ body *:focus, body *:focus-visible {
      */
     function attachHandlers(state) {
         // Bump the handler counter on the DOM (shared across isolated worlds).
-        const counterAttr = document.documentElement.getAttribute(HANDLER_COUNTER_ATTR);
-        const existingCounter = parseInt(counterAttr || '0', 10);
+        // The attribute is page-writable, so the parse must be validated: garbage
+        // text makes parseInt return NaN, and a NaN handler id is falsy — which
+        // would neuter the stale-world guard in isCurrentInstall for every world
+        // injected after the tampering. Out-of-range values are treated as zero.
+        const counterAttr = safeGetAttr(document.documentElement, HANDLER_COUNTER_ATTR);
+        const parsedCounter = parseInt(counterAttr || '0', 10);
+        const existingCounter = Number.isFinite(parsedCounter) && parsedCounter >= 0 && parsedCounter < 1000000 ? parsedCounter : 0;
         const newCounter = existingCounter + 1;
         document.documentElement.setAttribute(HANDLER_COUNTER_ATTR, String(newCounter));
         // Compose a unique handler ID from time + counter + random — same-millisecond
         // inits still get distinct IDs.
         const handlerId = (Date.now() % 100000) * 1000 + newCounter * 100 + Math.floor(Math.random() * 100);
         if (state.handlersAttached) {
-            log$7.debug('state already has handlers, skipping');
+            debugLog(log$6, 'state already has handlers, skipping');
             return;
         }
         document.documentElement.setAttribute(HANDLER_ID_ATTR, String(handlerId));
         state.handlerId = handlerId;
+        // Synchronously bootstrap self-verified installation memory. The write
+        // above and this read-back execute in one uninterrupted task, so this is
+        // the single guaranteed checkpoint where the stamp is known to be this
+        // world's own — later observations can be preempted by page rewriting.
+        isCurrentInstall(handlerId);
         window.__SPATIAL_NAV_HANDLER_ID__ = handlerId;
         window.__SPATIAL_NAV_KEYDOWN_COUNT__ = 0;
         // Capture handlerId in closure — `state.handlerId` gets overwritten by newer handlers.
         const capturedHandlerId = handlerId;
+        // Browser-generated focus events remain trusted even when page JS initiated
+        // them with element.focus(). A page could otherwise cycle focus over the same
+        // permanently-ineligible elements and force a full DOM scan every throttle
+        // interval. Try recovery once per element; a later dirty/mutation flag allows
+        // one fresh attempt because eligibility may genuinely have changed.
+        const unknownFocusRecovery = new WeakSet();
+        // Unsuccessful-recovery streak latch. The per-element WeakSet alone cannot
+        // stop a page that focuses an ENDLESS SUPPLY of fresh ineligible elements
+        // (e.g. tabindex="-1" divs — programmatically focusable, never scan-
+        // eligible): each new element bypasses the WeakSet, and the 150 ms
+        // throttle then caps the cost at ~6.6 FULL scans per second forever,
+        // saturating the main thread on low-power TV/AAOS hardware. After
+        // MAX_FOCUS_RECOVERY_MISSES consecutive recovery scans that fail to find
+        // their triggering element, focus-driven rescanning latches off until the
+        // DOM genuinely changes (state.dirty, set by the mutation observer). The
+        // latch is self-limiting rather than permanent because legitimate
+        // focus-recovery scenarios (virtual scroll, lazy insertion) are always
+        // accompanied by DOM mutations, which reset the budget.
+        const MAX_FOCUS_RECOVERY_MISSES = 8;
+        let focusRecoveryMisses = 0;
         window.addEventListener('keydown', function (e) {
-            const currentDomHandlerId = document.documentElement.getAttribute(HANDLER_ID_ATTR);
-            if (String(capturedHandlerId) !== currentDomHandlerId) {
+            if (!isCurrentInstall(capturedHandlerId)) {
                 return;
             }
             handleKeyDown(e, state);
         }, true);
         window.addEventListener('focus', function (e) {
+            // Synthetic focus events are page-controlled and must not be able
+            // to force repeated full DOM rescans through the extension.
+            if (e.isTrusted === false)
+                return;
+            if (!isCurrentInstall(capturedHandlerId))
+                return;
             const target = e.target;
             if (target === window || target === document)
                 return;
-            refreshFocusables(state);
-            scheduleOverlayUpdate(target, state);
+            // Focus movement alone does not change selector eligibility, and
+            // mutation observations already cover DOM changes. Only rescan when
+            // focus lands on an element outside the cached list, and throttle
+            // that recovery path: pages can programmatically focus elements in
+            // a loop, and those browser-generated focus events are trusted even
+            // though they are ultimately page-initiated.
+            // R28-02: recovery scans triggered by page-initiated trusted
+            // focus events are throttled on the intrinsic clock — null
+            // stays throttled (no recovery scan).
+            const now = intrinsicNow();
+            // Focus events are retargeted to the shadow host at this document
+            // boundary. Resolve the deepest open-shadow active element so focus
+            // inside shadow DOM synchronizes with the same candidate identity
+            // used by movement and refresh scans.
+            const targetElement = getActiveElement() ?? target;
+            let targetIndex = state.focusableElements.indexOf(targetElement);
+            const recoveryAllowed = (state.dirty || !unknownFocusRecovery.has(targetElement)) &&
+                (state.dirty || focusRecoveryMisses < MAX_FOCUS_RECOVERY_MISSES);
+            if (targetIndex === -1 &&
+                recoveryAllowed &&
+                now !== null &&
+                now - (state.lastRefreshTime || 0) > REFRESH_THROTTLE_MS) {
+                const wasDirty = state.dirty;
+                refreshFocusables(state);
+                state.lastRefreshTime = now;
+                state.dirty = false;
+                targetIndex = state.focusableElements.indexOf(targetElement);
+                if (targetIndex === -1) {
+                    unknownFocusRecovery.add(targetElement);
+                    // Genuine DOM changes reset the streak: the mutation-driven
+                    // scan was warranted regardless of outcome. Only scans
+                    // triggered purely by focus movement count toward the latch.
+                    focusRecoveryMisses = wasDirty ? 0 : focusRecoveryMisses + 1;
+                }
+                else {
+                    focusRecoveryMisses = 0;
+                }
+            }
+            // Tapping or programmatically moving focus must not leave the
+            // spatial index pointed at the previous element; chevron previews
+            // and the next directional press are relative to the actual focus.
+            if (targetIndex !== -1)
+                state.currentIndex = targetIndex;
+            scheduleOverlayUpdate(targetElement, state);
         }, true);
         attachScrollListener(state);
         state.handlersAttached = true;
-    }
-
-    /**
-     * Mutation Observer utilities for Spatial Navigation System
-     *
-     * Handles DOM mutation detection with buffered architecture and conditional refresh.
-     * Features framework-aware refresh scheduling for React/Vue/Angular.
-     */
-    const log$6 = createLogger('Observer');
-    /** Mutation attributes worth observing — narrow filter improves perf on busy SPAs. */
-    const RELEVANT_ATTRIBUTES = [
-        'style',
-        'class',
-        'disabled',
-        'hidden',
-        'aria-hidden',
-        'tabindex',
-        'contenteditable',
-    ];
-    // Mutation buffer for batching changes
-    const mutationBuffer = [];
-    let mutationTimer = null;
-    /**
-     * Framework adapters for delayed refresh after reconciliation.
-     */
-    const frameworkAdapters = {
-        react: {
-            name: 'React',
-            detect: () => {
-                const hasHook = typeof window !== 'undefined' && window.__REACT_DEVTOOLS_GLOBAL_HOOK__;
-                const reactRoot = document.querySelector('[data-reactroot]');
-                const reactId = document.querySelector('[data-reactid]');
-                return !!(hasHook || reactRoot || reactId);
-            },
-            scheduleRefresh: (callback) => {
-                // React uses scheduler internally; use postTask if available
-                if (typeof scheduler !== 'undefined' && scheduler.postTask) {
-                    scheduler.postTask(callback, { priority: 'background' });
-                }
-                else if (typeof requestIdleCallback !== 'undefined') {
-                    requestIdleCallback(callback, { timeout: 200 });
-                }
-                else {
-                    // Fallback: wait for microtask + rAF
-                    Promise.resolve().then(() => requestAnimationFrame(callback));
-                }
-            },
-        },
-        vue: {
-            name: 'Vue',
-            detect: () => {
-                const hasVue = typeof window !== 'undefined' && window.__VUE__;
-                const vueData = document.querySelector('[data-v-]');
-                const vueApp = document.querySelector('.__vue_app__');
-                return !!(hasVue || vueData || vueApp);
-            },
-            scheduleRefresh: (callback) => {
-                // Vue uses nextTick which schedules after microtasks
-                Promise.resolve().then(() => setTimeout(callback, 50));
-            },
-        },
-        angular: {
-            name: 'Angular',
-            detect: () => {
-                const hasTestability = typeof window !== 'undefined' && typeof window.getAllAngularTestabilities === 'function';
-                const ngVersion = document.querySelector('[ng-version]');
-                const appRoot = document.querySelector('app-root');
-                return !!(hasTestability || ngVersion || appRoot);
-            },
-            scheduleRefresh: (callback) => {
-                // Use Angular's testability API if available
-                if (typeof window.getAllAngularTestabilities === 'function') {
-                    const testabilities = window.getAllAngularTestabilities();
-                    if (testabilities && testabilities.length > 0) {
-                        testabilities[0].whenStable(callback);
-                        return;
-                    }
-                }
-                // Fallback: wait for zone.js to settle
-                setTimeout(callback, 100);
-            },
-        },
-        svelte: {
-            name: 'Svelte',
-            detect: () => {
-                return !!(typeof window !== 'undefined' && document.querySelector('[class*="svelte-"]'));
-            },
-            scheduleRefresh: (callback) => {
-                // Svelte is synchronous, just use microtask
-                Promise.resolve().then(callback);
-            },
-        },
-    };
-    /**
-     * Detect which framework is being used (cached).
-     *
-     * @param state - Global state object
-     * @returns Framework adapter or null
-     */
-    function detectFramework(state) {
-        // Use cached result if available
-        if (state.detectedFramework) {
-            return state.detectedFramework;
-        }
-        if (state.detectedFramework === false) {
-            return null;
-        }
-        for (const [, adapter] of Object.entries(frameworkAdapters)) {
-            try {
-                if (adapter.detect()) {
-                    log$6.debug(`detected framework: ${adapter.name}`);
-                    state.detectedFramework = adapter;
-                    return adapter;
-                }
-            }
-            catch {
-                // Detection failed, try next.
-            }
-        }
-        state.detectedFramework = false; // Mark as "no framework detected"
-        return null;
-    }
-    /**
-     * Schedule a refresh with framework-aware timing.
-     *
-     * @param callback - Refresh callback
-     * @param state - Global state object
-     */
-    function scheduleFrameworkAwareRefresh(callback, state) {
-        const config = state.config;
-        if (!config.frameworkAwareRefresh) {
-            // Framework-aware refresh disabled, run immediately
-            callback();
-            return;
-        }
-        const framework = detectFramework(state);
-        if (framework) {
-            framework.scheduleRefresh(callback);
-        }
-        else {
-            // No framework detected, run immediately
-            callback();
-        }
-    }
-    /**
-     * Process buffered mutations with conditional refresh strategy.
-     * Uses framework-aware scheduling for optimal performance.
-     *
-     * @param state - Global state object
-     */
-    function flushMutations(state) {
-        if (mutationBuffer.length === 0)
-            return;
-        const config = state.config;
-        const debounce = config.mutationDebounce || 100;
-        if (mutationTimer)
-            clearTimeout(mutationTimer);
-        mutationTimer = setTimeout(() => {
-            // CRITICAL: Store position hint BEFORE any refresh to enable geometric recovery
-            // This prevents "popping to top" when virtual scroll recycles the focused element
-            storePositionHint(state);
-            // Force a full refresh whenever the DOM tree changes OR a visibility-
-            // affecting attribute (aria-hidden / hidden) flips. The incremental
-            // path inspects only the mutation target, but aria-hidden/hidden on a
-            // wrapper transitively excludes/restores every focusable inside —
-            // refreshFocusables uses `closest('[aria-hidden="true"]')` and the
-            // computed-style display check, both of which see ancestors. Without
-            // this, toggling a tab panel's wrapper leaves stale focusables until
-            // the next childList mutation.
-            const needsFullRefresh = mutationBuffer.some((m) => {
-                if (m.type === 'childList')
-                    return true;
-                if (m.type === 'attributes') {
-                    return m.attributeName === 'aria-hidden' || m.attributeName === 'hidden';
-                }
-                return false;
-            });
-            // Invalidate precomputed cache
-            state.dirty = true;
-            state.precomputedTargets = null;
-            const doRefresh = () => {
-                if (needsFullRefresh) {
-                    log$6.debug('childList mutation → full refresh');
-                    refreshFocusables(state);
-                }
-                else {
-                    log$6.debug('attribute mutation → incremental update');
-                    refreshAttributes(state, mutationBuffer);
-                }
-                const active = getActiveElement();
-                // Earlier versions hid the overlay whenever `state.focusableElements`
-                // didn't include the active element. That over-fires:
-                //   - React/Vue/etc. re-mount focused elements with new node
-                //     identity during render — same logical focus, different
-                //     node reference; the new node hadn't yet been picked up
-                //     by `refreshFocusables` at this point in the mutation.
-                //   - Scroll-driven lazy-loads on rich pages (e.g. dart.art's
-                //     hero animations) fire frequent childList mutations
-                //     that trigger a full refresh; transient races between
-                //     the refresh and the host's still-attached focus
-                //     element caused the user-reported "focus ring vanishes
-                //     after viewport shift" bug.
-                //
-                // Only hide if the active element is genuinely no longer a
-                // valid focus target — disconnected from the DOM or fallen
-                // back to body / documentElement. Otherwise reposition.
-                const isValidFocus = !!active &&
-                    active instanceof HTMLElement &&
-                    active.isConnected &&
-                    active !== document.body &&
-                    active !== document.documentElement;
-                if (isValidFocus) {
-                    scheduleOverlayUpdate(active, state);
-                }
-                else if (state.overlay) {
-                    log$6.debug('current focus invalidated by mutation, hiding overlay', {
-                        hasActive: !!active,
-                        isConnected: active?.isConnected,
-                        isBody: active === document.body,
-                    });
-                    hideOverlay(state);
-                }
-            };
-            // Use framework-aware scheduling
-            scheduleFrameworkAwareRefresh(doRefresh, state);
-            mutationBuffer.length = 0; // Clear buffer
-            mutationTimer = null;
-        }, debounce);
-    }
-    /**
-     * Attach MutationObserver with buffered architecture.
-     *
-     * @param state - Global state object
-     */
-    function attachMutationObserver(state) {
-        if (state.mutationObserver)
-            return;
-        const config = state.config;
-        if (config.observeMutations === false) {
-            log$6.debug('mutation observer disabled by config');
-            return;
-        }
-        const observer = new MutationObserver((mutations) => {
-            const relevantMutations = mutations.filter((mutation) => {
-                if (mutation.type === 'childList') {
-                    return mutation.addedNodes.length > 0 || mutation.removedNodes.length > 0;
-                }
-                if (mutation.type === 'attributes') {
-                    return RELEVANT_ATTRIBUTES.includes(mutation.attributeName || '');
-                }
-                return false;
-            });
-            if (relevantMutations.length > 0) {
-                mutationBuffer.push(...relevantMutations);
-                flushMutations(state);
-            }
-        });
-        observer.observe(document.body, {
-            childList: true,
-            subtree: true,
-            attributes: true,
-            attributeFilter: RELEVANT_ATTRIBUTES,
-        });
-        state.mutationObserver = observer;
-        log$6.debug('mutation observer attached');
     }
 
     /**
@@ -6173,6 +10900,32 @@ body *:focus, body *:focus-visible {
     }
 
     /**
+     * Core messaging types for Spatial Navigation
+     *
+     * Platform-agnostic message definitions used by all adapters.
+     */
+    /**
+     * Message types sent from the extension to the native layer.
+     *
+     * Backed by a frozen runtime array so the background relay can allowlist
+     * incoming content-script messages by `type` before forwarding them to the
+     * native host (a malformed/unknown type is dropped, not relayed).
+     */
+    const OUTBOUND_MESSAGE_TYPES = Object.freeze([
+        'spatialNavInit',
+        'focusExit',
+        'inputModalityChange',
+        'simulateClick',
+    ]);
+    /**
+     * Message types received from the native layer.
+     *
+     * Backed by a frozen runtime array so inbound messages can be validated at the
+     * port boundary rather than trusting every object with a string `type`.
+     */
+    const INBOUND_MESSAGE_TYPES = Object.freeze(['configUpdate', 'navigate', 'refresh']);
+
+    /**
      * Abstract Messaging Adapter Interface
      *
      * Defines the contract for native messaging implementations.
@@ -6216,7 +10969,12 @@ body *:focus, body *:focus-visible {
                     log$4.error('callback error', error);
                 }
             }
-            this.eventHandlers.onMessage?.(message);
+            try {
+                this.eventHandlers.onMessage?.(message);
+            }
+            catch (error) {
+                log$4.error('event handler error', error);
+            }
         }
         /**
          * Update connection state and emit events.
@@ -6293,7 +11051,7 @@ body *:focus, body *:focus-visible {
     function createNativeSender(appIds = NATIVE_APP_IDS) {
         let resolvedAppId = null;
         let probe = null;
-        return function sendToNative(sendNative, message) {
+        const sendToNative = function (sendNative, message) {
             // Host already locked — reuse it directly.
             if (resolvedAppId !== null) {
                 return sendNative(resolvedAppId, message);
@@ -6303,18 +11061,18 @@ body *:focus, body *:focus-visible {
             if (probe !== null) {
                 return probe.then((result) => result.ok ? sendNative(result.appId, message) : Promise.reject(result.error));
             }
-            if (appIds.length === 0) {
+            const [firstAppId, ...remainingAppIds] = appIds;
+            if (!firstAppId) {
                 return Promise.reject(new Error('createNativeSender: empty native app id allowlist'));
             }
             // We are the first caller: probe the allowlist with our message. The
             // first attempt runs synchronously so a synchronous throw propagates.
-            let chain = sendNative(appIds[0], message).then((response) => {
-                resolvedAppId = appIds[0];
+            let chain = sendNative(firstAppId, message).then((response) => {
+                resolvedAppId = firstAppId;
                 return response;
             });
             // Remaining candidates are tried only on async rejection.
-            for (let i = 1; i < appIds.length; i++) {
-                const appId = appIds[i];
+            for (const appId of remainingAppIds) {
                 chain = chain.catch(() => sendNative(appId, message).then((response) => {
                     resolvedAppId = appId;
                     return response;
@@ -6334,22 +11092,262 @@ body *:focus, body *:focus-visible {
             // throw above already propagated before `probe` was assigned).
             return chain;
         };
+        sendToNative.getLockedAppId = () => resolvedAppId;
+        return sendToNative;
+    }
+
+    /**
+     * Runtime schema validation for native-messaging payloads.
+     *
+     * The compile-time protocol types in `types.ts` are erased before messages
+     * cross the WebExtension structured-clone boundary. This module is the
+     * runtime counterpart for the security-sensitive outbound path: it accepts
+     * only known protocol types, requires security-relevant fields, drops unknown
+     * keys, and bounds attacker-influenced strings/objects before anything is
+     * forwarded to a native application.
+     */
+    const MAX_URL_LENGTH = 2048;
+    const MAX_VERSION_LENGTH = 128;
+    const MAX_DEBUG_DEPTH = 3;
+    const MAX_DEBUG_KEYS = 32;
+    const MAX_DEBUG_ARRAY_ITEMS = 32;
+    const MAX_DEBUG_STRING_LENGTH = 256;
+    const MAX_COORDINATE = 100000;
+    const MAX_TIMESTAMP = 4102444800000; // 2100-01-01, catches swapped/overflowed units.
+    const DIRECTIONS = new Set(['up', 'down', 'left', 'right']);
+    const MODALITIES = new Set(['touch', 'hardware-nav']);
+    function hasControlCharacters(value) {
+        for (let i = 0; i < value.length; i++) {
+            const code = value.charCodeAt(i);
+            if (code <= 0x1f || (code >= 0x7f && code <= 0x9f))
+                return true;
+        }
+        return false;
+    }
+    function isRecord(value) {
+        return typeof value === 'object' && value !== null && !Array.isArray(value);
+    }
+    function isCleanString(value, maxLength) {
+        return typeof value === 'string' && value.length <= maxLength && !hasControlCharacters(value);
+    }
+    function isValidTimestamp(value) {
+        return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= MAX_TIMESTAMP;
+    }
+    function copyTimestamp(input, output) {
+        if (!('timestamp' in input) || input.timestamp === undefined)
+            return true;
+        if (!isValidTimestamp(input.timestamp))
+            return false;
+        output.timestamp = input.timestamp;
+        return true;
+    }
+    /**
+     * Copy a bounded JSON-like value. Functions, symbols, bigint, class instances,
+     * cycles, and deep/oversized structures are rejected rather than reflected
+     * into a native IPC payload. The return sentinel distinguishes an absent or
+     * unsupported value from a valid explicit `undefined` is unnecessary because
+     * undefined itself is unsupported at the structured schema boundary.
+     */
+    const UNSUPPORTED = Symbol('unsupported-debug-value');
+    function boundedDebugValue(value, depth, seen) {
+        if (value === null || typeof value === 'boolean')
+            return value;
+        if (typeof value === 'number')
+            return Number.isFinite(value) ? value : UNSUPPORTED;
+        if (typeof value === 'string') {
+            return isCleanString(value, MAX_DEBUG_STRING_LENGTH) ? value : UNSUPPORTED;
+        }
+        if (depth >= MAX_DEBUG_DEPTH || seen.has(value))
+            return UNSUPPORTED;
+        if (Array.isArray(value)) {
+            if (value.length > MAX_DEBUG_ARRAY_ITEMS)
+                return UNSUPPORTED;
+            seen.add(value);
+            const out = [];
+            for (const item of value) {
+                const copied = boundedDebugValue(item, depth + 1, seen);
+                if (copied === UNSUPPORTED) {
+                    seen.delete(value);
+                    return UNSUPPORTED;
+                }
+                out.push(copied);
+            }
+            seen.delete(value);
+            return out;
+        }
+        if (!isRecord(value))
+            return UNSUPPORTED;
+        const keys = Object.keys(value);
+        if (keys.length > MAX_DEBUG_KEYS)
+            return UNSUPPORTED;
+        seen.add(value);
+        const out = Object.create(null);
+        for (const key of keys) {
+            if (!isCleanString(key, MAX_DEBUG_STRING_LENGTH)) {
+                seen.delete(value);
+                return UNSUPPORTED;
+            }
+            const copied = boundedDebugValue(value[key], depth + 1, seen);
+            if (copied === UNSUPPORTED) {
+                seen.delete(value);
+                return UNSUPPORTED;
+            }
+            out[key] = copied;
+        }
+        seen.delete(value);
+        return out;
+    }
+    function copyDebug(input, output) {
+        if (!('debug' in input) || input.debug === undefined)
+            return true;
+        if (!isRecord(input.debug))
+            return false;
+        const copied = boundedDebugValue(input.debug, 0, new Set());
+        if (copied === UNSUPPORTED || !isRecord(copied))
+            return false;
+        output.debug = copied;
+        return true;
+    }
+    function validCoordinate(value) {
+        return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= MAX_COORDINATE;
+    }
+    function baseMessage(input, type) {
+        if (!OUTBOUND_MESSAGE_TYPES.includes(type))
+            return null;
+        const output = { type };
+        if (!copyTimestamp(input, output))
+            return null;
+        if ('tabId' in input && input.tabId !== undefined) {
+            if (typeof input.tabId !== 'number' ||
+                !Number.isInteger(input.tabId) ||
+                input.tabId < 0 ||
+                input.tabId > Number.MAX_SAFE_INTEGER) {
+                return null;
+            }
+            output.tabId = input.tabId;
+        }
+        return output;
+    }
+    /**
+     * Validate and normalize an outbound native message.
+     *
+     * Unknown keys are deliberately omitted from the returned object. Callers must
+     * forward the returned message rather than the original attacker-influenced
+     * object.
+     */
+    function sanitizeOutboundMessage(value) {
+        if (!isRecord(value) || typeof value.type !== 'string') {
+            return { ok: false, reason: 'message must be an object with a string type' };
+        }
+        const type = value.type;
+        const output = baseMessage(value, type);
+        if (!output)
+            return { ok: false, reason: 'unknown message type' };
+        switch (type) {
+            case 'spatialNavInit': {
+                if (!isCleanString(value.version, MAX_VERSION_LENGTH)) {
+                    return { ok: false, reason: 'spatialNavInit.version must be a bounded string' };
+                }
+                if (!isCleanString(value.url, MAX_URL_LENGTH)) {
+                    return { ok: false, reason: 'spatialNavInit.url must be a bounded control-free string' };
+                }
+                if (!isValidTimestamp(value.timestamp)) {
+                    return { ok: false, reason: 'spatialNavInit.timestamp must be a finite epoch millis value' };
+                }
+                output.version = value.version;
+                output.url = value.url;
+                output.timestamp = value.timestamp;
+                break;
+            }
+            case 'focusExit': {
+                if (typeof value.direction !== 'string' || !DIRECTIONS.has(value.direction)) {
+                    return { ok: false, reason: 'focusExit.direction must be up/down/left/right' };
+                }
+                output.direction = value.direction;
+                if ('inTrap' in value && value.inTrap !== undefined) {
+                    if (typeof value.inTrap !== 'boolean') {
+                        return { ok: false, reason: 'focusExit.inTrap must be boolean' };
+                    }
+                    output.inTrap = value.inTrap;
+                }
+                break;
+            }
+            case 'inputModalityChange': {
+                if (typeof value.modality !== 'string' || !MODALITIES.has(value.modality)) {
+                    return { ok: false, reason: 'inputModalityChange.modality is invalid' };
+                }
+                output.modality = value.modality;
+                break;
+            }
+            case 'simulateClick': {
+                if (!validCoordinate(value.x) || !validCoordinate(value.y)) {
+                    return { ok: false, reason: 'simulateClick coordinates must be finite viewport pixels' };
+                }
+                output.x = value.x;
+                output.y = value.y;
+                if (!copyDebug(value, output)) {
+                    return { ok: false, reason: 'simulateClick.debug is not a bounded plain object' };
+                }
+                break;
+            }
+            default:
+                return { ok: false, reason: 'unknown message type' };
+        }
+        return { ok: true, message: output };
+    }
+    /**
+     * Stricter inbound type/field validation for native-originated messages.
+     * Native hosts are trusted, but validating the boundary prevents a confused or
+     * compromised host from smuggling extension outbound commands back into the
+     * content-script command dispatcher.
+     */
+    function isValidInboundMessage(value) {
+        if (!isRecord(value) || typeof value.type !== 'string')
+            return false;
+        if (!INBOUND_MESSAGE_TYPES.includes(value.type))
+            return false;
+        switch (value.type) {
+            case 'configUpdate':
+                return isRecord(value.config);
+            case 'navigate':
+                return typeof value.direction === 'string' && DIRECTIONS.has(value.direction);
+            case 'refresh':
+                return true;
+            default:
+                return false;
+        }
     }
 
     /**
      * GeckoView Messaging Adapter
      *
-     * Implements native messaging for the GeckoView WebExtension environment.
-     * Uses `browser.runtime.connect()` for a persistent connection to the
-     * background script, falling back to `browser.runtime.sendNativeMessage()`
-     * for one-shot messages when no persistent channel is available.
+     * Uses `runtime.sendNativeMessage()` for reliable probe-and-lock outbound
+     * delivery. Once the allowlisted host is known, the adapter opens a direct
+     * `runtime.connectNative()` port so native-initiated commands can flow back
+     * into the content script. If no native direct channel is usable, outbound
+     * messages fall back to the extension background relay via `runtime.sendMessage`.
+     *
+     * Transport routing (corrected after review): in GeckoView a content script's
+     * direct `runtime.sendNativeMessage` is delivered to the SESSION-level message
+     * delegate (`session.webExtensionController.setMessageDelegate`), NOT the
+     * extension-level delegate (`extension.setMessageDelegate`) that the README
+     * integration registers. The extension-level delegate receives the BACKGROUND
+     * script's native sends. Outbound therefore defaults to the background relay
+     * (`runtime.sendMessage`), which reaches the documented delegate; the direct
+     * session transport is an explicit opt-in for hosts that genuinely register a
+     * session delegate. Without a session delegate direct sends can stay pending
+     * indefinitely — no rejection ever arrives — so the default never uses them.
+     * Rejection of the first-choice transport falls through to the other for that
+     * message rather than retrying the same broken transport forever.
      *
      * Reconnect strategy:
-     *   - Each disconnect schedules a reconnect with exponential backoff
+     *   - Each disconnect/transport failure schedules a retry with exponential backoff
      *   - Backoff is capped at MAX_RECONNECT_DELAY_MS (30s) to prevent
      *     unbounded growth on a flapping native side
      *   - Outbound queue is bounded at MAX_QUEUE_SIZE so a long disconnect
      *     can't blow up memory
+     *   - Queue flushing processes at most the messages present when the flush
+     *     began, so synchronous requeueing cannot livelock the content script
      *
      * @see https://firefox-source-docs.mozilla.org/mobile/android/geckoview/consumer/web-extensions.html
      */
@@ -6364,18 +11362,6 @@ body *:focus, body *:focus-visible {
             return browser;
         return undefined;
     }
-    const PORT_NAME = 'spatial-nav-content';
-    /**
-     * Runtime type guard for messages arriving on the native port. The native host
-     * is trusted, so this is defense-in-depth: a malformed payload (missing or
-     * non-string `type`) is dropped at the boundary instead of being cast and
-     * dispatched downstream.
-     */
-    function isInboundMessage(message) {
-        return (typeof message === 'object' &&
-            message !== null &&
-            typeof message.type === 'string');
-    }
     /** Cap reconnect backoff so a flapping native peer doesn't push delay to infinity. */
     const MAX_RECONNECT_DELAY_MS = 30000;
     /** Initial reconnect backoff (doubled on each failure, capped at MAX_RECONNECT_DELAY_MS). */
@@ -6387,10 +11373,13 @@ body *:focus, body *:focus-visible {
     /**
      * GeckoView WebExtension messaging adapter.
      *
-     * Connects to the background script which relays messages to the native app.
+     * Outbound delivery is one-shot first because `sendNativeMessage` provides a
+     * reliable success/failure signal for probe-and-lock. The persistent native
+     * port is established only after that lock exists, avoiding blind delivery to
+     * the wrong allowlist candidate.
      */
     class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
-        constructor() {
+        constructor(options = {}) {
             super();
             this.id = 'geckoview';
             this.name = 'GeckoView WebExtension';
@@ -6398,43 +11387,39 @@ body *:focus, body *:focus-visible {
             this.messageQueue = [];
             this.reconnectAttempts = 0;
             this.reconnectTimer = null;
+            this.manuallyDisconnected = false;
             /** Probe-and-lock sender over the hard-coded native-app-id allowlist. */
             this.sendToNative = createNativeSender();
+            this.preferDirectNativeTransport = options.preferDirectNativeTransport === true;
         }
         isAvailable() {
             const b = getBrowser();
             return (b?.runtime !== undefined &&
-                (typeof b.runtime.connect === 'function' || typeof b.runtime.sendNativeMessage === 'function'));
+                (typeof b.runtime.sendNativeMessage === 'function' || typeof b.runtime.sendMessage === 'function'));
         }
         async connect() {
             if (!this.isAvailable()) {
-                throw new Error('GeckoView WebExtension API not available');
+                const error = new Error('GeckoView WebExtension API not available');
+                this.emitError(error);
+                throw error;
             }
+            this.manuallyDisconnected = false;
             this.setState('connecting');
             try {
-                const b = getBrowser();
-                if (b?.runtime?.connect) {
-                    this.port = b.runtime.connect({ name: PORT_NAME });
-                    this.port.onMessage.addListener((message) => {
-                        if (!isInboundMessage(message)) {
-                            log$3.warn('dropping malformed inbound message');
-                            return;
-                        }
-                        this.handleMessage(message);
-                    });
-                    this.port.onDisconnect.addListener(() => {
-                        this.handleDisconnect();
-                    });
-                    this.setState('connected');
+                // If an earlier one-shot send already locked the native host, open
+                // the bidirectional port now. Otherwise the first successful send
+                // establishes the lock and opens the port from its `.then` handler.
+                const portOpened = this.establishNativePort();
+                this.setState('connected');
+                // Do not reset the retry counter merely because the local connect()
+                // call completed. When no native host is registered the first queued
+                // send fails asynchronously; resetting here would make the backoff
+                // cap ineffective and retry forever. Only an opened port or a
+                // successful native/relay response below proves connectivity.
+                if (portOpened)
                     this.reconnectAttempts = 0;
-                    this.flushQueue();
-                    log$3.debug('connected to background script');
-                }
-                else {
-                    // No persistent connection — `sendNativeMessage` only.
-                    this.setState('connected');
-                    log$3.debug('using sendNativeMessage mode (no persistent connection)');
-                }
+                this.flushQueue();
+                debugLog(log$3, this.port ? 'connected to native host port' : 'using one-shot native messaging');
             }
             catch (error) {
                 this.emitError(error);
@@ -6442,83 +11427,207 @@ body *:focus, body *:focus-visible {
             }
         }
         disconnect() {
+            this.manuallyDisconnected = true;
             if (this.reconnectTimer) {
                 clearTimeout(this.reconnectTimer);
                 this.reconnectTimer = null;
             }
+            const port = this.port;
             this.port = null;
+            try {
+                port?.disconnect?.();
+            }
+            catch {
+                // A broken port must not prevent local teardown.
+            }
             this.messageQueue = [];
             this.reconnectAttempts = 0;
             this.setState('disconnected');
-            log$3.debug('disconnected');
+            debugLog(log$3, 'disconnected');
         }
         send(message) {
-            const fullMessage = {
+            const stamped = {
                 ...message,
                 timestamp: message.timestamp ?? Date.now(),
             };
-            // Try persistent connection first.
+            const validation = sanitizeOutboundMessage(stamped);
+            if (!validation.ok) {
+                // Invalid messages are programmer/protocol errors. Never queue them:
+                // retrying cannot make an invalid payload valid, and queueing it
+                // would let it crowd out valid messages.
+                log$3.warn(`dropping invalid outbound message: ${validation.reason}`);
+                return false;
+            }
+            const fullMessage = validation.message;
+            // Prefer the persistent native port once it exists. It is opened only
+            // after probe-and-lock has selected the registered allowlisted host.
             if (this.port) {
                 try {
                     this.port.postMessage(fullMessage);
                     return true;
                 }
                 catch (error) {
-                    log$3.warn('port send failed, falling back', error);
+                    warnThrottled(log$3, 'native-port-send-failed', 10000, 'native port send failed, falling back', error);
                     this.port = null;
                 }
             }
-            // Fallback to sendNativeMessage, selecting the host from the hard-coded
-            // NATIVE_APP_IDS allowlist via probe-and-lock (never page-controlled).
-            //
-            // `sendToNative` is promise-returning, so a synchronous try/catch only
-            // catches launch-path errors (e.g. the API throws synchronously). The
-            // async failure case (native host not installed, runtime rejects the
-            // message) lands as a promise rejection — we attach `.catch` so the
-            // message gets queued for retry and we never leak an unhandled rejection.
             const b = getBrowser();
             const runtime = b?.runtime;
-            if (runtime?.sendNativeMessage) {
-                // Bound closure preserves `this === runtime` for the native call.
-                const sendNative = (appId, msg) => runtime.sendNativeMessage(appId, msg);
-                try {
-                    this.sendToNative(sendNative, fullMessage).catch((err) => {
-                        log$3.warn('sendNativeMessage rejected, requeueing', err);
-                        this.queueMessage(fullMessage);
+            const directAvailable = typeof runtime?.sendNativeMessage === 'function';
+            const relayAvailable = typeof runtime?.sendMessage === 'function';
+            // Transport order. The background relay reaches the EXTENSION-level
+            // message delegate — the one the documented integration registers —
+            // so it is the default. The direct session transport reaches the
+            // SESSION-level delegate; without one, sends can stay pending forever
+            // with no rejection, so it is used only on explicit opt-in or when it
+            // is the only transport that exists at all.
+            const chain = [];
+            if (this.preferDirectNativeTransport && directAvailable) {
+                chain.push({ name: 'direct-native', attempt: () => this.attemptDirectNative(fullMessage) });
+            }
+            if (relayAvailable) {
+                chain.push({ name: 'background-relay', attempt: () => this.attemptRelay(fullMessage) });
+            }
+            if (chain.length === 0 && directAvailable) {
+                chain.push({ name: 'direct-native', attempt: () => this.attemptDirectNative(fullMessage) });
+            }
+            const first = chain[0];
+            if (first) {
+                // First-choice rejection falls through to the other transport for
+                // this message — retrying the same broken transport forever was
+                // the delivery black hole. Only when every transport fails does
+                // the message queue for reconnect.
+                let attempt = first.attempt();
+                for (const fallback of chain.slice(1)) {
+                    attempt = attempt.catch((err) => {
+                        warnThrottled(log$3, 'transport-fallback', 10000, `${first.name} failed, trying ${fallback.name}`, err);
+                        return fallback.attempt();
                     });
-                    return true;
                 }
-                catch (err) {
-                    log$3.warn('sendNativeMessage threw, requeueing', err);
+                attempt.catch((err) => {
+                    warnThrottled(log$3, 'all-transports-failed', 10000, 'every outbound transport failed, requeueing', err);
                     this.queueMessage(fullMessage);
-                    return false;
-                }
+                    this.scheduleReconnect();
+                });
+                return true;
             }
             // Not connected — queue.
             this.queueMessage(fullMessage);
             return false;
         }
+        /**
+         * Direct one-shot native send. This path performs host probe-and-lock;
+         * after it succeeds we can safely open connectNative() to the locked id
+         * for native-initiated inbound commands. Rejects on any failure so the
+         * caller can fall through to the relay transport.
+         */
+        async attemptDirectNative(fullMessage) {
+            const runtime = getBrowser()?.runtime;
+            if (typeof runtime?.sendNativeMessage !== 'function') {
+                throw new Error('sendNativeMessage unavailable');
+            }
+            const sendNative = (appId, msg) => runtime.sendNativeMessage(appId, msg);
+            await this.sendToNative(sendNative, fullMessage);
+            this.reconnectAttempts = 0;
+            this.establishNativePort();
+        }
+        /**
+         * Relay through background.ts — reaches the extension-level delegate that
+         * the documented integration registers. Inbound native pushes require
+         * connectNative and are unavailable on this transport. Rejects when the
+         * relay reports or itself encounters failure so the caller can fall
+         * through to the direct transport.
+         */
+        async attemptRelay(fullMessage) {
+            const runtime = getBrowser()?.runtime;
+            if (typeof runtime?.sendMessage !== 'function') {
+                throw new Error('sendMessage unavailable');
+            }
+            const response = runtime.sendMessage(fullMessage);
+            if (!response || typeof response.then !== 'function') {
+                // Fire-and-forget environments give no delivery signal — treat as
+                // sent rather than falsely failing over into a duplicate, but do
+                // NOT reset the retry counter: nothing here proves connectivity.
+                return;
+            }
+            const relayResponse = (await response);
+            if (relayResponse?.success === true) {
+                this.reconnectAttempts = 0;
+                return;
+            }
+            throw new Error(typeof relayResponse?.error === 'string'
+                ? relayResponse.error
+                : 'background relay reported failure');
+        }
+        /**
+         * Open the direct native port after the probe-and-lock sender has selected
+         * a host. Returns false when ports are unsupported or connection fails;
+         * one-shot outbound messaging remains usable in that case.
+         */
+        establishNativePort() {
+            if (this.port)
+                return true;
+            const runtime = getBrowser()?.runtime;
+            const appId = this.sendToNative.getLockedAppId();
+            if (!runtime?.connectNative || !appId)
+                return false;
+            try {
+                const port = runtime.connectNative(appId);
+                if (!port ||
+                    typeof port.postMessage !== 'function' ||
+                    !port.onMessage?.addListener ||
+                    !port.onDisconnect?.addListener) {
+                    throw new Error('connectNative returned an invalid port');
+                }
+                port.onMessage.addListener((message) => {
+                    if (!isValidInboundMessage(message)) {
+                        log$3.warn('dropping malformed or unknown inbound message');
+                        return;
+                    }
+                    this.handleMessage(message);
+                });
+                port.onDisconnect.addListener(() => {
+                    this.handleDisconnect();
+                });
+                this.port = port;
+                debugLog(log$3, 'connected native port', appId);
+                return true;
+            }
+            catch (error) {
+                debugLog(log$3, 'connectNative unavailable for locked host', error);
+                return false;
+            }
+        }
         handleMessage(message) {
-            log$3.debug('message received', message?.type);
+            debugLog(log$3, 'message received', message?.type);
             this.dispatchMessage(message);
         }
         handleDisconnect() {
-            log$3.debug('port disconnected');
+            if (this.manuallyDisconnected) {
+                debugLog(log$3, 'native port disconnected after manual teardown');
+                return;
+            }
+            debugLog(log$3, 'native port disconnected');
             this.port = null;
             this.setState('disconnected');
+            this.scheduleReconnect();
+        }
+        scheduleReconnect() {
+            if (this.reconnectTimer)
+                return;
             if (this.reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
-                log$3.warn(`max reconnect attempts (${MAX_RECONNECT_ATTEMPTS}) reached — giving up`);
+                warnThrottled(log$3, 'max-reconnect-attempts', 30000, `max reconnect attempts (${MAX_RECONNECT_ATTEMPTS}) reached — giving up`);
                 return;
             }
             this.reconnectAttempts++;
             // Exponential backoff capped at MAX_RECONNECT_DELAY_MS.
             const exponentialDelay = INITIAL_RECONNECT_DELAY_MS * Math.pow(2, this.reconnectAttempts - 1);
             const cappedDelay = Math.min(exponentialDelay, MAX_RECONNECT_DELAY_MS);
-            log$3.debug(`reconnect attempt ${this.reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS} in ${cappedDelay}ms`);
+            debugLog(log$3, `reconnect attempt ${this.reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS} in ${cappedDelay}ms`);
             this.reconnectTimer = setTimeout(() => {
                 this.reconnectTimer = null;
                 this.connect().catch((error) => {
-                    log$3.warn('reconnect failed', error);
+                    warnThrottled(log$3, 'reconnect-failed', 10000, 'reconnect failed', error);
                 });
             }, cappedDelay);
         }
@@ -6526,15 +11635,19 @@ body *:focus, body *:focus-visible {
             this.messageQueue.push(message);
             if (this.messageQueue.length > MAX_QUEUE_SIZE) {
                 const dropped = this.messageQueue.shift();
-                log$3.debug('queue full, dropped oldest message', dropped?.type);
+                debugLog(log$3, 'queue full, dropped oldest message', dropped?.type);
             }
         }
         flushQueue() {
-            while (this.messageQueue.length > 0) {
+            // Snapshot the initial length. `send()` may synchronously requeue a
+            // failed message; without this bound the while-loop can chase its own
+            // tail forever and freeze the content-script event loop.
+            const initialLength = this.messageQueue.length;
+            for (let i = 0; i < initialLength; i++) {
                 const message = this.messageQueue.shift();
-                if (message) {
-                    this.send(message);
-                }
+                if (!message)
+                    break;
+                this.send(message);
             }
         }
     }
@@ -6568,18 +11681,18 @@ body *:focus, body *:focus-visible {
         async connect() {
             this.setState('connected');
             if (this._verbose) {
-                log$2.info('noop adapter connected (no-op mode)');
+                infoLog(log$2, 'noop adapter connected (no-op mode)');
             }
         }
         disconnect() {
             this.setState('disconnected');
             if (this._verbose) {
-                log$2.info('noop adapter disconnected');
+                infoLog(log$2, 'noop adapter disconnected');
             }
         }
         send(message) {
             if (this._verbose) {
-                log$2.debug('noop adapter message dropped', message.type);
+                debugLog(log$2, 'noop adapter message dropped', message.type);
             }
             return true;
         }
@@ -6623,16 +11736,23 @@ body *:focus, body *:focus-visible {
      * messaging adapter.
      */
     function buildDefaultModalityPostback(postToNative, documentRef = typeof document !== 'undefined' ? document : undefined) {
+        let titleWriteGeneration = 0;
         return (modality) => {
             postToNative({ type: 'inputModalityChange', modality });
             if (!documentRef)
                 return;
             try {
                 const prev = documentRef.title;
-                documentRef.title = `${MODALITY_TITLE_PREFIX}${modality}`;
+                const controlTitle = `${MODALITY_TITLE_PREFIX}${modality}`;
+                const generation = ++titleWriteGeneration;
+                documentRef.title = controlTitle;
                 setTimeout(() => {
                     try {
-                        documentRef.title = prev;
+                        // Do not clobber a title written by the page or by a newer
+                        // modality postback after this control pulse was queued.
+                        if (generation === titleWriteGeneration && documentRef.title === controlTitle) {
+                            documentRef.title = prev;
+                        }
                     }
                     catch {
                         // ignore title-write failures on detached docs
@@ -6644,12 +11764,16 @@ body *:focus, body *:focus-visible {
             }
         };
     }
+    const watchedDocuments = new WeakSet();
     /**
      * Install the `pointerdown` / `touchstart` watcher on `document`.
      *
-     * Idempotent: subsequent calls against the same document are no-ops (guarded
-     * by `window.__spatnavModalityWatcherAttached`). Callers re-clear the marker
-     * before re-invocation when a BFCache restore swaps the document.
+     * Idempotent: subsequent calls against the same document are no-ops. The
+     * guard is a module-local WeakSet rather than a page-writable window marker,
+     * so library-mode pages cannot pre-set the marker and silently disable trusted
+     * modality reporting. A genuine document swap naturally uses a new Document
+     * key; isolated-world duplicates remain present but inert through handler-id
+     * checks inside the listener.
      *
      * @returns `true` if the watcher was newly attached, `false` if a prior
      *   install was detected (no-op).
@@ -6659,9 +11783,9 @@ body *:focus, body *:focus-visible {
         const doc = options.documentRef ?? (typeof document !== 'undefined' ? document : undefined);
         if (!doc || !win)
             return false;
-        if (win.__spatnavModalityWatcherAttached === true)
+        if (watchedDocuments.has(doc))
             return false;
-        win.__spatnavModalityWatcherAttached = true;
+        watchedDocuments.add(doc);
         const handlePointer = (e) => {
             // Synthetic events from `dispatchEvent` are stamped `isTrusted:
             // false` by the engine — including the click-activation sequence in
@@ -6670,6 +11794,8 @@ body *:focus, body *:focus-visible {
             // rewrite the synthetic events' `pointerType` because page-side
             // tap handlers inspect it to recognise a touch activation.
             if (e.isTrusted === false)
+                return;
+            if (!isCurrentInstall(state.handlerId))
                 return;
             if (state.lastReportedModality === 'touch')
                 return;
@@ -6696,7 +11822,7 @@ body *:focus, body *:focus-visible {
         };
         doc.addEventListener('pointerdown', handlePointer, { passive: true, capture: true });
         doc.addEventListener('touchstart', handlePointer, { passive: true, capture: true });
-        log$1.debug('input modality watcher installed');
+        debugLog(log$1, 'input modality watcher installed');
         return true;
     }
 
@@ -6720,6 +11846,24 @@ body *:focus, body *:focus-visible {
      * @see https://firefox-source-docs.mozilla.org/mobile/android/geckoview/consumer/web-extensions.html
      */
     const log = createLogger('Main');
+    /**
+     * Host-bridge CustomEvents are inherently page-dispatchable: GeckoView hosts
+     * send them through page JavaScript, so the extension cannot authenticate them
+     * with `isTrusted`. Their effects are therefore treated as unprivileged and
+     * rate-limited so hostile content cannot use them as a synchronous scoring/CPU
+     * amplifier. Legitimate bridge events are transition signals, not high-frequency
+     * input, so a 500ms minimum interval does not affect normal operation.
+     */
+    const HOST_BRIDGE_MIN_INTERVAL_MS = 500;
+    // R30-01: null is the never-stamped sentinel — monotonic time starts near
+    // zero at navigation, so zero-init would read as stamped-at-time-origin and
+    // wrongly throttle the first genuine action inside each interval.
+    let lastClearSuppressBridgeAt = null;
+    let lastEngageOverlayBridgeAt = null;
+    /** Timestamp of the last engage-driven scan that still produced no focusables. */
+    let lastEmptyEngageScanAt = null;
+    /** Minimum gap between engage-driven scans when the result keeps coming back empty. */
+    const EMPTY_ENGAGE_RESCAN_COOLDOWN_MS = 5000;
     const STYLE_ID = 'spatnav-focus-styles';
     const OVERLAY_HOST_ID = 'spatnav-focus-host';
     const VERSION = '3.2.0';
@@ -6744,9 +11888,50 @@ body *:focus, body *:focus-visible {
         messagingAdapter = adapter;
         adapter.onMessage((message) => handleNativeResponse(message, state));
         adapter.connect().catch((e) => {
-            log.debug('native connection failed', e.message);
+            debugLog(log, 'native connection failed', e.message);
         });
         return adapter;
+    }
+    /**
+     * Apply a native runtime config patch and make it effective immediately.
+     *
+     * @internal exported for integration tests; production callers should use the
+     * native `configUpdate` message rather than calling this directly.
+     */
+    function applyNativeConfigUpdate(config, state) {
+        if (!config || typeof config !== 'object' || Array.isArray(config))
+            return null;
+        // Re-validate any runtime config push from native, then refresh the
+        // complete state copy consumed by movement/overlay logic.
+        const validated = updateConfig(config);
+        state.config = getConfig();
+        refreshOverlayConfig(state.config, state);
+        // Observer lifecycle is config-driven too. Refreshing scan membership
+        // alone would leave disabled mutation/virtual observers firing forever
+        // (and would never enable newly requested observers after startup).
+        if (state.config.observeMutations === false) {
+            detachMutationObserver(state);
+        }
+        else {
+            attachMutationObserver(state);
+        }
+        if (state.config.observeVirtualContainers === false) {
+            detachVirtualScrollSentinels(state);
+        }
+        else {
+            attachVirtualScrollSentinels(state);
+        }
+        if (state.config.enableAria && !state.announcer) {
+            setupAccessibilityAnnouncer(state);
+        }
+        // Config keys such as focusGroups, iframeSupport, minElementSize,
+        // and traversal flags affect scan membership. Runtime updates are
+        // rare, so pay one bounded rescan here instead of waiting for an
+        // unrelated mutation to make the new policy visible.
+        refreshFocusables(state);
+        state.dirty = true;
+        state.precomputedTargets = null;
+        return validated;
     }
     /**
      * Handle responses from native layer.
@@ -6754,15 +11939,17 @@ body *:focus, body *:focus-visible {
     function handleNativeResponse(message, state) {
         if (!message || !message.type)
             return;
+        // Direct native ports can outlive the content-script world that opened
+        // them. Commands are state-changing, so stale installations must not
+        // navigate/rescan in parallel with the active one.
+        if (!isCurrentInstall(state.handlerId))
+            return;
         switch (message.type) {
             case 'configUpdate': {
                 const cfg = message.config;
-                if (cfg) {
-                    // Re-validate any runtime config push from native to keep the
-                    // schema-validation guarantee end-to-end.
-                    const validated = validateUserConfig(cfg);
-                    Object.assign(state.config, validated);
-                    log.info('Config updated from native', validated);
+                const validated = applyNativeConfigUpdate(cfg, state);
+                if (validated) {
+                    infoLog(log, 'Config updated from native', validated);
                 }
                 break;
             }
@@ -6777,7 +11964,7 @@ body *:focus, body *:focus-visible {
                 refreshFocusables(state);
                 break;
             default:
-                log.debug('Unknown message type', message.type);
+                debugLog(log, 'Unknown message type', message.type);
         }
     }
     /**
@@ -6803,15 +11990,19 @@ body *:focus, body *:focus-visible {
      * implementations (or earlier polyfill installs) are not clobbered.
      */
     function installWICGPolyfill(state) {
-        if ('navigate' in window) {
-            return;
+        if (!window.navigate) {
+            window.navigate = function (dir) {
+                const direction = directionByName[dir];
+                if (direction) {
+                    // The WICG-facing API is page-callable in injected/library
+                    // deployments. It may move DOM focus, but boundary crossings
+                    // must not become an unauthenticated native focusExit/analytics
+                    // amplifier; trusted key and native-command paths use the
+                    // default notification behavior instead.
+                    moveInDirection(direction, null, state, { notifyOnBoundary: false });
+                }
+            };
         }
-        window.navigate = function (dir) {
-            const direction = directionByName[dir];
-            if (direction) {
-                moveInDirection(direction, null, state);
-            }
-        };
         if (!Element.prototype.spatialNavigationSearch) {
             Element.prototype.spatialNavigationSearch = function (dir, _options = {}) {
                 const direction = directionByName[dir];
@@ -6823,7 +12014,7 @@ body *:focus, body *:focus-visible {
                     return null;
                 const candidate = findDirectionalCandidate(index, direction, state);
                 if (!candidate) {
-                    log.debug(`spatialNavigationSearch: no candidate for ${direction.name}`);
+                    debugLog(log, `spatialNavigationSearch: no candidate for ${direction.name}`);
                 }
                 return candidate?.data.element ?? null;
             };
@@ -6857,19 +12048,20 @@ body *:focus, body *:focus-visible {
                 // document root.
                 // eslint-disable-next-line @typescript-eslint/no-this-alias
                 let walker = this;
-                while (walker && walker !== document.documentElement) {
+                const MAX_CONTAINER_ANCESTORS = 64;
+                for (let depth = 0; walker && walker !== document.documentElement && depth < MAX_CONTAINER_ANCESTORS; depth++) {
                     if (walker.hasAttribute('data-focus-group'))
                         return walker;
                     const style = window.getComputedStyle(walker);
                     const overflow = (style.overflow + style.overflowX + style.overflowY).toLowerCase();
                     if (overflow.includes('auto') || overflow.includes('scroll'))
                         return walker;
-                    walker = walker.parentElement;
+                    walker = getShadowAwareParent(walker);
                 }
                 return document.documentElement;
             };
         }
-        log.debug('WICG polyfill installed');
+        debugLog(log, 'WICG polyfill installed');
     }
     /**
      * Re-attach DOM-tied resources after a same-document SPA navigation.
@@ -6884,7 +12076,7 @@ body *:focus, body *:focus-visible {
         const hasStyle = !!document.getElementById(STYLE_ID);
         const hasOverlayHost = !!document.getElementById(OVERLAY_HOST_ID);
         const overlayAttached = !!state.overlayHost && !!document.body && document.body.contains(state.overlayHost);
-        log.debug('pageshow audit', {
+        debugLog(log, 'pageshow audit', {
             readyState: document.readyState,
             hasStyle,
             hasOverlayHost,
@@ -6894,14 +12086,22 @@ body *:focus, body *:focus-visible {
         const needsStyles = !hasStyle;
         const needsOverlay = !hasOverlayHost || !overlayAttached;
         if (!needsStyles && !needsOverlay) {
-            log.debug('pageshow: DOM intact, no re-init needed');
+            debugLog(log, 'pageshow: DOM intact, no re-init needed');
             return;
         }
-        log.debug('pageshow: re-initializing', { needsStyles, needsOverlay });
+        debugLog(log, 'pageshow: re-initializing', { needsStyles, needsOverlay });
         // Re-stamp the handler-id on the new documentElement. The window-level
         // keydown listener captured the original handlerId in closure and short-
         // circuits when the DOM attribute disagrees — without this restamp the
         // listener would silently drop every keystroke after a document swap.
+        // Re-stamping is a resurrection channel, so it is gated here as well as
+        // at the pageshow listener: a superseded or never-verified world must not
+        // rebuild itself into the document no matter which caller future refactors
+        // add.
+        if (!mayRepairInstallation(state.handlerId)) {
+            debugLog(log, 'pageshow: repair refused — installation superseded or never verified');
+            return;
+        }
         document.documentElement.setAttribute(HANDLER_ID_ATTR, String(state.handlerId));
         if (needsOverlay) {
             state.overlayHost = null;
@@ -6925,11 +12125,9 @@ body *:focus, body *:focus-visible {
         attachVirtualScrollSentinels(state);
         refreshFocusables(state);
         showOverlay(null, state);
-        // BFCache restore swaps the document — `document.addEventListener`
-        // listeners attached to the old document are gone. Clear the install
-        // marker so `setupInputModalityWatcher` re-attaches against the fresh
-        // document.
-        window.__spatnavModalityWatcherAttached = false;
+        // If BFCache/navigation swapped in a fresh Document object, the watcher
+        // re-attaches here; if the same document survived, setup is idempotently
+        // skipped because its existing listeners survived with it.
         setupInputModalityWatcher(state);
     }
     /**
@@ -6946,7 +12144,7 @@ body *:focus, body *:focus-visible {
         // Bump the global init counter so the debug API can surface multi-injection issues.
         window.__SPATIAL_NAV_INIT_COUNT__ = (window.__SPATIAL_NAV_INIT_COUNT__ || 0) + 1;
         const initAttempt = window.__SPATIAL_NAV_INIT_COUNT__;
-        log.debug(`init attempt #${initAttempt}`, {
+        debugLog(log, `init attempt #${initAttempt}`, {
             url: location.href.substring(0, 100),
             readyState: document.readyState,
             hasBody: !!document.body,
@@ -6955,17 +12153,17 @@ body *:focus, body *:focus-visible {
         // Skip iframes — only the top-level frame should host navigation, otherwise
         // analytics/tracking iframes also load the extension and double-handle keys.
         if (window !== window.top) {
-            log.debug('Skipping iframe', window.location.href.substring(0, 80));
+            debugLog(log, 'Skipping iframe', window.location.href.substring(0, 80));
             return;
         }
         // GeckoView fires multiple document states during navigation. Wait for a
         // real document with a body before initializing.
         if (location.href === 'about:blank') {
-            log.debug('Skipping about:blank');
+            debugLog(log, 'Skipping about:blank');
             return;
         }
         if (document.readyState === 'loading' && !document.body) {
-            log.debug('Skipping loading document without body');
+            debugLog(log, 'Skipping loading document without body');
             return;
         }
         document.documentElement.setAttribute('data-spatnav-init', String(initAttempt));
@@ -6976,8 +12174,8 @@ body *:focus, body *:focus-visible {
         const state = getState(config);
         state.version = VERSION;
         state.runtime = detectRuntimeContext();
-        log.info(`runtime mode: ${formatRuntimeLabel(state.runtime)}`, state.runtime);
-        log.info(`init v${state.version}`, location.href);
+        infoLog(log, `runtime mode: ${formatRuntimeLabel(state.runtime)}`, state.runtime);
+        infoLog(log, `init v${state.version}`, location.href);
         // 3. Connect to background script for native messaging
         connectMessaging(state);
         // 4. Send native message to confirm initialization
@@ -7006,6 +12204,11 @@ body *:focus, body *:focus-visible {
         // from a prior injection (see comment on initSpatialNavigation).
         state.handlersAttached = false;
         attachHandlers(state);
+        // Capture this installation's id for non-keyboard listeners too. Isolated
+        // worlds cannot see each other's module state, but they share the DOM;
+        // bridge/pageshow listeners from stale injections must stay inert for the
+        // same reason stale keydown handlers do.
+        const installedHandlerId = state.handlerId;
         // 10. Attach mutation observer
         attachMutationObserver(state);
         // 11. Initialize debug API — gated on build-time DEBUG so the production
@@ -7028,89 +12231,36 @@ body *:focus, body *:focus-visible {
         //     enters web content.
         showOverlay(null, state);
         state.initialized = true;
-        log.info('initialization complete');
-        const suppressOverlay = (reason) => {
-            // [diag] Every set of `overlaySuppressed=true` happens here OR
-            // in movement.ts's default-exit branch. If the user-reported
-            // "ring vanishes after viewport shift" log trail crosses this
-            // function, the boundary-exit fall-through fired (no scroll
-            // room, or boundaryScrollBehavior !== 'scroll').
-            // Promoted to log.warn (from log.info) so the prod bundle keeps
-            // this diagnostic — it`s the smoking-gun signal for "ring vanished
-            // / HUD reads suppressed" investigations, but the prod bundle
-            // strips console.log/info/debug.
-            log.warn(`suppressOverlay(reason=${reason}) scrollY=${window.scrollY} active=${document.activeElement?.tagName?.toLowerCase() ?? '(null)'}`);
-            state.overlaySuppressed = true;
-            if (state.updateTimer) {
-                cancelAnimationFrame(state.updateTimer);
-                state.updateTimer = null;
-            }
-            hideOverlay(state);
-            hidePreviewElements(state);
-            log.debug(`overlay suppressed (${reason})`);
-            // Cancel any pending recovery — the new suppression supersedes.
-            if (state.suppressRecoveryTimer != null) {
-                clearTimeout(state.suppressRecoveryTimer);
-                state.suppressRecoveryTimer = null;
-            }
-            // Auto-recover for `spatialNavigationExit` only. The other two
-            // sources (`window.blur`, `document.hidden`) reflect a genuine
-            // exit from the document and should remain suppressed until the
-            // host explicitly re-shows or the page becomes visible again.
-            //
-            // `spatialNavigationExit` fires on internal boundary attempts
-            // (no target in DOM in this direction). The user's focus is
-            // still on the element they were trying to navigate from — and
-            // crucially, the wrapper may have scrolled the page in response
-            // to expose more content. After the scroll settles, if focus
-            // is still on a real focusable element, the overlay should
-            // re-appear: the user is still in the document, not in native
-            // UI.
-            if (reason !== 'spatialNavigationExit')
-                return;
-            state.suppressRecoveryTimer = setTimeout(() => {
-                state.suppressRecoveryTimer = null;
-                // Someone else already cleared suppression (e.g., a
-                // subsequent moveInDirection succeeded). Nothing to do.
-                if (!state.overlaySuppressed)
-                    return;
-                const active = document.activeElement;
-                // Body / documentElement / null means focus is no longer on
-                // a real focusable — focus genuinely left to native UI
-                // (e.g., browser chrome). Keep suppressed.
-                if (!active || active === document.body || active === document.documentElement) {
-                    return;
-                }
-                if (!(active instanceof HTMLElement))
-                    return;
-                state.overlaySuppressed = false;
-                // [diag] Auto-recover from spatialNavigationExit: 350ms
-                // after the suppression, re-show the ring on the active
-                // element if it's still a real focusable.
-                log.info('suppressOverlay auto-recover firing', {
-                    activeTag: active.tagName.toLowerCase(),
-                });
-                showOverlay(active, state);
-                log.debug('overlay auto-recovered after spatialNavigationExit settle');
-            }, 350);
-        };
+        infoLog(log, 'initialization complete');
         // 16. Install the input-modality watcher (`pointerdown` + `touchstart`).
         //     Reports touch transitions to the native host so consumer wrappers
         //     can hide their focus ring. The wrapper's previous
         //     `runJavaScript`-based install is now redundant.
         setupInputModalityWatcher(state);
-        // 17. Hide overlay when focus leaves the document (e.g., returning to address bar)
-        window.addEventListener('blur', () => suppressOverlay('window.blur'));
-        document.addEventListener('visibilitychange', () => {
-            if (document.hidden)
-                suppressOverlay('document.hidden');
+        // 17. Hide overlay when focus leaves the document (e.g., returning to address bar).
+        // Stale injections must stay inert here too: unlike keyboard/bridge listeners
+        // these otherwise have no guard and accumulate across GeckoView re-injection.
+        // All installation guards in this module route through the latch-aware
+        // shared isCurrentInstall: raw string compares would re-validate on stamp
+        // replay (reviving listeners the supersession latch retired) and never
+        // contribute observations to the latch.
+        window.addEventListener('blur', (event) => {
+            if (event.isTrusted === false)
+                return;
+            if (isCurrentInstall(installedHandlerId))
+                suppressOverlay(state, 'window.blur');
         });
-        // Hide overlay when spatial navigation exits to native UI. Auto-recovers
-        // 350ms later if focus is still on a real focusable element — the
-        // boundary case where the user pressed a directional key, no target
-        // was found, the wrapper scrolled the page, and focus stayed on the
-        // previously-focused element.
-        document.addEventListener('spatialNavigationExit', () => suppressOverlay('spatialNavigationExit'));
+        document.addEventListener('visibilitychange', (event) => {
+            if (event.isTrusted === false)
+                return;
+            if (isCurrentInstall(installedHandlerId) && document.hidden)
+                suppressOverlay(state, 'document.hidden');
+        });
+        // `spatialNavigationExit` is an outbound notification for hosts, not an
+        // inbound command channel. The suppression/recovery state transition is
+        // performed internally by movement.ts before that event is dispatched;
+        // consuming the page-dispatchable event here would let hostile content
+        // hide the ring at will.
         // Cross-world bridge for the wrapper's `engage-on-transition` hook.
         //
         // The WebExtension content script runs in an isolated JS world —
@@ -7148,6 +12298,18 @@ body *:focus, body *:focus-visible {
         // suppress stays true, the HUD shows "suppressed", and the next
         // `scheduleOverlayUpdate` is silently early-returned.
         document.addEventListener('spatnav-clear-suppress', () => {
+            if (!isCurrentInstall(installedHandlerId))
+                return;
+            // R28-01: bridge rate limits run on the intrinsic clock — these gates
+            // are the only bound on page-dispatchable bridge events, and a
+            // redefined Date.now could reset them to zero-cost amplification.
+            // Null clock fails toward throttled (the event is dropped).
+            const now = intrinsicNow();
+            if (now === null ||
+                (lastClearSuppressBridgeAt !== null &&
+                    now - lastClearSuppressBridgeAt < HOST_BRIDGE_MIN_INTERVAL_MS))
+                return;
+            lastClearSuppressBridgeAt = now;
             if (state.overlaySuppressed) {
                 // log.warn (preserved in prod) — the load-bearing transition
                 // when the user returns to the WebView after a `window.blur`
@@ -7172,7 +12334,7 @@ body *:focus, body *:focus-visible {
             // the user-reported "DART logo focus ring doesn`t have any
             // arrows" after UP-then-DOWN sequence).
             try {
-                const active = document.activeElement;
+                const active = getActiveElement();
                 if (active &&
                     active !== document.body &&
                     active !== document.documentElement &&
@@ -7180,7 +12342,11 @@ body *:focus, body *:focus-visible {
                     const list = state.focusableElements;
                     if (Array.isArray(list) && list.indexOf(active) !== -1) {
                         showOverlay(active, state);
-                        updatePreviewVisuals(active, null, findDirectionalCandidate, directionByName, describeElement, state);
+                        // Routed through the shared expensive-preview throttle: the
+                        // first post-clear render always passes (no prior preview
+                        // timestamp), while a page alternating the two bridge events
+                        // can no longer sustain unthrottled 4-direction scoring.
+                        updatePreviewVisualsThrottled(active, state);
                     }
                 }
             }
@@ -7189,6 +12355,14 @@ body *:focus, body *:focus-visible {
             }
         });
         document.addEventListener('spatnav-engage-overlay', () => {
+            if (!isCurrentInstall(installedHandlerId))
+                return;
+            const now = intrinsicNow();
+            if (now === null ||
+                (lastEngageOverlayBridgeAt !== null &&
+                    now - lastEngageOverlayBridgeAt < HOST_BRIDGE_MIN_INTERVAL_MS))
+                return;
+            lastEngageOverlayBridgeAt = now;
             try {
                 if (state.overlaySuppressed) {
                     // log.warn (preserved in prod) — load-bearing recovery from
@@ -7196,14 +12370,24 @@ body *:focus, body *:focus-visible {
                     log.warn('engage-overlay: clearing stale overlaySuppressed');
                     clearOverlaySuppression(state);
                 }
-                const active = document.activeElement;
+                const active = getActiveElement();
                 const focusables = state.focusableElements;
                 if (!Array.isArray(focusables) || focusables.length === 0) {
-                    refreshFocusables(state);
+                    // Empty-result rescan amplification guard: on a page that
+                    // legitimately has no focusables the list stays empty, so every
+                    // accepted bridge event (2Hz) would otherwise pay a full bounded
+                    // scan forever. Genuine DOM changes already trigger the mutation
+                    // observer's own refresh — this cooldown only covers recovery
+                    // edge cases, so a multi-second gap loses nothing.
+                    if (lastEmptyEngageScanAt === null ||
+                        now - lastEmptyEngageScanAt >= EMPTY_ENGAGE_RESCAN_COOLDOWN_MS) {
+                        lastEmptyEngageScanAt = now;
+                        refreshFocusables(state);
+                    }
                 }
                 const list = state.focusableElements;
                 if (!Array.isArray(list) || list.length === 0) {
-                    log.debug('engage-overlay: no focusables to engage');
+                    debugLog(log, 'engage-overlay: no focusables to engage');
                     return;
                 }
                 const activeIsFocusable = !!active &&
@@ -7211,7 +12395,7 @@ body *:focus, body *:focus-visible {
                     active !== document.documentElement &&
                     list.indexOf(active) !== -1;
                 if (activeIsFocusable) {
-                    log.info(`engage-overlay: show on active ${describeElement(active)}`);
+                    infoLog(log, `engage-overlay: show on active ${describeElement(active)}`);
                     showOverlay(active, state);
                     // Mirror `spatnav-clear-suppress`: render the chevrons
                     // for the current focusable. The `focusInitialElement`
@@ -7221,10 +12405,10 @@ body *:focus, body *:focus-visible {
                     // `showOverlay(active)` path above (activeIsFocusable)
                     // does NOT, so the chevrons would be missing for
                     // exactly the same reason as the clear-suppress race.
-                    updatePreviewVisuals(active, null, findDirectionalCandidate, directionByName, describeElement, state);
+                    updatePreviewVisualsThrottled(active, state);
                 }
                 else {
-                    log.info('engage-overlay: focus first focusable');
+                    infoLog(log, 'engage-overlay: focus first focusable');
                     focusInitialElement(true, state);
                 }
             }
@@ -7233,11 +12417,48 @@ body *:focus, body *:focus-visible {
             }
         });
         // 18. Re-initialize on page navigation
-        let lastPageshowTime = 0;
-        window.addEventListener('pageshow', () => {
-            const now = Date.now();
-            if (now - lastPageshowTime < PAGESHOW_DEBOUNCE_MS) {
-                log.debug('pageshow debounced');
+        let lastPageshowTime = null;
+        window.addEventListener('pageshow', (event) => {
+            // Synthetic pageshow events must not become a page-controlled rescan
+            // amplifier. Real BFCache/navigation pageshow events are trusted;
+            // happy-dom test events leave isTrusted undefined and remain allowed.
+            if (event.isTrusted === false)
+                return;
+            // Same-world re-injection shares module state, so an older listener can
+            // always tell it is not the newest even when a document swap erased the
+            // DOM stamp. Isolated-world re-injection cannot be distinguished after
+            // the stamp is lost; allowing the surviving installation(s) to repair
+            // the document is preferable to leaving every listener permanently
+            // inert. When a stamp is present, exact mismatch still means stale.
+            if (installedHandlerId !== state.handlerId)
+                return;
+            // Re-stamping is a resurrection channel: a superseded world must never
+            // revive itself, so repair requires the latch-aware repair gate — the
+            // world must be currently valid, never superseded, and positively
+            // self-verified. The raw foreign-stamp check below remains as
+            // belt-and-braces for the pre-observation replay window (documented
+            // in SECURITY.md).
+            if (!mayRepairInstallation(installedHandlerId))
+                return;
+            const stampedHandlerId = document.documentElement.getAttribute(HANDLER_ID_ATTR);
+            if (stampedHandlerId !== null && stampedHandlerId !== String(installedHandlerId)) {
+                // A foreign stamp observation must pass through the latch-aware
+                // guard even on the repair path — otherwise a stale world can
+                // observe the current installation's stamp here without ever
+                // latching, and a later replay of its own recorded id would pass
+                // mayRepairInstallation on the next genuine pageshow.
+                isCurrentInstall(installedHandlerId);
+                return;
+            }
+            // R29-05: the re-initialisation debounce bounds a full scan path, so
+            // it runs on the intrinsic clock like every other interval gate —
+            // a forward-jumping wall clock otherwise coalesces nothing. Null
+            // clock: treat as debounced — re-initialisation is a recovery
+            // mechanism, and skipping it in a clockless embedding is the
+            // conservative direction consistent with the bridge throttles above.
+            const now = intrinsicNow();
+            if (now === null || (lastPageshowTime !== null && now - lastPageshowTime < PAGESHOW_DEBOUNCE_MS)) {
+                debugLog(log, 'pageshow debounced');
                 return;
             }
             lastPageshowTime = now;
@@ -7248,11 +12469,38 @@ body *:focus, body *:focus-visible {
     // build-time NODE_ENV (Rollup folds it to "production"/"development" in shipped
     // bundles, so auto-init always runs in the content script) rather than a
     // page-reachable global. The test runner sets NODE_ENV=test (see package.json).
+    //
+    // Initialization is deferred rather than run synchronously at module
+    // evaluation. That yield makes the documented browser integration actually
+    // usable: a following inline <script> (or a module consumer's top-level code)
+    // can call `SpatialNavigation.applyPreset()` / set `spatialNavConfig` before
+    // the first authoritative config snapshot.
+    //
+    // A bare `setTimeout(0)` turned out to be INSUFFICIENT for parser-inserted
+    // documents: the HTML parser may yield to the event loop after executing a
+    // synchronous external script, so the zero-timer can fire BEFORE the very next
+    // inline <script> runs — the exact integration pattern this deferral exists to
+    // support (verified against Chromium: config assigned in the immediately
+    // following inline script was silently ignored). While the document is still
+    // loading we therefore init on DOMContentLoaded instead, which by definition
+    // runs after every parser-inserted synchronous script. Post-load injection
+    // (content scripts, async/deferred bundles, module consumers) keeps the
+    // one-task yield, which is all that pattern needs.
     {
-        initSpatialNavigation();
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', () => initSpatialNavigation(), { once: true });
+        }
+        else {
+            setTimeout(initSpatialNavigation, 0);
+        }
     }
 
+    exports.CONFIG_PRESETS = CONFIG_PRESETS;
+    exports.applyNativeConfigUpdate = applyNativeConfigUpdate;
+    exports.applyPreset = applyPreset;
+    exports.getConfig = getConfig;
     exports.initSpatialNavigation = initSpatialNavigation;
+    exports.updateConfig = updateConfig;
 
     return exports;
 

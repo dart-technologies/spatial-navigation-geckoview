@@ -5,21 +5,26 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { getConfig, updateConfig, type SpatialNavConfig } from '../core/config';
+import { getConfig, updateConfig, type PartialSpatialNavConfig } from '../core/config';
 
 // Extend globalThis for test globals
 declare global {
-    var flutterSpatialNavConfig: Partial<SpatialNavConfig> | undefined;
+    var flutterSpatialNavConfig: PartialSpatialNavConfig | undefined;
 }
 
 test('getConfig provides defaults', () => {
-    delete globalThis.flutterSpatialNavConfig;
+    globalThis.flutterSpatialNavConfig = undefined;
     const config = getConfig();
     assert.equal(config.autoRefocus, true);
     assert.equal(config.refocusStrategy, 'closest');
     assert.equal(config.observeIntersection, false);
     assert.equal(config.intersectionRootMargin, '200px');
     assert.equal(config.iframeSupport.enabled, false);
+    assert.equal(
+        config.focusGroups.enabled,
+        true,
+        'data-focus-group attributes work by default as documented'
+    );
     assert.equal(config.iframeSupport.selector, 'iframe');
     assert.equal(config.overlayTheme, 'default');
     assert.equal(config.safeAreaMargin, 12);
@@ -137,7 +142,7 @@ test('getConfig respects overrides', () => {
 });
 
 test('updateConfig merges with existing values', () => {
-    delete globalThis.flutterSpatialNavConfig;
+    globalThis.flutterSpatialNavConfig = undefined;
     updateConfig({ observeIntersection: true, autoRefocus: false });
     const config = getConfig();
     assert.equal(config.observeIntersection, true);
@@ -147,4 +152,19 @@ test('updateConfig merges with existing values', () => {
     const updated = getConfig();
     assert.equal(updated.observeIntersection, true);
     assert.equal(updated.autoRefocus, true);
+});
+
+test('updateConfig deep-merges nested runtime patches into the global effective config', () => {
+    globalThis.flutterSpatialNavConfig = undefined;
+    updateConfig({ focusGroups: { enabled: true, boundaryBehavior: 'wrap' } });
+    updateConfig({ focusGroups: { enabled: false } });
+
+    const config = getConfig();
+    assert.equal(config.focusGroups.enabled, false, 'latest scalar value wins');
+    assert.equal(
+        config.focusGroups.boundaryBehavior,
+        'wrap',
+        'sibling nested value survives scalar-only patch'
+    );
+    assert.deepEqual(config.focusGroups.defaultRules, {}, 'nested defaults still materialize');
 });

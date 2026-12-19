@@ -218,6 +218,35 @@ describe('calculateVisualRect — expand-to-fit (logo / image-button)', () => {
         assert.equal(rect.height, 80);
     });
 
+    test('ignores oversized aria-hidden media in the expand-to-fit path', () => {
+        const wrapper = attachElement(
+            createElement({
+                tagName: 'a',
+                rect: { x: 50, y: 50, width: 100, height: 100 },
+            })
+        );
+        wrapper.appendChild(
+            createElement({
+                tagName: 'img',
+                rect: { x: 0, y: 0, width: 500, height: 500 },
+                attrs: { 'aria-hidden': 'true' },
+            })
+        );
+        wrapper.appendChild(
+            createElement({
+                tagName: 'img',
+                rect: { x: 60, y: 60, width: 20, height: 20 },
+            })
+        );
+
+        const rect = calculateVisualRect(wrapper);
+
+        assert.equal(rect.left, 50);
+        assert.equal(rect.top, 50);
+        assert.equal(rect.width, 100);
+        assert.equal(rect.height, 100);
+    });
+
     test('returns element rect when no media child and no shrink/expand applies', () => {
         const btn = attachElement(
             createElement({
@@ -698,17 +727,23 @@ describe('calculateVisualRect — cross-strategy composition', () => {
 // to force an unbounded allocation on every focus change / ring redraw.
 // ---------------------------------------------------------------------------
 
-/** Shadow `el.querySelectorAll` with a counting passthrough; returns a call-count getter. */
-function spyQuerySelectorAll(el: HTMLElement): () => number {
-    let calls = 0;
-    const real = el.querySelectorAll.bind(el);
+/** Shadow `el.querySelector*` with counting passthroughs; returns call-count getters. */
+function spyQuerySelectors(el: HTMLElement): { all: () => number; one: () => number } {
+    let allCalls = 0;
+    let oneCalls = 0;
+    const realAll = el.querySelectorAll.bind(el);
+    const realOne = el.querySelector.bind(el);
     (el as unknown as { querySelectorAll: (...a: unknown[]) => unknown }).querySelectorAll = (
         ...a: unknown[]
     ) => {
-        calls += 1;
-        return (real as (...x: unknown[]) => unknown)(...a);
+        allCalls += 1;
+        return (realAll as (...x: unknown[]) => unknown)(...a);
     };
-    return () => calls;
+    (el as unknown as { querySelector: (...a: unknown[]) => unknown }).querySelector = (...a: unknown[]) => {
+        oneCalls += 1;
+        return (realOne as (...x: unknown[]) => unknown)(...a);
+    };
+    return { all: () => allCalls, one: () => oneCalls };
 }
 
 describe('calculateVisualRect — media scan is bounded (no NodeList materialization)', () => {
@@ -732,15 +767,16 @@ describe('calculateVisualRect — media scan is bounded (no NodeList materializa
             createElement({ tagName: 'img', rect: { x: 10, y: 20, width: 580, height: 360 } })
         );
 
-        const qsaCalls = spyQuerySelectorAll(link);
+        const qs = spyQuerySelectors(link);
 
         const rect = calculateVisualRect(link);
 
         assert.equal(
-            qsaCalls(),
+            qs.all(),
             0,
             'media scan must not call element.querySelectorAll (would materialize the full NodeList)'
         );
+        assert.equal(qs.one(), 0, 'media scan must not fall back to an unbounded querySelector walk');
         assert.equal(rect.left, 10, 'the lazy walk still finds the descendant image and shrinks to it');
         assert.equal(rect.width, 580);
     });
@@ -767,23 +803,22 @@ describe('calculateVisualRect — media scan is bounded (no NodeList materializa
             link.appendChild(img);
         }
 
-        const qsaCalls = spyQuerySelectorAll(link);
+        const qs = spyQuerySelectors(link);
 
         const rect = calculateVisualRect(link);
 
         // The definitive regression guard: no full NodeList is ever built.
-        assert.equal(qsaCalls(), 0, 'must not materialize the media subtree via querySelectorAll');
+        assert.equal(qs.all(), 0, 'must not materialize the media subtree via querySelectorAll');
+        assert.equal(qs.one(), 0, 'must not scan the media subtree via querySelector');
         // Boundedness: the scan stops far short of touching all the media.
         assert.ok(
             rectCalls < MEDIA_COUNT,
             `examined media must be bounded below the full ${MEDIA_COUNT} (was ${rectCalls})`
         );
-        // The shrink scan is capped at MAX_MEDIA_CANDIDATES (1000); the small
-        // margin absorbs the one extra O(1) `querySelector` inspection the
-        // expand-to-fit strategy does on the first media child.
+        // The shrink scan is capped at MAX_MEDIA_CANDIDATES (1000).
         assert.ok(
-            rectCalls <= 1100,
-            `examined media must stay near the MAX_MEDIA_CANDIDATES cap of 1000, not the full subtree (was ${rectCalls})`
+            rectCalls <= 1000,
+            `examined media must stay within the MAX_MEDIA_CANDIDATES cap of 1000, not the full subtree (was ${rectCalls})`
         );
         // Correctness preserved under the pathological input: no visible media
         // → no shrink → the wrapper's own rect, and no crash.

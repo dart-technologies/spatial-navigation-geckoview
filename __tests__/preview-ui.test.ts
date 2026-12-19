@@ -637,3 +637,55 @@ describe('updatePreviewTargets — passIndex filter (2026-05-13)', () => {
         assert.equal(result.right, synthetic);
     });
 });
+
+describe('updatePreviewTargets — shared directional cache', () => {
+    beforeEach(() => setupDomEnv({ innerWidth: 1920, innerHeight: 1080 }));
+    afterEach(() => teardownDomEnv());
+
+    test('populates and reuses precomputedTargets without re-scoring every direction', () => {
+        const current = attachElement(
+            createElement({ tagName: 'button', rect: { x: 100, y: 100, width: 100, height: 40 } })
+        );
+        const state = createTestState([current], {}, { precomputeCandidates: true });
+        state.currentIndex = 0;
+        state.dirty = true;
+
+        let calls = 0;
+        const findCandidate = (): NavigationCandidate | null => {
+            calls++;
+            return null;
+        };
+
+        updatePreviewTargets(0, findCandidate, directionByName, state);
+        assert.equal(calls, 4, 'first preview pass scores each direction once');
+        assert.equal(state.precomputedForIndex, 0);
+        assert.ok(state.precomputedTargets);
+        assert.equal(state.dirty, true, 'cache fills must not hide a pending DOM rescan');
+
+        updatePreviewTargets(0, findCandidate, directionByName, state);
+        assert.equal(
+            calls,
+            8,
+            'dirty cache is recomputed until refreshFocusables clears the scan-dirty flag'
+        );
+    });
+
+    test('dirty state invalidates the shared cache', () => {
+        const current = attachElement(
+            createElement({ tagName: 'button', rect: { x: 100, y: 100, width: 100, height: 40 } })
+        );
+        const state = createTestState([current], {}, { precomputeCandidates: true });
+        state.currentIndex = 0;
+
+        let calls = 0;
+        const findCandidate = (): NavigationCandidate | null => {
+            calls++;
+            return null;
+        };
+
+        updatePreviewTargets(0, findCandidate, directionByName, state);
+        state.dirty = true;
+        updatePreviewTargets(0, findCandidate, directionByName, state);
+        assert.equal(calls, 8, 'dirty cache must be recomputed');
+    });
+});

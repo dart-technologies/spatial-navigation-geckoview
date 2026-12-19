@@ -124,8 +124,34 @@ export interface SpatialNavState {
     // Focus tracking arrays
     focusables: FocusableEntry[];
     focusableElements: HTMLElement[];
+    /**
+     * Element→entry index mirroring the parallel arrays above. Rebuilt on
+     * every full scan and maintained by insertEntry/removeEntry so hot lookups
+     * (IntersectionObserver batches, hit revalidation) never pay the O(N)
+     * `focusableElements.indexOf` scan per element — at the 5000-node cap the
+     * observer callback would otherwise degrade a single refresh into O(N²)
+     * identity comparisons.
+     */
+    focusableEntryByElement: WeakMap<Element, FocusableEntry>;
+    /**
+     * Topmost modal dialog as of the last full scan (or last invalidation
+     * re-evaluation). Modal state only changes through paths that force a full
+     * scan — showModal()/close() toggle the observed 'open' attribute, which is
+     * full-refresh-classified — so incremental flushes can reuse this in O(1)
+     * instead of re-walking the composed tree per flush. A cached value that
+     * is disconnected or no longer :modal is re-evaluated once and re-cached.
+     */
+    scanModalDialog: Element | null;
     focusGroups: Record<string, FocusGroup>;
     lastRefreshTime: number;
+    /**
+     * Rapid-repeat suppression state (R29-03). State scope, not the
+     * page-writable window object: the suppression decision may not depend on
+     * anything the page can write. Each installation sees the same global key
+     * stream, so per-installation tracking preserves the original semantics.
+     */
+    lastRepeatKeyTime: number;
+    lastRepeatKey: string;
     focusableCount: number;
 
     // Preview/animation state
@@ -165,6 +191,8 @@ export interface SpatialNavState {
 
     // Observers
     intersectionObserver: IntersectionObserver | null;
+    /** Elements currently observed by the intersection observer — enables diff-sync instead of disconnect/re-observe-all. */
+    intersectionObserved: Set<Element>;
     mutationObserver: MutationObserver | null;
 
     // Debugging/instrumentation
@@ -252,6 +280,7 @@ export function getState(config: SpatialNavConfig): SpatialNavState {
     // Focus tracking arrays
     state.focusables = Array.isArray(state.focusables) ? state.focusables : [];
     state.focusableElements = Array.isArray(state.focusableElements) ? state.focusableElements : [];
+    state.focusableEntryByElement = state.focusableEntryByElement || new WeakMap();
     // Null-prototype map: focus-group ids come from the page's `data-focus-group`
     // attribute (attacker-controlled). A plain `{}` would resolve keys like
     // `__proto__`/`constructor` to inherited members, and the truthy result
@@ -259,6 +288,8 @@ export function getState(config: SpatialNavConfig): SpatialNavState {
     // every keypress. A prototype-less map makes such keys resolve to undefined.
     state.focusGroups = state.focusGroups || Object.create(null);
     state.lastRefreshTime = state.lastRefreshTime || 0;
+    state.lastRepeatKeyTime = state.lastRepeatKeyTime || 0;
+    state.lastRepeatKey = state.lastRepeatKey || '';
     state.focusableCount = state.focusableCount || 0;
 
     // Preview/animation state
@@ -284,6 +315,8 @@ export function getState(config: SpatialNavConfig): SpatialNavState {
 
     // Observers
     state.intersectionObserver = state.intersectionObserver || null;
+    state.scanModalDialog = state.scanModalDialog || null;
+    state.intersectionObserved = state.intersectionObserved || new Set();
     state.mutationObserver = state.mutationObserver || null;
 
     // Debugging/instrumentation
@@ -326,7 +359,7 @@ export function getState(config: SpatialNavConfig): SpatialNavState {
     state.currentTrap = state.currentTrap || null;
 
     // Framework detection cache
-    state.detectedFramework = state.detectedFramework || null;
+    state.detectedFramework = state.detectedFramework !== undefined ? state.detectedFramework : null;
 
     // Handler ID for stale handler detection (0 means not yet assigned)
     state.handlerId = state.handlerId || 0;

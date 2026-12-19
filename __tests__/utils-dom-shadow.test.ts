@@ -25,6 +25,8 @@ import {
     insertEntry,
     removeEntry,
     refreshAttributes,
+    MAX_FOCUSABLE_NODES,
+    MAX_VIRTUAL_CONTAINERS,
 } from '../utils/dom';
 import {
     setupDomEnv,
@@ -101,6 +103,75 @@ describe('findFocusablesDeep (via refreshFocusables with traverseShadowDom)', ()
         const labels = state.focusableElements.map((el) => el.textContent || '');
         assert.ok(labels.includes('slotted-button'));
     });
+
+    test('shadow recursion is depth-capped without hanging or recursing indefinitely', () => {
+        let host = attachElement(createElement({ tagName: 'div', rect: { width: 100, height: 100 } }));
+        for (let i = 0; i < 24; i++) {
+            const shadow = host.attachShadow({ mode: 'open' });
+            const next = document.createElement('div');
+            stampRect(next);
+            shadow.appendChild(next);
+            host = next;
+        }
+        const deepestShadow = host.attachShadow({ mode: 'open' });
+        const tooDeep = document.createElement('button');
+        stampRect(tooDeep);
+        deepestShadow.appendChild(tooDeep);
+
+        const state = createTestState([], {}, { traverseShadowDom: true });
+        assert.doesNotThrow(() => refreshFocusables(state));
+        assert.equal(
+            state.focusableElements.includes(tooDeep),
+            false,
+            'content beyond the bounded shadow depth is not trusted/scanned'
+        );
+    });
+
+    test('aria-hidden on a shadow host excludes focusables inside its open shadow root', () => {
+        const { host, shadow } = createShadowHost();
+        stampRect(host);
+        host.setAttribute('aria-hidden', 'true');
+        const inner = document.createElement('button');
+        stampRect(inner);
+        shadow.appendChild(inner);
+
+        const state = createTestState([], {}, { traverseShadowDom: true });
+        refreshFocusables(state);
+
+        assert.equal(state.focusableElements.includes(inner), false);
+    });
+
+    test('a focus group on the shadow host owns focusables inside its open shadow root', () => {
+        const { host, shadow } = createShadowHost();
+        stampRect(host);
+        host.setAttribute('data-focus-group', 'outer;boundary=contain');
+        const inner = document.createElement('button');
+        stampRect(inner);
+        shadow.appendChild(inner);
+
+        const state = createTestState([], {}, { traverseShadowDom: true });
+        refreshFocusables(state);
+
+        const entry = state.focusables.find((item) => item.element === inner);
+        assert.equal(entry?.groupId, 'outer');
+        assert.ok(state.focusGroups.outer?.members.includes(entry!), 'shadow child registered in host group');
+    });
+
+    test('focus-group containers inside shadow roots are discovered during the same bounded scan', () => {
+        const { host, shadow } = createShadowHost();
+        stampRect(host);
+        const group = document.createElement('div');
+        group.setAttribute('data-focus-group', 'shadow.group');
+        const inner = document.createElement('button');
+        inner.setAttribute('tabindex', '0');
+        stampRect(inner);
+        group.appendChild(inner);
+        shadow.appendChild(group);
+
+        const state = createTestState([], {}, { traverseShadowDom: true });
+        refreshFocusables(state);
+        assert.ok(state.focusGroups['shadow.group'], 'shadow group container registered');
+    });
 });
 
 describe('detectVirtualContainers', () => {
@@ -155,6 +226,17 @@ describe('detectVirtualContainers', () => {
             ['A', 'B'],
             'combined selector matched both patterns in one bounded walk'
         );
+    });
+    test('caps instrumented virtual containers to bound sentinel observer cost', () => {
+        for (let i = 0; i < MAX_VIRTUAL_CONTAINERS + 4; i++) {
+            const container = attachElement(createElement({ tagName: 'div' }));
+            container.setAttribute('data-virtualized', '');
+        }
+        const containers = detectVirtualContainers({
+            observeVirtualContainers: true,
+            virtualContainerSelectors: ['[data-virtualized]'],
+        });
+        assert.equal(containers.length, MAX_VIRTUAL_CONTAINERS);
     });
 });
 
@@ -356,6 +438,17 @@ describe('getActiveElement', () => {
         const active = getActiveElement();
         assert.equal(active, btn);
     });
+
+    test('descends through open shadow roots to the deepest active element', () => {
+        const host = attachElement(createElement({ tagName: 'div', tabindex: '0' }));
+        const shadow = host.attachShadow({ mode: 'open' });
+        const inner = document.createElement('button');
+        shadow.appendChild(inner);
+        inner.focus();
+
+        assert.equal(document.activeElement, host);
+        assert.equal(getActiveElement(), inner);
+    });
 });
 
 describe('simulatePointerEvents', () => {
@@ -472,7 +565,71 @@ describe('insertEntry / removeEntry / refreshAttributes', () => {
         );
         insertEntry(b, state);
         assert.equal(state.focusableCount, 2);
-        assert.equal(state.focusables[1].element, b);
+        assert.equal(state.focusables[1]!.element, b);
+    });
+
+    test('insertEntry preserves document order for a newly focusable earlier sibling', () => {
+        const later = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const state = createTestState([later]);
+        const earlier = createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } });
+        document.body.insertBefore(earlier, later);
+
+        insertEntry(earlier, state);
+
+        assert.deepEqual(state.focusableElements, [earlier, later]);
+    });
+
+    test('focus-group membership preserves document order on incremental insertion', () => {
+        const groupContainer = attachElement(createElement({ tagName: 'div' }));
+        groupContainer.setAttribute('data-focus-group', 'ordered;enterMode=first');
+        const later = createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } });
+        groupContainer.appendChild(later);
+        const state = createTestState([later]);
+        refreshFocusables(state);
+
+        const earlier = createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } });
+        groupContainer.insertBefore(earlier, later);
+        insertEntry(earlier, state);
+
+        const members = state.focusGroups.ordered?.members.map((entry) => entry.element);
+        assert.deepEqual(members, [earlier, later]);
+        assert.equal(state.focusGroups.ordered?.getPreferredEntry()?.element, earlier);
+    });
+
+    test('insertEntry does not merge members from duplicate focus-group containers', () => {
+        const firstWrap = attachElement(createElement({ tagName: 'div' }));
+        firstWrap.setAttribute('data-focus-group', 'dup-inc');
+        const firstButton = createElement({
+            tagName: 'button',
+            tabindex: '0',
+            rect: { width: 80, height: 30 },
+        });
+        firstWrap.appendChild(firstButton);
+
+        const secondWrap = attachElement(createElement({ tagName: 'div' }));
+        secondWrap.setAttribute('data-focus-group', 'dup-inc');
+
+        const state = createTestState();
+        refreshFocusables(state);
+        assert.equal(state.focusGroups['dup-inc']?.element, firstWrap);
+
+        const secondButton = createElement({
+            tagName: 'button',
+            tabindex: '0',
+            rect: { width: 80, height: 30 },
+        });
+        secondWrap.appendChild(secondButton);
+        insertEntry(secondButton, state);
+
+        const inserted = state.focusables.find((entry) => entry.element === secondButton);
+        assert.ok(inserted, 'element itself remains focusable');
+        assert.equal(inserted?.groupId, null, 'duplicate container member stays outside canonical group');
+        assert.equal(
+            state.focusGroups['dup-inc']?.members.some((entry) => entry.element === secondButton),
+            false
+        );
     });
 
     test('insertEntry skips invisible elements (display:none)', () => {
@@ -502,7 +659,7 @@ describe('insertEntry / removeEntry / refreshAttributes', () => {
         const state = createTestState([a, b]);
         removeEntry(0, state);
         assert.equal(state.focusableCount, 1);
-        assert.equal(state.focusables[0].element, b);
+        assert.equal(state.focusables[0]!.element, b);
     });
 
     test('removeEntry rejects out-of-range indices', () => {
@@ -587,7 +744,7 @@ describe('insertEntry / removeEntry / refreshAttributes', () => {
             } as unknown as MutationRecord,
         ];
         refreshAttributes(state, records);
-        assert.equal(state.focusables[0].left, 50);
+        assert.equal(state.focusables[0]!.left, 50);
     });
 
     test('refreshAttributes ignores aria-hidden=true ancestors', () => {
@@ -608,10 +765,68 @@ describe('insertEntry / removeEntry / refreshAttributes', () => {
             } as unknown as MutationRecord,
         ];
         refreshAttributes(state, records);
-        // aria-hidden treatment: refreshAttributes checks notAriaHidden on the SELF,
-        // not ancestors. Inner has no aria-hidden directly → should be inserted.
-        // Just verify the path runs without throwing.
-        assert.ok(state.focusableCount >= 0);
+        assert.equal(
+            state.focusableElements.includes(inner as HTMLElement),
+            false,
+            'incremental path must match full-scan ancestor aria-hidden exclusion'
+        );
+    });
+
+    test('aria-hidden cannot be bypassed by nesting beyond the bounded ancestor walk', () => {
+        let container = attachElement(createElement({ tagName: 'div' }));
+        container.setAttribute('aria-hidden', 'true');
+        for (let i = 0; i < 140; i++) {
+            const next = document.createElement('div');
+            container.appendChild(next);
+            container = next;
+        }
+        const deepButton = document.createElement('button');
+        stampRect(deepButton);
+        container.appendChild(deepButton);
+
+        const state = createTestState();
+        refreshFocusables(state);
+
+        assert.equal(state.focusableElements.includes(deepButton), false);
+    });
+
+    test('refreshAttributes and insertEntry enforce the same minElementSize rule as full scans', () => {
+        const tiny = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 4, height: 4 } })
+        );
+        const state = createTestState([], {}, { minElementSize: 8 });
+
+        insertEntry(tiny, state);
+        assert.equal(state.focusableElements.includes(tiny), false, 'insertEntry rejects undersized element');
+
+        refreshAttributes(state, [
+            { type: 'attributes', target: tiny, attributeName: 'tabindex' } as unknown as MutationRecord,
+        ]);
+        assert.equal(
+            state.focusableElements.includes(tiny),
+            false,
+            'refreshAttributes rejects undersized element'
+        );
+    });
+
+    test('insertEntry refuses growth beyond the focusable-entry cap', () => {
+        const state = createTestState([]);
+        state.focusables = Array.from({ length: MAX_FOCUSABLE_NODES }, () => ({}) as never);
+        state.focusableElements = Array.from({ length: MAX_FOCUSABLE_NODES }, () =>
+            document.createElement('button')
+        );
+        state.focusableCount = MAX_FOCUSABLE_NODES;
+        const extra = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+
+        insertEntry(extra, state);
+        assert.equal(
+            state.focusables.length,
+            MAX_FOCUSABLE_NODES,
+            'hostile mutation floods cannot grow the cache without bound'
+        );
+        assert.equal(state.focusableElements.includes(extra), false);
     });
 });
 
@@ -646,6 +861,58 @@ describe('refreshFocusables — focus group + iframe + visibility paths', () => 
         assert.ok(state.focusGroups['g1'], 'group g1 registered');
     });
 
+    test('duplicate focus-group ids do not merge separate containment containers', () => {
+        const firstWrap = attachElement(createElement({ tagName: 'div' }));
+        firstWrap.setAttribute('data-focus-group', 'dup');
+        const firstButton = createElement({ tagName: 'button', rect: { width: 80, height: 30 } });
+        firstWrap.appendChild(firstButton);
+
+        const secondWrap = attachElement(createElement({ tagName: 'div' }));
+        secondWrap.setAttribute('data-focus-group', 'dup');
+        const secondButton = createElement({ tagName: 'button', rect: { width: 80, height: 30 } });
+        secondWrap.appendChild(secondButton);
+
+        const state = createTestState();
+        refreshFocusables(state);
+
+        const firstEntry = state.focusables.find((entry) => entry.element === firstButton);
+        const secondEntry = state.focusables.find((entry) => entry.element === secondButton);
+        assert.equal(firstEntry?.groupId, 'dup');
+        assert.equal(
+            secondEntry?.groupId,
+            null,
+            'later duplicate container must not join the first container boundary'
+        );
+        assert.equal(state.focusGroups.dup?.element, firstWrap);
+    });
+
+    test('enterMode=last memory is rebound to surviving entries and dropped for ineligible elements', () => {
+        const wrap = attachElement(createElement({ tagName: 'div' }));
+        wrap.setAttribute('data-focus-group', 'memory;enterMode=last');
+        const button = createElement({ tagName: 'button', rect: { width: 80, height: 30 } });
+        wrap.appendChild(button);
+
+        const state = createTestState();
+        refreshFocusables(state);
+        const firstEntry = state.focusables.find((entry) => entry.element === button);
+        assert.ok(firstEntry);
+        state.focusGroups.memory!.updateLastFocused(firstEntry!);
+
+        refreshFocusables(state);
+        const rebound = state.focusGroups.memory?.lastFocused;
+        assert.ok(rebound, 'same surviving element keeps memory');
+        assert.equal(rebound?.element, button);
+        assert.notEqual(rebound, firstEntry, 'memory is rebound to the fresh entry object');
+
+        button.style.display = 'none';
+        refreshFocusables(state);
+        assert.equal(
+            state.focusGroups.memory?.lastFocused === null,
+            true,
+            'hidden ineligible element loses memory'
+        );
+    });
+
     test('hidden + display:none elements are skipped', () => {
         const visible = attachElement(
             createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
@@ -669,6 +936,6 @@ describe('refreshFocusables — focus group + iframe + visibility paths', () => 
         const state = createTestState();
         refreshFocusables(state);
         assert.equal(state.focusableCount, 1);
-        assert.equal(state.focusables[0].element, visible);
+        assert.equal(state.focusables[0]!.element, visible);
     });
 });

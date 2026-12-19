@@ -9,6 +9,7 @@ import type { SpatialNavState } from './state';
 import type { Direction, DirectionMap } from './config';
 import type { NavigationCandidate, ScoringOptions } from './scoring';
 import { calculateVisualRect } from './geometry';
+import { intrinsicNow } from '../utils/intrinsic';
 
 const previewDirectionKeys = ['up', 'down', 'left', 'right'] as const;
 
@@ -335,9 +336,27 @@ export function updatePreviewTargets(
     // Horizontal directions stay strict (no horizontal scroll-on-boundary).
     const scrollOnBoundary = state.config.boundaryScrollBehavior === 'scroll';
 
+    // Reuse/populate the same precomputed directional cache consumed by
+    // movement. The preview inherently needs all four directions; without
+    // sharing that work, every keypress scored the page once for chevrons
+    // and then scored it again for the actual move.
+    const usePrecomputeCache = state.config.precomputeCandidates !== false;
+    const cacheTimeout = state.config.precomputeCacheTimeout ?? 500;
+    const cacheNow = intrinsicNow();
+    const cacheAge = cacheNow === null ? Infinity : cacheNow - (state.precomputedTimestamp || 0);
+    const cacheValid =
+        usePrecomputeCache &&
+        state.precomputedForIndex === currentIndex &&
+        !state.dirty &&
+        cacheAge < cacheTimeout &&
+        state.precomputedTargets;
+    const rawCandidates = {} as TargetsMap;
+
     previewDirectionKeys.forEach(function (direction) {
         const dir = directionByName[direction];
-        const candidate = findDirectionalCandidate(currentIndex, dir, state);
+        const cached = cacheValid ? state.precomputedTargets![direction] : undefined;
+        const candidate = cached !== undefined ? cached : findDirectionalCandidate(currentIndex, dir, state);
+        rawCandidates[direction] = candidate;
         // Drop pass-(-1) (wrap-around) — surprising teleport across
         // the page, never represent as a chevron.
         if (candidate && candidate.passIndex === -1) {
@@ -365,6 +384,15 @@ export function updatePreviewTargets(
         }
         result[direction] = candidate;
     });
+    if (usePrecomputeCache && !cacheValid) {
+        state.precomputedTargets = { ...rawCandidates };
+        state.precomputedForIndex = currentIndex;
+        state.precomputedTimestamp = intrinsicNow() ?? 0;
+        // Do not clear `state.dirty` here: recomputing a cache from the current
+        // (possibly stale) focusable list does not constitute a fresh DOM scan.
+        // Only refreshFocusables may consume the scan-dirty signal.
+    }
+
     state.nextTargets = result;
     return result;
 }

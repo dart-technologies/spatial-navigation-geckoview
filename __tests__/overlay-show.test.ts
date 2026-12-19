@@ -174,6 +174,107 @@ describe('showOverlay — off-viewport behaviour (v3.1.1)', () => {
         assert.ok(parseFloat(overlay.style.height) > 0);
     });
 
+    test('non-finite visual rect hides rather than writing invalid CSS geometry', () => {
+        const { state, overlay } = setupOverlayState();
+        const bad = attachElement(
+            createElement({
+                tagName: 'button',
+                rect: { x: Number.NaN, y: 100, width: 80, height: 40 },
+            })
+        );
+
+        showOverlay(bad as HTMLElement, state);
+
+        assert.equal(overlay.classList.contains('visible'), false);
+        assert.equal(overlay.style.left, '');
+    });
+
+    test('huge fully-off-viewport geometry is clamped without changing visible behavior', () => {
+        const { state, overlay } = setupOverlayState();
+        const huge = attachElement(
+            createElement({
+                tagName: 'button',
+                rect: { x: 1_000_000_000, y: 1_000_000_000, width: 2_000_000_000, height: 80 },
+            })
+        );
+
+        showOverlay(huge as HTMLElement, state);
+
+        assert.equal(overlay.classList.contains('visible'), true);
+        assert.equal(parseFloat(overlay.style.left), 100_000);
+        assert.equal(parseFloat(overlay.style.top), 100_000);
+        assert.ok(parseFloat(overlay.style.width) <= 100_000);
+    });
+
+    test('showOverlay does not permanently clobber the target inline focus styles', () => {
+        const { state } = setupOverlayState();
+        const target = attachElement(
+            createElement({
+                tagName: 'button',
+                rect: { x: 100, y: 100, width: 80, height: 40 },
+            })
+        );
+        target.style.outline = '2px solid red';
+        target.style.boxShadow = '0 0 4px red';
+
+        showOverlay(target as HTMLElement, state);
+
+        assert.notEqual(target.style.outline, 'none');
+        assert.notEqual(target.style.boxShadow, 'none');
+    });
+
+    test('ResizeObserver geometry path applies the same bounded off-screen clamp', () => {
+        const { state, overlay } = setupOverlayState();
+        let resizeCallback: ResizeObserverCallback | null = null;
+        const originalResizeObserver = (globalThis as { ResizeObserver?: typeof ResizeObserver })
+            .ResizeObserver;
+
+        class CapturingResizeObserver {
+            constructor(callback: ResizeObserverCallback) {
+                resizeCallback = callback;
+            }
+            observe(): void {}
+            unobserve(): void {}
+            disconnect(): void {}
+        }
+        (globalThis as { ResizeObserver?: unknown }).ResizeObserver = CapturingResizeObserver;
+
+        try {
+            const target = attachElement(
+                createElement({
+                    tagName: 'button',
+                    rect: { x: 100, y: 100, width: 80, height: 40 },
+                })
+            );
+            state.lastFocusedElement = target as HTMLElement;
+            showOverlay(target as HTMLElement, state);
+            assert.ok(resizeCallback, 'showOverlay should install a resize observer when available');
+
+            target.getBoundingClientRect = () =>
+                ({
+                    x: 1_000_000_000,
+                    y: 1_000_000_000,
+                    width: 2_000_000_000,
+                    height: 80,
+                    left: 1_000_000_000,
+                    top: 1_000_000_000,
+                    right: 3_000_000_000,
+                    bottom: 1_000_000_080,
+                    toJSON: () => ({}),
+                }) as DOMRect;
+            (resizeCallback as unknown as ResizeObserverCallback)(
+                [] as ResizeObserverEntry[],
+                {} as ResizeObserver
+            );
+
+            assert.equal(parseFloat(overlay.style.left), 100_000);
+            assert.equal(parseFloat(overlay.style.top), 100_000);
+            assert.ok(parseFloat(overlay.style.width) <= 100_000);
+        } finally {
+            (globalThis as { ResizeObserver?: unknown }).ResizeObserver = originalResizeObserver;
+        }
+    });
+
     test('snaps (no CSS transition) when transitioning to fully off-viewport', () => {
         const { state, overlay } = setupOverlayState();
         const inView = attachElement(
@@ -324,6 +425,86 @@ describe('showOverlay — snap class for big jumps (v3.1.1)', () => {
 
 import { generateShadowCSS } from '../core/overlay';
 import { hideOverlay } from '../core/overlay';
+
+describe('debug overlay affordances', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => {
+        delete (window as { SPATIAL_NAV_DEBUG?: boolean }).SPATIAL_NAV_DEBUG;
+        teardownDomEnv();
+    });
+
+    test('label and HUD remain hidden without runtime opt-in, then render when enabled', () => {
+        const { state, overlay } = setupOverlayState();
+        const host = document.getElementById('spatnav-focus-host')!;
+        const shadow = host.shadowRoot!;
+        const label = shadow.getElementById('spatnav-focus-label') as HTMLElement;
+        const hud = shadow.getElementById('spatnav-debug-hud') as HTMLElement;
+        const el = attachElement(
+            createElement({
+                tagName: 'button',
+                attrs: { 'aria-label': 'Debug target' },
+                rect: { x: 100, y: 100, width: 80, height: 40 },
+            })
+        );
+
+        showOverlay(el, state);
+        assert.equal(label.classList.contains('visible'), false);
+        assert.notEqual(hud.style.display, 'block');
+
+        (window as { SPATIAL_NAV_DEBUG?: boolean }).SPATIAL_NAV_DEBUG = true;
+        showOverlay(el, state);
+        assert.equal(label.classList.contains('visible'), true);
+        assert.equal(hud.style.display, 'block');
+        assert.equal(overlay.getAttribute('data-spatnav-runtime') !== null, true);
+    });
+
+    test('debug label extraction never materializes full textContent (round 7)', () => {
+        const { state } = setupOverlayState();
+        (window as { SPATIAL_NAV_DEBUG?: boolean }).SPATIAL_NAV_DEBUG = true;
+
+        // Huge label container referenced via aria-labelledby — the pre-fix
+        // path read labelEl.textContent in full before truncating to 48 chars.
+        const bigLabel = attachElement(document.createElement('div'));
+        bigLabel.id = 'huge-label';
+        bigLabel.appendChild(document.createTextNode('y'.repeat(1024 * 1024)));
+        const el = attachElement(
+            createElement({
+                tagName: 'button',
+                attrs: { 'aria-labelledby': 'huge-label' },
+                rect: { x: 100, y: 100, width: 80, height: 40 },
+            })
+        );
+
+        let textContentReads = 0;
+        for (const target of [bigLabel, el]) {
+            Object.defineProperty(target, 'textContent', {
+                configurable: true,
+                get() {
+                    textContentReads++;
+                    return 'y'.repeat(1024 * 1024);
+                },
+            });
+        }
+
+        showOverlay(el, state);
+        assert.equal(textContentReads, 0, 'label/element textContent must never be materialized');
+
+        // Element without aria-labelledby: the fallback also used raw textContent.
+        const plain = attachElement(
+            createElement({ tagName: 'button', rect: { x: 100, y: 200, width: 80, height: 40 } })
+        );
+        plain.appendChild(document.createTextNode('z'.repeat(500)));
+        Object.defineProperty(plain, 'textContent', {
+            configurable: true,
+            get() {
+                textContentReads++;
+                return 'z'.repeat(500);
+            },
+        });
+        showOverlay(plain, state);
+        assert.equal(textContentReads, 0, 'element fallback textContent must never be materialized');
+    });
+});
 
 describe('parseColor — exercised through generateShadowCSS', () => {
     beforeEach(() => setupDomEnv());

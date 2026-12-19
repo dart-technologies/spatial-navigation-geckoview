@@ -15,8 +15,9 @@
 
 import { Window } from 'happy-dom';
 import { setLogLevel } from '../../utils/logger';
+import { resetInstallationMemoryForTests } from '../../utils/installation';
 import type { FocusableEntry, SpatialNavState } from '../../core/state';
-import type { SpatialNavConfig } from '../../core/config';
+import type { PartialSpatialNavConfig, SpatialNavConfig } from '../../core/config';
 
 // Silence per-namespace [SpatialNav:*] logs by default — individual tests can
 // re-enable with setLogLevel('debug') if they're asserting on output.
@@ -46,6 +47,13 @@ interface DomEnv {
 
 let activeWindow: Window | null = null;
 
+// Symbol-keyed backing store for the window-intrinsic bridge (R25-01): the
+// prototype accessors read ONLY this backing — never instance-own
+// properties — so test-page tampering with own devicePixelRatio/innerWidth/
+// innerHeight accessors is invisible to the intrinsic path, exactly as own
+// shadowing is invisible to production's captured prototype getters.
+const INTRINSIC_BACKING = Symbol('spatial-test-window-intrinsic-backing');
+
 /**
  * Install a fresh happy-dom Window on globalThis. Call from `beforeEach`.
  */
@@ -63,6 +71,63 @@ export function setupDomEnv(options: DomEnvOptions = {}): DomEnv {
 
     if (options.html) {
         window.document.body.innerHTML = options.html;
+    }
+
+    // happy-dom does not implement :modal matching semantics — emulate the
+    // platform at the PROTOTYPE level. Production modality detection reads
+    // matches() through a captured intrinsic (immune to instance-level
+    // patching, R23-05), so the simulation must live where the capture can
+    // see it: the prototype itself, installed before the first scan resolves
+    // the lazy capture. The capture memoizes the FIRST window's wrapper for
+    // the whole file — sound because the wrapper consults only instance
+    // state (tagName/open) and happy-dom is brandless across windows.
+    // Escape hatch for unsupported-engine simulation: set
+    // globalThis.__spatialTestModalUnsupported and the wrapper throws on
+    // ':modal', exactly like a pre-:modal engine.
+    const matchesProto = window.Element.prototype as unknown as {
+        matches: (selector: string) => boolean;
+        __spatialModalEmulated?: boolean;
+    };
+    if (!matchesProto.__spatialModalEmulated) {
+        const originalMatches = matchesProto.matches;
+        matchesProto.matches = function (this: Element, selector: string): boolean {
+            if (selector === ':modal') {
+                if (
+                    (globalThis as { __spatialTestModalUnsupported?: boolean }).__spatialTestModalUnsupported
+                ) {
+                    throw new Error('unsupported pseudo-class');
+                }
+                return this.tagName === 'DIALOG' && (this as unknown as { open?: boolean }).open === true;
+            }
+            return originalMatches.call(this, selector);
+        };
+        matchesProto.__spatialModalEmulated = true;
+    }
+
+    // R25-01/R25-03 harness bridge: happy-dom exposes devicePixelRatio,
+    // innerWidth and innerHeight as instance-own value properties and never
+    // installs Window.prototype accessors — real engines expose them as
+    // readonly prototype accessors, which is where production's intrinsic
+    // capture reads. Bridge the gap with delegating prototype getters that
+    // reflect each instance's own value (falls back to a default when the
+    // own property is absent — impossible for constructor-created windows,
+    // but the descriptor read avoids any recursion either way). Per-test
+    // configuration keeps working unchanged: setup still writes the own
+    // value, and both normal reads and the intrinsic capture observe it.
+    const winProto = Window.prototype as unknown as Record<string, unknown>;
+    for (const key of ['devicePixelRatio', 'innerWidth', 'innerHeight'] as const) {
+        if (!Object.getOwnPropertyDescriptor(winProto, key)) {
+            Object.defineProperty(winProto, key, {
+                configurable: true,
+                get(this: object) {
+                    const backing = (this as Record<PropertyKey, unknown>)[INTRINSIC_BACKING] as
+                        Record<string, unknown> | undefined;
+                    const v = backing?.[key];
+                    if (typeof v === 'number') return v;
+                    return key === 'devicePixelRatio' ? 1 : 1024;
+                },
+            });
+        }
     }
 
     // Expose the standard browser globals the production code uses directly.
@@ -99,6 +164,134 @@ export function setupDomEnv(options: DomEnvOptions = {}): DomEnv {
     g.HTMLElement = window.HTMLElement as unknown as typeof HTMLElement;
     g.Element = window.Element as unknown as typeof Element;
     g.Node = window.Node as unknown as typeof Node;
+    // Constructor globals the intrinsic captures resolve against (R23-*):
+    // production browsers expose these universally; the harness must too.
+    (g as { Document?: unknown }).Document = window.Document;
+    (g as { DocumentFragment?: unknown }).DocumentFragment = window.DocumentFragment;
+    (g as { ShadowRoot?: unknown }).ShadowRoot = (window as unknown as { ShadowRoot?: unknown }).ShadowRoot;
+    // CSSStyleDeclaration is capture-relevant (R26-01): production captures
+    // getPropertyValue from its prototype at module load / first use.
+    (g as { CSSStyleDeclaration?: unknown }).CSSStyleDeclaration = (
+        window as unknown as { CSSStyleDeclaration?: unknown }
+    ).CSSStyleDeclaration;
+    // Performance constructor for the intrinsicNow capture (R27-02): happy-dom
+    // does not expose it as a window property, but the performance instance's
+    // constructor carries the genuine prototype method.
+    (g as { Performance?: unknown }).Performance = (
+        window.performance as unknown as { constructor?: unknown }
+    ).constructor;
+    // Controllable time hook (R28 harness migration): production throttle
+    // arithmetic reads the captured intrinsic Performance.now, immune to
+    // instance-level clock patches — so tests must control time where the
+    // capture can see it. The prototype wrapper delegates to a mutable
+    // global hook when installed, genuine time otherwise — exactly the
+    // elementFromPoint/:modal bridge pattern. The capture memoizes the
+    // wrapper once; the hook preserves per-test control.
+    const perfProto = (window.performance as unknown as { constructor: { prototype: object } }).constructor
+        .prototype as {
+        now: () => number;
+        __spatialTimeHooked?: boolean;
+    };
+    if (!perfProto.__spatialTimeHooked) {
+        const originalNow = perfProto.now;
+        perfProto.now = function (this: Performance): number {
+            const hook = (globalThis as { __spatialTestNowHook?: () => number }).__spatialTestNowHook;
+            if (hook) return hook();
+            return originalNow.call(this);
+        };
+        perfProto.__spatialTimeHooked = true;
+    }
+    // Platform-faithfulness bridge: real browsers expose activeElement as an
+    // accessor on Document.prototype; happy-dom implements it deeper in the
+    // instance chain. Copy the genuine accessor onto the prototype so the
+    // production intrinsic capture (which reads Document.prototype) resolves
+    // in the harness exactly as it does in production — instance-level hostile
+    // overrides are then bypassed by intrinsic reads in tests the same way.
+    const docProto = window.Document.prototype as object;
+    if (!Object.getOwnPropertyDescriptor(docProto, 'activeElement')) {
+        let chain: object | null = window.document as unknown as object;
+        let genuine: PropertyDescriptor | undefined;
+        while (chain) {
+            const desc = Object.getOwnPropertyDescriptor(chain, 'activeElement');
+            if (desc?.get) {
+                genuine = desc;
+                break;
+            }
+            chain = Object.getPrototypeOf(chain) as object | null;
+        }
+        if (genuine?.get) {
+            Object.defineProperty(docProto, 'activeElement', {
+                get: genuine.get,
+                configurable: true,
+            });
+        }
+    }
+
+    // assignedSlot platform emulation: happy-dom tracks slot assignment
+    // (slot.assignedNodes() is genuine) but exposes no Element.assignedSlot
+    // accessor at all. Emulate the spec algorithm on the prototype — the
+    // production intrinsic capture resolves it exactly as in browsers, and
+    // the inversion uses happy-dom's genuine assignment matching rather than
+    // test-controlled state.
+    const elemProto = window.Element.prototype as object;
+    if (!Object.getOwnPropertyDescriptor(elemProto, 'assignedSlot')) {
+        Object.defineProperty(elemProto, 'assignedSlot', {
+            configurable: true,
+            get(this: Element): HTMLSlotElement | null {
+                const parent = this.parentElement as HTMLElement | null;
+                if (!parent) return null;
+                const root = parent.shadowRoot;
+                if (!root) return null;
+                for (const slot of Array.from(root.querySelectorAll('slot'))) {
+                    if ((slot as HTMLSlotElement).assignedNodes().includes(this)) {
+                        return slot as HTMLSlotElement;
+                    }
+                }
+                return null;
+            },
+        });
+    }
+
+    // Hit-test platform hook: production reads document.elementFromPoint
+    // through a memoized intrinsic capture (R20-01/R21-01), so test control of
+    // hit results must live at the PROTOTYPE the capture resolves — own
+    // assignments on the document instance are bypassed exactly like hostile
+    // page tampering. happy-dom's native implementation returns null always
+    // (no layout engine), so replacing it costs nothing. The shim delegates
+    // to a mutable global hook reset by every setupDomEnv — the capture
+    // memoizes the shim once per file while per-test control stays live.
+    const hitTestShim = function (this: Document, x: number, y: number): Element | null {
+        const hook = (
+            globalThis as { __spatialTestElementFromPoint?: (x: number, y: number) => Element | null }
+        ).__spatialTestElementFromPoint;
+        return hook ? hook(x, y) : null;
+    };
+    // happy-dom implements the document instance's prototype chain on an
+    // INTERNAL Document class distinct from the exposed window.Document — the
+    // instance never inherits window.Document.prototype. Shim both: the
+    // instance-chain object (so plain reads hit the hook) and the exposed
+    // prototype (what the production intrinsic capture resolves).
+    const shimTargets: object[] = [window.Document.prototype as object];
+    let chainObj: object | null = window.document as unknown as object;
+    while (chainObj) {
+        if (
+            Object.prototype.hasOwnProperty.call(chainObj, 'elementFromPoint') &&
+            !shimTargets.includes(chainObj)
+        ) {
+            shimTargets.push(chainObj);
+            break;
+        }
+        chainObj = Object.getPrototypeOf(chainObj) as object | null;
+    }
+    for (const target of shimTargets) {
+        const mut = target as { elementFromPoint?: unknown; __spatialHitTestShimmed?: boolean };
+        if (!mut.__spatialHitTestShimmed) {
+            mut.elementFromPoint = hitTestShim;
+            mut.__spatialHitTestShimmed = true;
+        }
+    }
+    delete (globalThis as { __spatialTestElementFromPoint?: unknown }).__spatialTestElementFromPoint;
+    (g as { Window?: unknown }).Window = window.Window ?? Window;
     g.MouseEvent = window.MouseEvent as unknown as typeof MouseEvent;
     g.KeyboardEvent = window.KeyboardEvent as unknown as typeof KeyboardEvent;
     // happy-dom doesn't export PointerEvent; alias to MouseEvent which production code feature-detects.
@@ -122,6 +315,13 @@ export function setupDomEnv(options: DomEnvOptions = {}): DomEnv {
         configurable: true,
         writable: true,
     });
+    // Intrinsic backing for the prototype accessors — the ONLY source the
+    // production intrinsic capture can observe (see the bridge comment).
+    (window as unknown as Record<PropertyKey, unknown>)[INTRINSIC_BACKING] = {
+        devicePixelRatio: options.devicePixelRatio ?? 2,
+        innerWidth: options.innerWidth ?? 1920,
+        innerHeight: options.innerHeight ?? 1080,
+    };
 
     // happy-dom provides MutationObserver/IntersectionObserver — surface them as globals.
     g.MutationObserver = (
@@ -136,6 +336,11 @@ export function setupDomEnv(options: DomEnvOptions = {}): DomEnv {
     // Reset extension globals between runs.
     g.browser = undefined;
     g.chrome = undefined;
+
+    // Installation memory is per-world in production but module-shared in the
+    // test process; reset it so one test's stamp observations cannot fail
+    // another test's never-stamped library-mode behavior closed.
+    resetInstallationMemoryForTests();
 
     activeWindow = window;
     return { window, document: window.document as unknown as Document };
@@ -299,9 +504,9 @@ export function createVisibleButton(
     const el = createElement({
         tagName: 'button',
         tabindex: '0',
-        id: opts.id,
-        text: opts.text,
-        attrs: opts.attrs,
+        ...(opts.id !== undefined ? { id: opts.id } : {}),
+        ...(opts.text !== undefined ? { text: opts.text } : {}),
+        ...(opts.attrs !== undefined ? { attrs: opts.attrs } : {}),
         rect: {
             x: opts.x ?? 0,
             y: opts.y ?? 0,
@@ -326,7 +531,7 @@ export function createVisibleButton(
 export function createTestState(
     elements: HTMLElement[] = [],
     overrides: Partial<SpatialNavState> = {},
-    configOverrides: Partial<SpatialNavConfig> = {}
+    configOverrides: PartialSpatialNavConfig = {}
 ): SpatialNavState {
     const focusables: FocusableEntry[] = elements.map((el, i) => {
         const r = el.getBoundingClientRect();
@@ -347,11 +552,17 @@ export function createTestState(
         } satisfies FocusableEntry;
     });
 
+    const {
+        iframeSupport: iframeSupportOverride,
+        focusGroups: focusGroupsOverride,
+        ...flatConfigOverrides
+    } = configOverrides;
+
     const baseConfig: SpatialNavConfig = {
         color: '#1565C0',
         outlineWidth: 3,
         outlineOffset: 3,
-        overlayZIndex: 2147483646,
+        overlayZIndex: 2147483644,
         arrowScale: 1,
         disabledColor: '128, 128, 128',
         overlayTheme: 'default',
@@ -372,8 +583,18 @@ export function createTestState(
         intersectionThreshold: 0,
         autoRefocus: true,
         refocusStrategy: 'closest',
-        iframeSupport: { enabled: false, selector: 'iframe', focusMethod: 'element' },
-        focusGroups: { enabled: false, defaultRules: {}, boundaryBehavior: 'exit' },
+        iframeSupport: {
+            enabled: false,
+            selector: 'iframe',
+            focusMethod: 'element',
+            ...iframeSupportOverride,
+        },
+        focusGroups: {
+            enabled: true,
+            defaultRules: {},
+            boundaryBehavior: 'exit',
+            ...focusGroupsOverride,
+        },
         traverseShadowDom: false,
         observeVirtualContainers: true,
         virtualContainerSelectors: [],
@@ -393,7 +614,7 @@ export function createTestState(
         wrapNavigation: false,
         useCSSProperties: false,
         minElementSize: 1,
-        ...configOverrides,
+        ...flatConfigOverrides,
     };
 
     const state = {
@@ -411,6 +632,9 @@ export function createTestState(
         },
         focusables,
         focusableElements: elements,
+        focusableEntryByElement: new WeakMap(
+            elements.map((el, i) => [el, focusables[i]] as [Element, FocusableEntry])
+        ),
         focusGroups: {},
         lastRefreshTime: 0,
         focusableCount: focusables.length,
@@ -432,6 +656,7 @@ export function createTestState(
         scrollCache: new WeakMap(),
         scrollListenerAttached: false,
         intersectionObserver: null,
+        intersectionObserved: new Set<Element>(),
         mutationObserver: null,
         emitTitleOnMismatch: false,
         instrumentation: {
@@ -563,6 +788,19 @@ export function setActiveElement(el: HTMLElement | null): void {
     }
 }
 
+/**
+ * Control what the platform hit-test returns (the harness shim on
+ * Document.prototype.elementFromPoint). Intrinsic hit-test reads resolve to
+ * the shim, so this is the only effective control — own assignments on the
+ * document instance are bypassed by the production intrinsic capture.
+ * Automatically reset by the next setupDomEnv().
+ */
+export function setElementFromPointHook(fn: ((x: number, y: number) => Element | null) | null): void {
+    const g = globalThis as { __spatialTestElementFromPoint?: unknown };
+    if (fn) g.__spatialTestElementFromPoint = fn;
+    else delete g.__spatialTestElementFromPoint;
+}
+
 // ---------------------------------------------------------------------------
 // Browser-bridge mock (shared between handlers/messaging/validation tests)
 // ---------------------------------------------------------------------------
@@ -573,11 +811,11 @@ export interface SendCapture {
 }
 
 interface MockBrowserRuntime {
-    connect?: (opts: { name: string }) => unknown;
-    sendMessage?: (msg: unknown, callback?: (response: unknown) => void) => unknown;
-    sendNativeMessage?: (appId: string, msg: unknown) => Promise<unknown>;
+    connect?: ((opts: { name: string }) => unknown) | undefined;
+    sendMessage?: ((msg: unknown, callback?: (response: unknown) => void) => unknown) | undefined;
+    sendNativeMessage?: ((appId: string, msg: unknown) => Promise<unknown>) | undefined;
     lastError?: unknown;
-    onMessage?: { addListener: (cb: unknown) => void };
+    onMessage?: { addListener: (cb: unknown) => void } | undefined;
 }
 
 /**
