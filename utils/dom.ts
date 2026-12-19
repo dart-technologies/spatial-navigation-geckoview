@@ -18,6 +18,7 @@ import {
     intrinsicHasAttr,
     intrinsicComputedStyle,
     intrinsicCreateElement,
+    intrinsicStyleProperty,
 } from './intrinsic';
 import {
     FocusGroup,
@@ -906,25 +907,45 @@ function topmostModal(modals: Element[]): Element | null {
 // authoritative). Probing through intrinsicMatches on a DETACHED element is
 // page-invisible: the element is never inserted, the read is intrinsic, and
 // the result is an engine property — cached once per pseudo.
-const pseudoSupportCache = new Map<string, boolean>();
+// R26-04: probe results cache with TTL — positive proofs cache forever (an
+// engine that supports a pseudo never stops supporting it), but inconclusive
+// results cache only briefly: permanent caching could latch transient
+// tampering, while never caching re-ran the full probe — intrinsic
+// createElement plus a throwing matches call — for EVERY one of up to 5000
+// candidates on every refresh, a per-element amplification. The TTL keeps
+// the fail-closed posture while bounding probe cost to once per window.
+const pseudoSupportCache = new Map<string, { supported: boolean | null; expiresAt: number }>();
+const INCONCLUSIVE_PROBE_TTL_MS = 5_000;
 function probePseudoSupport(doc: Document, pseudo: string): boolean | null {
     const cached = pseudoSupportCache.get(pseudo);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined && (cached.supported === true || cached.expiresAt > performance.now())) {
+        return cached.supported;
+    }
     // R25-02: the probe element must come from the INTRINSIC createElement —
     // a page-controlled replacement returning a fake receiver makes
-    // intrinsicMatches throw, and caching that throw as 'unsupported' poisons
-    // the cache for the engine's lifetime. Tri-state: true = the pseudo
-    // provably parses and evaluates (supported — a boolean result in either
-    // direction is proof of support); null = inconclusive (genuinely
-    // unsupported engine OR unverifiable probe). Inconclusive results are
-    // NEVER cached — only positive proof is — so a transiently unverifiable
-    // probe cannot latch wrong state, and genuinely unsupported engines
-    // simply re-probe (one bounded matches call per scan).
+    // intrinsicMatches throw, and treating that throw as 'unsupported' would
+    // poison the support verdict. Tri-state: true = the pseudo provably
+    // parses and evaluates (a boolean result in either direction is proof of
+    // support); null = inconclusive (genuinely unsupported engine OR
+    // unverifiable probe). Only positive proof caches permanently;
+    // inconclusive results cache for the short TTL above (R26-04).
     const probe = intrinsicCreateElement(doc, pseudo === ':modal' ? 'dialog' : 'button');
-    if (probe === null) return null;
+    if (probe === null) {
+        pseudoSupportCache.set(pseudo, {
+            supported: null,
+            expiresAt: performance.now() + INCONCLUSIVE_PROBE_TTL_MS,
+        });
+        return null;
+    }
     const result = intrinsicMatches(probe, pseudo);
-    if (result === null) return null;
-    pseudoSupportCache.set(pseudo, true);
+    if (result === null) {
+        pseudoSupportCache.set(pseudo, {
+            supported: null,
+            expiresAt: performance.now() + INCONCLUSIVE_PROBE_TTL_MS,
+        });
+        return null;
+    }
+    pseudoSupportCache.set(pseudo, { supported: true, expiresAt: Infinity });
     return true;
 }
 
@@ -1144,10 +1165,21 @@ function buildEligibleFocusableEntry(
     // focus() can never reach. The intrinsic capture bypasses the
     // replacement; unverifiable visibility fails closed (ineligible).
     const style = intrinsicComputedStyle(el);
+    // R26-01: the declaration object is genuine, but direct property reads
+    // resolve through its prototype accessors — which shared-realm tampering
+    // can redefine AFTER bundle load. The captured getPropertyValue channel
+    // reads genuine declaration state regardless. Unverifiable reads (null)
+    // fail closed like every other axis of this gate — visibility is
+    // browser-enforced blocking state, and eligibility is provable-or-absent.
+    const visibility = style === null ? null : intrinsicStyleProperty(style, 'visibility');
+    const display = style === null ? null : intrinsicStyleProperty(style, 'display');
     if (
         style === null ||
-        style.visibility === 'hidden' ||
-        style.display === 'none' ||
+        visibility === null ||
+        display === null ||
+        visibility === 'hidden' ||
+        visibility === 'collapse' ||
+        display === 'none' ||
         actuallyDisabled ||
         hasAriaHiddenAncestor(el) ||
         hasInertAncestor(el)

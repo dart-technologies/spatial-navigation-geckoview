@@ -169,6 +169,11 @@ export function setupDomEnv(options: DomEnvOptions = {}): DomEnv {
     (g as { Document?: unknown }).Document = window.Document;
     (g as { DocumentFragment?: unknown }).DocumentFragment = window.DocumentFragment;
     (g as { ShadowRoot?: unknown }).ShadowRoot = (window as unknown as { ShadowRoot?: unknown }).ShadowRoot;
+    // CSSStyleDeclaration is capture-relevant (R26-01): production captures
+    // getPropertyValue from its prototype at module load / first use.
+    (g as { CSSStyleDeclaration?: unknown }).CSSStyleDeclaration = (
+        window as unknown as { CSSStyleDeclaration?: unknown }
+    ).CSSStyleDeclaration;
     // Platform-faithfulness bridge: real browsers expose activeElement as an
     // accessor on Document.prototype; happy-dom implements it deeper in the
     // instance chain. Copy the genuine accessor onto the prototype so the

@@ -1210,27 +1210,17 @@ var SpatialNavigation = (function (exports) {
     const moduleLoadChildNodesGet = typeof Node !== 'undefined' ? captureAtLoad(Node, 'childNodes') : undefined;
     const moduleLoadGetAttribute = typeof Element !== 'undefined' ? captureMethodAtLoad(Element, 'getAttribute') : undefined;
     const moduleLoadHasAttribute = typeof Element !== 'undefined' ? captureMethodAtLoad(Element, 'hasAttribute') : undefined;
-    // R25-01/R25-03: window-level captures. Engine reality differs by family:
-    // spec-compliant engines (Gecko) expose devicePixelRatio/innerWidth/
-    // innerHeight as readonly accessors on Window.prototype and getComputedStyle
-    // as a prototype method — but Chromium exposes them as OWN properties of the
-    // window instance itself (verified empirically: own accessor with get+set for
-    // the scalars, own writable function for getComputedStyle). Capture therefore
-    // prefers the prototype (cross-instance correct where present) and falls back
-    // to the window instance's own descriptor. Either way the capture happens at
-    // module load — before any page tampering — so the captured getter/function
-    // is the genuine platform implementation in every real deployment.
     const captureWindowAccessor = (key) => {
         try {
             if (typeof Window !== 'undefined') {
                 const protoGet = Object.getOwnPropertyDescriptor(Window.prototype, key)?.get;
                 if (typeof protoGet === 'function')
-                    return protoGet;
+                    return { fn: protoGet, prototypeSourced: true };
             }
             if (typeof window !== 'undefined') {
                 const ownGet = Object.getOwnPropertyDescriptor(window, key)?.get;
                 if (typeof ownGet === 'function')
-                    return ownGet;
+                    return { fn: ownGet, prototypeSourced: false };
             }
             return undefined;
         }
@@ -1243,12 +1233,12 @@ var SpatialNavigation = (function (exports) {
             if (typeof Window !== 'undefined') {
                 const protoFn = Window.prototype[key];
                 if (typeof protoFn === 'function')
-                    return protoFn;
+                    return { fn: protoFn, prototypeSourced: true };
             }
             if (typeof window !== 'undefined') {
                 const ownFn = window[key];
                 if (typeof ownFn === 'function')
-                    return ownFn;
+                    return { fn: ownFn, prototypeSourced: false };
             }
             return undefined;
         }
@@ -1256,10 +1246,13 @@ var SpatialNavigation = (function (exports) {
             return undefined;
         }
     };
-    const moduleLoadDprGet = captureWindowAccessor('devicePixelRatio');
-    const moduleLoadInnerWidthGet = captureWindowAccessor('innerWidth');
-    const moduleLoadInnerHeightGet = captureWindowAccessor('innerHeight');
-    const moduleLoadGetComputedStyle = captureWindowMethod('getComputedStyle');
+    const moduleLoadDprCapture = captureWindowAccessor('devicePixelRatio');
+    const moduleLoadInnerWidthCapture = captureWindowAccessor('innerWidth');
+    const moduleLoadInnerHeightCapture = captureWindowAccessor('innerHeight');
+    const moduleLoadGcsCapture = captureWindowMethod('getComputedStyle');
+    const moduleLoadGetPropertyValue = typeof CSSStyleDeclaration !== 'undefined'
+        ? captureMethodAtLoad(CSSStyleDeclaration, 'getPropertyValue')
+        : undefined;
     const moduleLoadCreateElement = typeof Document !== 'undefined'
         ? captureMethodAtLoad(Document, 'createElement')
         : undefined;
@@ -1626,15 +1619,14 @@ var SpatialNavigation = (function (exports) {
     // ---------------------------------------------------------------------------
     // R25-01/R25-03: window-intrinsic resolvers.
     // ---------------------------------------------------------------------------
-    let lazyDprGet = null;
-    /** Intrinsic Window devicePixelRatio getter — see module comment for the capture ordering. */
-    function intrinsicDprGet() {
-        if (moduleLoadDprGet)
-            return moduleLoadDprGet;
-        if (lazyDprGet == null) {
-            lazyDprGet = captureWindowAccessor('devicePixelRatio') ?? null;
+    let lazyDprCapture = null;
+    function dprCapture() {
+        if (moduleLoadDprCapture)
+            return moduleLoadDprCapture;
+        if (lazyDprCapture == null) {
+            lazyDprCapture = captureWindowAccessor('devicePixelRatio') ?? null;
         }
-        return lazyDprGet ?? undefined;
+        return lazyDprCapture ?? undefined;
     }
     /**
      * Intrinsic devicePixelRatio read for trusted-click coordinate scaling
@@ -1646,9 +1638,15 @@ var SpatialNavigation = (function (exports) {
      * attacker-influenced scale, re-opening the cross-principal delivery bypass.
      */
     function intrinsicDevicePixelRatio() {
-        const get = intrinsicDprGet();
-        if (typeof get !== 'function')
+        const capture = dprCapture();
+        // R26-02: only a prototype-sourced capture is tamper-immune against
+        // pre-bundle poisoning — own-sourced captures (Chromium-layout engines)
+        // are unverifiable for the trusted gate and fail closed. The trusted
+        // native-delivery feature targets the GeckoView deployment, whose
+        // spec-compliant prototype layout always satisfies this.
+        if (!capture || !capture.prototypeSourced)
             return null;
+        const get = capture.fn;
         try {
             const v = get.call(window);
             if (typeof v === 'number' && Number.isFinite(v) && v > 0 && v <= 10)
@@ -1659,25 +1657,23 @@ var SpatialNavigation = (function (exports) {
             return null;
         }
     }
-    let lazyInnerWidthGet = null;
-    /** Intrinsic Window innerWidth getter. */
-    function intrinsicInnerWidthGet() {
-        if (moduleLoadInnerWidthGet)
-            return moduleLoadInnerWidthGet;
-        if (lazyInnerWidthGet == null) {
-            lazyInnerWidthGet = captureWindowAccessor('innerWidth') ?? null;
+    let lazyInnerWidthCapture = null;
+    function innerWidthCapture() {
+        if (moduleLoadInnerWidthCapture)
+            return moduleLoadInnerWidthCapture;
+        if (lazyInnerWidthCapture == null) {
+            lazyInnerWidthCapture = captureWindowAccessor('innerWidth') ?? null;
         }
-        return lazyInnerWidthGet ?? undefined;
+        return lazyInnerWidthCapture ?? undefined;
     }
-    let lazyInnerHeightGet = null;
-    /** Intrinsic Window innerHeight getter. */
-    function intrinsicInnerHeightGet() {
-        if (moduleLoadInnerHeightGet)
-            return moduleLoadInnerHeightGet;
-        if (lazyInnerHeightGet == null) {
-            lazyInnerHeightGet = captureWindowAccessor('innerHeight') ?? null;
+    let lazyInnerHeightCapture = null;
+    function innerHeightCapture() {
+        if (moduleLoadInnerHeightCapture)
+            return moduleLoadInnerHeightCapture;
+        if (lazyInnerHeightCapture == null) {
+            lazyInnerHeightCapture = captureWindowAccessor('innerHeight') ?? null;
         }
-        return lazyInnerHeightGet ?? undefined;
+        return lazyInnerHeightCapture ?? undefined;
     }
     /**
      * Intrinsic viewport dimensions in CSS pixels (R25-01) — null when
@@ -1685,13 +1681,16 @@ var SpatialNavigation = (function (exports) {
      * genuine viewport before spending the trusted click.
      */
     function intrinsicViewportSize() {
-        const wGet = intrinsicInnerWidthGet();
-        const hGet = intrinsicInnerHeightGet();
-        if (typeof wGet !== 'function' || typeof hGet !== 'function')
+        const wCapture = innerWidthCapture();
+        const hCapture = innerHeightCapture();
+        // Same provenance requirement as the DPR scale (R26-02) — viewport
+        // dimensions validate trusted-delivery coordinates, so own-sourced
+        // captures are unverifiable.
+        if (!wCapture || !hCapture || !wCapture.prototypeSourced || !hCapture.prototypeSourced)
             return null;
         try {
-            const width = wGet.call(window);
-            const height = hGet.call(window);
+            const width = wCapture.fn.call(window);
+            const height = hCapture.fn.call(window);
             if (typeof width === 'number' &&
                 Number.isFinite(width) &&
                 width >= 0 &&
@@ -1706,15 +1705,14 @@ var SpatialNavigation = (function (exports) {
             return null;
         }
     }
-    let lazyGetComputedStyle = null;
-    /** Intrinsic Window.getComputedStyle — see module comment for the capture ordering. */
-    function intrinsicGetComputedStyleFn() {
-        if (moduleLoadGetComputedStyle)
-            return moduleLoadGetComputedStyle;
-        if (lazyGetComputedStyle == null) {
-            lazyGetComputedStyle = captureWindowMethod('getComputedStyle') ?? null;
+    let lazyGcsCapture = null;
+    function gcsCapture() {
+        if (moduleLoadGcsCapture)
+            return moduleLoadGcsCapture;
+        if (lazyGcsCapture == null) {
+            lazyGcsCapture = captureWindowMethod('getComputedStyle') ?? null;
         }
-        return lazyGetComputedStyle ?? undefined;
+        return lazyGcsCapture ?? undefined;
     }
     /**
      * Intrinsic getComputedStyle invocation for eligibility visibility
@@ -1724,11 +1722,17 @@ var SpatialNavigation = (function (exports) {
      * getComputedStyle never participates.
      */
     function intrinsicComputedStyle(el) {
-        const fn = intrinsicGetComputedStyleFn();
-        if (typeof fn !== 'function')
+        // Availability tradeoff documented for R26-02: unlike the trusted-click
+        // gate, eligibility accepts own-sourced captures — failing closed here
+        // would disable navigation entirely in Chromium-layout embeddings, and
+        // pre-bundle poisoning of getComputedStyle only re-admits decoys the
+        // shared-realm attacker's own page contained anyway (a self-affecting
+        // availability edge, not a cross-principal escalation).
+        const capture = gcsCapture();
+        if (!capture)
             return null;
         try {
-            const style = fn.call(window, el);
+            const style = capture.fn.call(window, el);
             if (style === null || typeof style !== 'object')
                 return null;
             return style;
@@ -1765,6 +1769,47 @@ var SpatialNavigation = (function (exports) {
                     : null;
         }
         return lazyCreateElement ?? undefined;
+    }
+    let lazyGetPropertyValue = null;
+    /**
+     * Intrinsic CSSStyleDeclaration.prototype.getPropertyValue (R26-01). The
+     * declaration object returned by the genuine getComputedStyle is platform-
+     * real, but direct property reads (style.visibility) resolve through its
+     * ordinary prototype accessors — which shared-realm tampering can redefine
+     * AFTER bundle load. getPropertyValue is a capture-proof channel: the
+     * captured method reads the genuine declaration state regardless of what
+     * happens to the prototype's property accessors. Tri-state string|null.
+     */
+    function intrinsicStyleProperty(style, property) {
+        const fn = moduleLoadGetPropertyValue ?? lazyGetPropertyValueResolve();
+        if (typeof fn !== 'function') {
+            // No capture — fall back to the direct read only where nothing better
+            // exists (non-DOM embeddings); security-gate callers treat empty
+            // strings per their own fail direction regardless.
+            try {
+                const v = style[property];
+                return typeof v === 'string' ? v : null;
+            }
+            catch {
+                return null;
+            }
+        }
+        try {
+            const v = fn.call(style, property);
+            return typeof v === 'string' ? v : '';
+        }
+        catch {
+            return null;
+        }
+    }
+    function lazyGetPropertyValueResolve() {
+        if (lazyGetPropertyValue == null) {
+            lazyGetPropertyValue =
+                typeof CSSStyleDeclaration !== 'undefined'
+                    ? (captureMethodAtLoad(CSSStyleDeclaration, 'getPropertyValue') ?? null)
+                    : null;
+        }
+        return lazyGetPropertyValue ?? undefined;
     }
 
     /**
@@ -5816,28 +5861,45 @@ body *:focus, body *:focus-visible {
     // authoritative). Probing through intrinsicMatches on a DETACHED element is
     // page-invisible: the element is never inserted, the read is intrinsic, and
     // the result is an engine property — cached once per pseudo.
+    // R26-04: probe results cache with TTL — positive proofs cache forever (an
+    // engine that supports a pseudo never stops supporting it), but inconclusive
+    // results cache only briefly: permanent caching could latch transient
+    // tampering, while never caching re-ran the full probe — intrinsic
+    // createElement plus a throwing matches call — for EVERY one of up to 5000
+    // candidates on every refresh, a per-element amplification. The TTL keeps
+    // the fail-closed posture while bounding probe cost to once per window.
     const pseudoSupportCache = new Map();
+    const INCONCLUSIVE_PROBE_TTL_MS = 5000;
     function probePseudoSupport(doc, pseudo) {
         const cached = pseudoSupportCache.get(pseudo);
-        if (cached !== undefined)
-            return cached;
+        if (cached !== undefined && (cached.supported === true || cached.expiresAt > performance.now())) {
+            return cached.supported;
+        }
         // R25-02: the probe element must come from the INTRINSIC createElement —
         // a page-controlled replacement returning a fake receiver makes
-        // intrinsicMatches throw, and caching that throw as 'unsupported' poisons
-        // the cache for the engine's lifetime. Tri-state: true = the pseudo
-        // provably parses and evaluates (supported — a boolean result in either
-        // direction is proof of support); null = inconclusive (genuinely
-        // unsupported engine OR unverifiable probe). Inconclusive results are
-        // NEVER cached — only positive proof is — so a transiently unverifiable
-        // probe cannot latch wrong state, and genuinely unsupported engines
-        // simply re-probe (one bounded matches call per scan).
+        // intrinsicMatches throw, and treating that throw as 'unsupported' would
+        // poison the support verdict. Tri-state: true = the pseudo provably
+        // parses and evaluates (a boolean result in either direction is proof of
+        // support); null = inconclusive (genuinely unsupported engine OR
+        // unverifiable probe). Only positive proof caches permanently;
+        // inconclusive results cache for the short TTL above (R26-04).
         const probe = intrinsicCreateElement(doc, pseudo === ':modal' ? 'dialog' : 'button');
-        if (probe === null)
+        if (probe === null) {
+            pseudoSupportCache.set(pseudo, {
+                supported: null,
+                expiresAt: performance.now() + INCONCLUSIVE_PROBE_TTL_MS,
+            });
             return null;
+        }
         const result = intrinsicMatches(probe, pseudo);
-        if (result === null)
+        if (result === null) {
+            pseudoSupportCache.set(pseudo, {
+                supported: null,
+                expiresAt: performance.now() + INCONCLUSIVE_PROBE_TTL_MS,
+            });
             return null;
-        pseudoSupportCache.set(pseudo, true);
+        }
+        pseudoSupportCache.set(pseudo, { supported: true, expiresAt: Infinity });
         return true;
     }
     function findOpenModalDialog(doc) {
@@ -6060,9 +6122,20 @@ body *:focus, body *:focus-visible {
         // focus() can never reach. The intrinsic capture bypasses the
         // replacement; unverifiable visibility fails closed (ineligible).
         const style = intrinsicComputedStyle(el);
+        // R26-01: the declaration object is genuine, but direct property reads
+        // resolve through its prototype accessors — which shared-realm tampering
+        // can redefine AFTER bundle load. The captured getPropertyValue channel
+        // reads genuine declaration state regardless. Unverifiable reads (null)
+        // fail closed like every other axis of this gate — visibility is
+        // browser-enforced blocking state, and eligibility is provable-or-absent.
+        const visibility = style === null ? null : intrinsicStyleProperty(style, 'visibility');
+        const display = style === null ? null : intrinsicStyleProperty(style, 'display');
         if (style === null ||
-            style.visibility === 'hidden' ||
-            style.display === 'none' ||
+            visibility === null ||
+            display === null ||
+            visibility === 'hidden' ||
+            visibility === 'collapse' ||
+            display === 'none' ||
             actuallyDisabled ||
             hasAriaHiddenAncestor(el) ||
             hasInertAncestor(el)) {
@@ -8600,15 +8673,21 @@ body *:focus, body *:focus-visible {
     function isElementVisible(el) {
         if (!el)
             return false;
-        try {
-            const style = window.getComputedStyle(el);
-            if (style.display === 'none' || style.visibility === 'hidden')
+        // R26-03: intrinsic classification — this read decides menu-open state
+        // when aria-expanded is absent, and therefore whether the hover-exit and
+        // deferred outside-click fallback fire. A page-replaceable global
+        // getComputedStyle must not participate. Null (unverifiable) falls
+        // through to geometry exactly as a throw did before — the geometry axis
+        // remains an independent genuine signal.
+        const style = intrinsicComputedStyle(el);
+        if (style !== null) {
+            const display = intrinsicStyleProperty(style, 'display');
+            const visibility = intrinsicStyleProperty(style, 'visibility');
+            const opacity = intrinsicStyleProperty(style, 'opacity');
+            if (display === 'none' || visibility === 'hidden' || visibility === 'collapse')
                 return false;
-            if (typeof style.opacity === 'string' && style.opacity.length && parseFloat(style.opacity) <= 0)
+            if (opacity !== null && opacity.length > 0 && parseFloat(opacity) <= 0)
                 return false;
-        }
-        catch {
-            // Fall through to geometry checks below.
         }
         try {
             const rect = el.getBoundingClientRect();

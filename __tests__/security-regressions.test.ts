@@ -3404,4 +3404,133 @@ describe('round-25 remediations', () => {
             'negative control: the enabled button is unaffected'
         );
     });
+
+    test('R26-01: CSSStyleDeclaration prototype pollution cannot re-admit visibility decoys', () => {
+        // Post-bundle prototype redefinition: the declaration object itself is
+        // genuine, but style.visibility direct reads resolve through the
+        // polluted prototype. Post-fix classification reads the captured
+        // getPropertyValue channel, which pollution cannot reach.
+        const hiddenBtn = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { x: 10, y: 10, width: 80, height: 30 } })
+        );
+        hiddenBtn.style.visibility = 'hidden';
+        const visibleBtn = attachElement(
+            createElement({
+                tagName: 'button',
+                tabindex: '0',
+                rect: { x: 300, y: 10, width: 80, height: 30 },
+            })
+        );
+        const csdProto = (window as unknown as { CSSStyleDeclaration: typeof CSSStyleDeclaration })
+            .CSSStyleDeclaration.prototype;
+        const original = Object.getOwnPropertyDescriptor(csdProto, 'visibility');
+        Object.defineProperty(csdProto, 'visibility', {
+            get: () => 'visible', // the pollution: everything reads visible
+            configurable: true,
+        });
+        const state = createTestState([], {}, {});
+        try {
+            refreshFocusables(state);
+        } finally {
+            if (original) {
+                Object.defineProperty(csdProto, 'visibility', original);
+            } else {
+                delete (csdProto as unknown as Record<string, unknown>).visibility;
+            }
+        }
+        assert.ok(
+            !(state.focusableElements as Element[]).includes(hiddenBtn),
+            'prototype pollution must not re-admit the genuinely-hidden decoy'
+        );
+        assert.ok(
+            (state.focusableElements as Element[]).includes(visibleBtn),
+            'negative control: the visible button is unaffected'
+        );
+    });
+
+    test('R26-02: trusted-gate window captures require prototype-sourced resolution', async () => {
+        // Fail-direction invariant — source-level: the DPR and viewport
+        // resolvers must reject own-sourced captures (pre-bundle-poisonable
+        // in Chromium-layout engines) for the trusted-click gate.
+        const { readFileSync } = await import('node:fs');
+        const src = readFileSync(new URL('../utils/intrinsic.ts', import.meta.url), 'utf8');
+        const dprFn = src.indexOf('intrinsicDevicePixelRatio');
+        const vpFn = src.indexOf('intrinsicViewportSize');
+        assert.ok(dprFn > 0 && vpFn > 0, 'control: resolvers exist');
+        const dprBody = src.slice(dprFn, dprFn + 1200);
+        const vpBody = src.slice(vpFn, vpFn + 1200);
+        assert.ok(
+            dprBody.includes('prototypeSourced'),
+            'DPR resolver must consult capture provenance — own-sourced captures are unverifiable for the trusted gate'
+        );
+        assert.ok(
+            vpBody.includes('prototypeSourced'),
+            'viewport resolver must consult capture provenance — own-sourced captures are unverifiable for the trusted gate'
+        );
+    });
+
+    test('R26-03: replaced getComputedStyle cannot fake submenu visibility for menu state', async () => {
+        const { isMenuToggleElement } = await import('../navigation/menu_toggle');
+        // Genuinely hidden submenu (display:none) with valid geometry — the
+        // lie claims everything is visible. Pre-fix the own global decided
+        // visibility; post-fix the intrinsic channel reads genuine state.
+        const submenu = attachElement(
+            createElement({ tagName: 'ul', rect: { x: 0, y: 0, width: 120, height: 80 } })
+        );
+        submenu.style.display = 'none';
+        const toggle = attachElement(
+            createElement({ tagName: 'div', rect: { x: 0, y: 100, width: 100, height: 40 } })
+        );
+        toggle.setAttribute('aria-haspopup', 'true');
+        toggle.setAttribute('aria-controls', 'submenu-x');
+        submenu.id = 'submenu-x';
+        assert.ok(isMenuToggleElement(toggle), 'control: toggle classifies as a menu toggle');
+        const originalGcs = window.getComputedStyle;
+        Object.defineProperty(window, 'getComputedStyle', {
+            value: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+            configurable: true,
+        });
+        try {
+            const mod = await import('../navigation/menu_toggle');
+            // detectMenuToggleState is module-internal; exercise it through
+            // tryCloseOpenMenuToggle — a genuinely-closed menu (hidden
+            // submenu) must NOT take the open-menu close path.
+            const state = createTestState([toggle]);
+            const event = createKeyboardEvent({ key: 'Enter' });
+            setRootAttr('data-spatnav-handler-id', '1');
+            const result = mod.tryCloseOpenMenuToggle({
+                actionElement: toggle,
+                state,
+                event,
+                handlerId: 1,
+            });
+            assert.equal(
+                result,
+                false,
+                'a genuinely-hidden submenu must not classify the menu as open despite the visible-always lie'
+            );
+        } finally {
+            Object.defineProperty(window, 'getComputedStyle', {
+                value: originalGcs,
+                configurable: true,
+            });
+        }
+    });
+
+    test('R26-04: inconclusive pseudo probes cache with a TTL, not per-candidate', async () => {
+        // Cost invariant — source-level: inconclusive probes must be bounded
+        // by the TTL cache so probe cost cannot amplify per candidate.
+        const { readFileSync } = await import('node:fs');
+        const src = readFileSync(new URL('../utils/dom.ts', import.meta.url), 'utf8');
+        assert.ok(
+            src.includes('INCONCLUSIVE_PROBE_TTL_MS'),
+            'inconclusive probes must cache with a TTL — never-caching re-probes per candidate'
+        );
+        const probeIdx = src.indexOf('function probePseudoSupport');
+        const body = src.slice(probeIdx, probeIdx + 1800);
+        assert.ok(
+            body.includes('expiresAt'),
+            'probe cache entries must carry expiry — positive proofs permanent, inconclusive TTL-bounded'
+        );
+    });
 });
