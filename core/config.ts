@@ -627,7 +627,9 @@ function boundedConfigValue(value: unknown, depth: number, seen: Set<unknown>): 
         return copy;
     }
 
-    if (typeof value !== 'object' || value === null) return CONFIG_UNSUPPORTED;
+    // null cannot reach here — it returns at the primitive guard above —
+    // so the null disjunct CodeQL flagged as inconvertible is gone.
+    if (typeof value !== 'object') return CONFIG_UNSUPPORTED;
     const keys = Object.keys(value as Record<string, unknown>);
     if (keys.length > MAX_CONFIG_KEYS) return CONFIG_UNSUPPORTED;
     seen.add(value);
