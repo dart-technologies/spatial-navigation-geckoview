@@ -5222,63 +5222,22 @@ body *:focus, body *:focus-visible {
     /** Maximum focus-group containers instantiated per refresh. Bounds FocusGroup allocation and hierarchy sorting on hostile pages. */
     const MAX_FOCUS_GROUP_CONTAINERS = 512;
     /**
-     * Resolves focus-group membership during a depth-aware pre-order scan.
-     *
-     * Finding each focusable element's group by walking UP the ancestor chain is
-     * O(focusables × depth) per refresh and needs a depth cap that fails open:
-     * members deeper than the cap silently become ungrouped, dropping
-     * boundary/enter semantics exactly where containment matters. A pre-order scan
-     * already visits ancestors before descendants, so membership is instead
-     * resolved exactly at scan time by tracking which containers are open at each
-     * depth — O(1) amortized per element, correct at ANY nesting depth, and
-     * cheaper than even one walk-up in the common case.
-     *
-     * One tracker instance per walk (light tree or shadow root); instances share
-     * the membership map across the whole scan. The container open at a shadow
-     * host is inherited into the shadow walk as a never-closed seed entry,
-     * matching the composed-tree semantics of getShadowAwareParent.
+     * Focus-group container discovery during the scan. Membership resolution
+     * itself happens per-candidate over slot-aware flat-tree ancestry (see
+     * createGroupMembershipResolver) — scan-time depth tracking resolved DOM-tree
+     * ancestry, which cannot represent slot reparenting and left slotted members
+     * recorded as ungrouped while movement-time containment treated them as
+     * members. Discovery remains scan-time work: every scanned element carrying
+     * data-focus-group is collected once, feeding group registration independent
+     * of whether the container is itself focusable.
      */
-    class GroupScanTracker {
-        constructor(inheritedContainer, membership, groupContainers) {
-            this.membership = membership;
-            this.groupContainers = groupContainers;
-            this.stack = [];
-            if (inheritedContainer) {
-                // Depth 0 is shallower than any scanned element (depths start at
-                // 1), so the pop rule never closes the inherited host container.
-                this.stack.push({ depth: 0, el: inheritedContainer });
-            }
-        }
-        /**
-         * Visit one scanned element at exact pre-order depth. Records membership
-         * for focusable candidates and returns the innermost open container for
-         * the element (itself when it carries data-focus-group), matching what an
-         * unbounded ancestor walk-up would find.
-         */
-        visit(element, depth) {
-            const stack = this.stack;
-            while (stack.length > 0) {
-                const top = stack[stack.length - 1];
-                if (!top || top.depth < depth)
-                    break;
-                stack.pop();
-            }
-            let innermost = null;
-            const top = stack[stack.length - 1];
-            if (top)
-                innermost = top.el;
-            if (element.hasAttribute('data-focus-group')) {
-                if (this.groupContainers && this.groupContainers.length < MAX_FOCUS_GROUP_CONTAINERS) {
-                    this.groupContainers.push(element);
-                }
-                stack.push({ depth, el: element });
-                innermost = element;
-            }
-            return innermost;
-        }
-        /** Record scan-time group membership for a focusable candidate. */
-        record(element, container) {
-            this.membership.set(element, container);
+    function collectGroupContainer(element, groupContainers) {
+        if (!groupContainers || groupContainers.length >= MAX_FOCUS_GROUP_CONTAINERS)
+            return;
+        // Direct attribute read matches the movement-time and incremental
+        // membership definitions exactly — one container definition everywhere.
+        if (element.hasAttribute('data-focus-group')) {
+            groupContainers.push(element);
         }
     }
     /**
@@ -5297,7 +5256,7 @@ body *:focus, body *:focus-visible {
      * @param seen - Set of already-found elements (for deduplication)
      * @returns Array of focusable elements
      */
-    function findFocusablesDeep(root, config, groupContainers = [], visited = new Set(), seen = new Set(), budget = { nodes: MAX_SCAN_NODES }, shadowDepth = 0, membership = null, inheritedContainer = null, modals = []) {
+    function findFocusablesDeep(root, config, groupContainers = [], visited = new Set(), seen = new Set(), budget = { nodes: MAX_SCAN_NODES }, shadowDepth = 0, modals = []) {
         const results = [];
         // Prevent infinite loops with circular shadow DOM references
         if (visited.has(root)) {
@@ -5313,9 +5272,6 @@ body *:focus, body *:focus-visible {
             visited.add(root);
         }
         const traverseShadow = !!(config && config.traverseShadowDom);
-        const tracker = membership && config.focusGroups?.enabled !== false
-            ? new GroupScanTracker(inheritedContainer, membership, groupContainers)
-            : null;
         // Single lazy, budget-bounded pre-order walk of this root's light tree. Per
         // element: collect it if focusable and descend into its shadow root. One
         // bounded walk (rather than querySelectorAll, which materializes the full
@@ -5324,7 +5280,7 @@ body *:focus, body *:focus-visible {
         // within this root; the recursion descends across shadow boundaries, sharing
         // the same budget.
         try {
-            walkElementsBounded(root, budget, (element, depth) => {
+            walkElementsBounded(root, budget, (element, _depth) => {
                 // Per-element exception isolation (R14-01): a hostile page can
                 // define own throwing `matches`/`hasAttribute`/`shadowRoot`/
                 // `tagName` properties on individual elements. Without isolation
@@ -5335,11 +5291,11 @@ body *:focus, body *:focus-visible {
                 try {
                     if (isModalDialog(element))
                         modals.push(element);
-                    const innermost = tracker ? tracker.visit(element, depth) : null;
+                    if (config.focusGroups?.enabled !== false)
+                        collectGroupContainer(element, groupContainers);
                     if (!seen.has(element) && element.matches(focusableSelector)) {
                         seen.add(element);
                         results.push(element);
-                        tracker?.record(element, innermost);
                     }
                     if (!traverseShadow) {
                         return;
@@ -5367,7 +5323,7 @@ body *:focus, body *:focus-visible {
                         hostShadow = null;
                     }
                     if (hostShadow && !visited.has(hostShadow)) {
-                        const shadowResults = findFocusablesDeep(hostShadow, config, groupContainers, visited, seen, budget, shadowDepth + 1, membership, innermost, modals);
+                        const shadowResults = findFocusablesDeep(hostShadow, config, groupContainers, visited, seen, budget, shadowDepth + 1, modals);
                         // Do not use `results.push(...shadowResults)`: the scan budget
                         // permits enough matches for spread arguments to hit engine
                         // argument-count limits on hostile pages. A plain loop keeps
@@ -5936,7 +5892,7 @@ body *:focus, body *:focus-visible {
      * modal <dialog> creates for background content is handled separately in
      * buildEligibleFocusableEntry through the batch-memoized `:modal` lookup.
      */
-    function hasInertAncestor(el) {
+    function hasInertAncestor(el, stopAtModal = null) {
         const MAX_INERT_ANCESTORS = 128;
         let current = el;
         for (let depth = 0; current && depth < MAX_INERT_ANCESTORS; depth++) {
@@ -5946,6 +5902,16 @@ body *:focus, body *:focus-visible {
             const inert = intrinsicHasAttr(current, 'inert');
             if (inert !== false)
                 return true;
+            // Modal-inertness escape: when a dialog is modal, the platform makes
+            // the whole document inert EXCEPT the dialog's flat-tree subtree — and
+            // that exception overrides inertness INHERITED from the dialog's own
+            // ancestors. A showModal() dialog inside an inert wrapper (directly or
+            // through a slot) still accepts browser focus, so walking above the
+            // active modal rejects controls the platform truthfully renders
+            // interactive. The modal itself is still checked above — explicit
+            // inert on the dialog element is not inherited inertness.
+            if (stopAtModal && current === stopAtModal)
+                return false;
             current = getShadowAwareParent(current);
         }
         return current !== null;
@@ -6229,6 +6195,63 @@ body *:focus, body *:focus-visible {
         }
         return false;
     }
+    /**
+     * Resolve focus-group membership over the SAME slot-aware flat-tree ancestry
+     * the movement-time containment checks use (containsShadowAware) and the
+     * incremental insertion path uses (findFocusGroupContainer). Scan-time
+     * depth-tracking resolves DOM-tree ancestry instead, which diverges for
+     * slotted members: a light-DOM button rendering inside a shadow group through
+     * a slot is a member by every movement-time measure yet recorded as ungrouped,
+     * so boundary containment silently drops exactly when the member becomes the
+     * current element.
+     *
+     * Memoization preserves the scan-time exactness economics (R3-1): candidates
+     * are processed in scan order and every intermediate ancestor is cached with
+     * its resolution, so shared chains cost O(1) amortized per element rather than
+     * O(focusables × depth). The per-walk cap matches the incremental path exactly
+     * — one ancestry definition, one container definition, one bound.
+     */
+    function createGroupMembershipResolver() {
+        const cache = new Map();
+        const MAX_CHAIN_ANCESTORS = 256; // aligned with findFocusGroupContainer
+        return function resolve(element) {
+            const existing = cache.get(element);
+            if (existing !== undefined || cache.has(element))
+                return existing ?? null;
+            const chain = [];
+            let current = element;
+            let resolved = null;
+            let depth = 0;
+            while (current && current !== document.body && depth < MAX_CHAIN_ANCESTORS) {
+                if (current !== element) {
+                    const hit = cache.get(current);
+                    if (hit !== undefined || cache.has(current)) {
+                        resolved = hit ?? null;
+                        break;
+                    }
+                }
+                if (current.hasAttribute('data-focus-group')) {
+                    // Container-focusable membership in ITSELF matches the prior
+                    // scan-tracker semantics exactly (visit() returns the element
+                    // when it carries the attribute).
+                    resolved = current;
+                    break;
+                }
+                chain.push(current);
+                current = getShadowAwareParent(current);
+                depth++;
+            }
+            // Every element passed en route shares the same nearest container —
+            // caching the intermediates is what makes repeated scans over shared
+            // ancestor chains amortized-linear rather than quadratic.
+            for (const intermediate of chain) {
+                if (!cache.has(intermediate))
+                    cache.set(intermediate, resolved);
+            }
+            cache.set(element, resolved);
+            return resolved;
+        };
+    }
     function buildEligibleFocusableEntry(el, state, modalDialog = null) {
         if (!el || typeof el.getBoundingClientRect !== 'function') {
             return null;
@@ -6301,7 +6324,7 @@ body *:focus, body *:focus-visible {
             display === 'none' ||
             actuallyDisabled ||
             hasAriaHiddenAncestor(el) ||
-            hasInertAncestor(el)) {
+            hasInertAncestor(el, modalDialog)) {
             return null;
         }
         const entry = { element: el, groupId: null };
@@ -6338,17 +6361,17 @@ body *:focus, body *:focus-visible {
             state.scrollCache = new WeakMap();
         }
         // Use Shadow DOM traversal if enabled, otherwise a lazy bounded light-DOM scan.
-        // Group membership is resolved DURING the scan via depth-aware container
-        // tracking (see GroupScanTracker): exact at any nesting depth, with none of
-        // the O(focusables × depth) cost or the fail-open depth cap of per-element
-        // ancestor walk-ups.
+        // Group membership resolves per-candidate through the memoized flat-tree
+        // resolver (see createGroupMembershipResolver) — the same ancestry
+        // definition movement-time containment uses, exact at any depth, with
+        // amortized-linear cost from chain caching.
         let nodes;
         const groupContainers = [];
         const scanModals = [];
         let scanHasDialogOrShadow = true; // deep-scan mode collects modals regardless
-        const membership = focusGroupsEnabled ? new Map() : null;
+        const membershipResolver = focusGroupsEnabled ? createGroupMembershipResolver() : null;
         if (config.traverseShadowDom) {
-            nodes = findFocusablesDeep(document, config, groupContainers, undefined, undefined, undefined, 0, membership, undefined, scanModals);
+            nodes = findFocusablesDeep(document, config, groupContainers, undefined, undefined, undefined, 0, scanModals);
             debugLog(log$c, `shadow DOM traversal found ${nodes.length} focusables`);
         }
         else {
@@ -6359,10 +6382,9 @@ body *:focus, body *:focus-visible {
             // candidates — modal discovery runs as a separate pass with its own
             // budget below.
             const collected = [];
-            const tracker = membership ? new GroupScanTracker(null, membership, groupContainers) : null;
             let sawDialog = false;
             let sawShadowHost = false;
-            walkElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el, depth) => {
+            walkElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el, _depth) => {
                 // Per-element exception isolation (R14-01): own throwing
                 // matches/hasAttribute/tagName/shadowRoot properties abort the
                 // whole light scan otherwise — this visitor has no outer catch at
@@ -6416,10 +6438,10 @@ body *:focus, body *:focus-visible {
                         if (hostShadow || !shadowVerifiable)
                             sawShadowHost = true;
                     }
-                    const innermost = tracker ? tracker.visit(el, depth) : null;
+                    if (focusGroupsEnabled)
+                        collectGroupContainer(el, groupContainers);
                     if (el.matches(focusableSelector)) {
                         collected.push(el);
-                        tracker?.record(el, innermost);
                     }
                 }
                 catch {
@@ -6451,20 +6473,18 @@ body *:focus, body *:focus-visible {
             }
             try {
                 const existing = new Set(nodes);
-                // Containers were already collected by the primary scan; this walk
-                // only resolves membership for the extra iframe matches it adds.
-                const tracker = membership ? new GroupScanTracker(null, membership, null) : null;
+                // Container DISCOVERY was completed by the primary scan; membership
+                // for these extra matches resolves per-candidate in the eligibility
+                // loop below through the same flat-tree resolver as everything else.
                 if (selectorValid) {
-                    walkElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el, depth) => {
+                    walkElementsBounded(document, { nodes: MAX_SCAN_NODES }, (el, _depth) => {
                         // Per-element isolation (R14-01) — the probe validates
                         // selector SYNTAX, not element behavior; own throwing
                         // matches/hasAttribute properties must not abort the walk.
                         try {
-                            const innermost = tracker ? tracker.visit(el, depth) : null;
                             if (el.matches(selector) && !existing.has(el)) {
                                 existing.add(el);
                                 nodes.push(el);
-                                tracker?.record(el, innermost);
                             }
                         }
                         catch {
@@ -6600,11 +6620,15 @@ body *:focus, body *:focus-visible {
             // Off-screen elements remain in the candidate list — many apps host
             // legitimate off-screen content (carousels, virtual lists). The
             // scorer applies an OFFSCREEN_PENALTY rather than excluding them.
-            // Focus Group Logic — membership was resolved exactly during the scan
-            // (any depth, no walk-up cap). Elements the scan never visited cannot
-            // appear in `nodes`, so a missing entry means ungrouped.
+            // Focus Group Logic — membership resolved over slot-aware flat-tree
+            // ancestry, the same definition movement-time containment and the
+            // incremental insertion path use. A slotted member rendering inside a
+            // shadow group is a member by every measure; the DOM-depth tracker
+            // semantic it replaces could not represent slot reparenting. The
+            // memoized resolver keeps the amortized-linear scan cost the tracker
+            // was introduced for.
             try {
-                const groupContainer = membership ? (membership.get(el) ?? null) : null;
+                const groupContainer = membershipResolver ? membershipResolver(el) : null;
                 if (groupContainer) {
                     discoverFocusGroup(groupContainer)?.addMember(entry);
                 }

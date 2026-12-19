@@ -19,6 +19,19 @@ async function focusedDataId(page: Page): Promise<string | null> {
     });
 }
 
+async function focusedDataIdDeep(page: Page): Promise<string | null> {
+    // document.activeElement stops at shadow hosts — descend through open
+    // shadow roots to the genuinely focused element for shadow-internal
+    // controls. Light-DOM results are identical to focusedDataId.
+    return page.evaluate(() => {
+        let active = document.activeElement as HTMLElement | null;
+        while (active?.shadowRoot?.activeElement) {
+            active = active.shadowRoot.activeElement as HTMLElement;
+        }
+        return active?.dataset.id ?? null;
+    });
+}
+
 async function pressAndSettle(page: Page, key: string): Promise<void> {
     await page.keyboard.press(key);
     // Must exceed the RAPID_REPEAT_THRESHOLD_MS (50ms) guard in handlers.ts,
@@ -251,5 +264,51 @@ test.describe('Behavior: slotted shadow modal', () => {
         // modal is open — the fix must not fail the confinement open.
         await pressAndSettle(page, 'ArrowDown');
         expect(await focusedDataId(page)).not.toBe('modal-bg');
+    });
+});
+
+// ---------------------------------------------------------------------------
+// Devin-review regressions: inert-slotted modal + slotted focus-group containment
+// ---------------------------------------------------------------------------
+
+test.describe('Behavior: inert-slotted modal and slotted focus group', () => {
+    test.beforeEach(async ({ page }) => {
+        await page.goto('/behavior.html');
+        await page.waitForFunction(() => !!(window as { spatialNavState?: object }).spatialNavState);
+    });
+
+    test('slotted dialog inside an inert wrapper stays navigable after showModal()', async ({ page }) => {
+        await page.locator('[data-id="inert-modal-opener"]').click();
+        await page.waitForFunction(() => {
+            const d = document.querySelector('[data-id="inert-dialog"]') as HTMLDialogElement | null;
+            return d?.open === true;
+        });
+        // Platform sanity: Chromium can focus the slotted dialog's buttons —
+        // showModal() escapes inherited inertness.
+        await page.locator('[data-id="inert-slotted-ok"]').focus();
+        expect(await focusedDataId(page)).toBe('inert-slotted-ok');
+        await page.waitForFunction(() => {
+            const st = (window as { spatialNavState?: { focusableElements?: Element[] } }).spatialNavState;
+            const btn = document.querySelector('[data-id="inert-slotted-cancel"]');
+            return !!btn && !!st?.focusableElements?.includes(btn);
+        });
+        await pressAndSettle(page, 'ArrowRight');
+        expect(await focusedDataId(page)).toBe('inert-slotted-cancel');
+    });
+
+    test('containment holds when navigating onto and beyond a slotted group member', async ({ page }) => {
+        await page.waitForFunction(() => {
+            const st = (window as { spatialNavState?: { focusableElements?: Element[] } }).spatialNavState;
+            const second = document.querySelector('[data-id="sfg-second"]');
+            return !!second && !!st?.focusableElements?.includes(second);
+        });
+        // first (shadow-internal) → second (slotted member) → CONTAINED:
+        // the boundary must not drop when the slotted member becomes current.
+        await page.locator('[data-id="sfg-first"]').focus();
+        expect(await focusedDataIdDeep(page)).toBe('sfg-first');
+        await pressAndSettle(page, 'ArrowRight');
+        expect(await focusedDataIdDeep(page)).toBe('sfg-second');
+        await pressAndSettle(page, 'ArrowRight');
+        expect(await focusedDataIdDeep(page)).toBe('sfg-second');
     });
 });

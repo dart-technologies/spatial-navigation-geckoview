@@ -1293,6 +1293,162 @@ describe('modal-dialog-implicit-inert (round 7)', () => {
         );
     });
 
+    test('modal dialog escapes inherited inertness — direct and slotted nesting', () => {
+        // Platform truth: showModal() inerts the document EXCEPT the dialog's
+        // flat-tree subtree, and that exception overrides inertness inherited
+        // from the dialog's own ancestors. A modal nested in an inert wrapper —
+        // directly or rendered into one through a slot — still accepts browser
+        // focus, so the inertness walk must stop at the active modal.
+        // Case 1: direct nesting (pre-dates slotting — the escape is structural).
+        const wrapper = attachElement(
+            createElement({ tagName: 'div', rect: { x: 0, y: 0, width: 400, height: 400 } })
+        );
+        wrapper.setAttribute('inert', '');
+        const dialog = createElement({
+            tagName: 'dialog',
+            rect: { x: 0, y: 0, width: 300, height: 200 },
+        }) as HTMLElement;
+        wrapper.appendChild(dialog);
+        const directBtn = createElement({
+            tagName: 'button',
+            tabindex: '0',
+            rect: { x: 10, y: 10, width: 80, height: 30 },
+        });
+        dialog.appendChild(directBtn);
+        makeModal(dialog);
+
+        // Case 2: the dialog itself is slotted into an inert shadow wrapper.
+        const host = attachElement(
+            createElement({ tagName: 'div', rect: { x: 0, y: 410, width: 400, height: 400 } })
+        );
+        const shadow = host.attachShadow({ mode: 'open' });
+        const inertWrap = document.createElement('div');
+        inertWrap.setAttribute('inert', '');
+        const slot = document.createElement('slot');
+        inertWrap.appendChild(slot);
+        shadow.appendChild(inertWrap);
+        const slottedDialog = document.createElement('dialog');
+        host.appendChild(slottedDialog);
+        const slottedBtn = createElement({
+            tagName: 'button',
+            tabindex: '0',
+            rect: { x: 10, y: 420, width: 80, height: 30 },
+        });
+        slottedDialog.appendChild(slottedBtn);
+        makeModal(slottedDialog as unknown as HTMLElement);
+
+        // Positive control: inert on the modal ITSELF is not inherited
+        // inertness — it must still exclude.
+        const selfInertDialog = attachElement(
+            createElement({ tagName: 'dialog', rect: { x: 0, y: 820, width: 300, height: 200 } })
+        );
+        selfInertDialog.setAttribute('inert', '');
+        const selfInertBtn = createElement({
+            tagName: 'button',
+            tabindex: '0',
+            rect: { x: 10, y: 830, width: 80, height: 30 },
+        });
+        selfInertDialog.appendChild(selfInertBtn);
+        makeModal(selfInertDialog);
+
+        // Positive control: non-modal inert content stays excluded.
+        const inertBtn = createElement({
+            tagName: 'button',
+            tabindex: '0',
+            rect: { x: 200, y: 10, width: 80, height: 30 },
+        });
+        wrapper.appendChild(inertBtn);
+
+        const scanAndAssert = (
+            dialogEl: HTMLElement,
+            btn: HTMLElement,
+            expectReachable: boolean,
+            label: string
+        ) => {
+            const state = createTestState([], {}, {});
+            refreshFocusables(state);
+            if (expectReachable) {
+                assert.ok(
+                    state.focusableElements.includes(btn),
+                    `${label}: modal content escapes inherited inertness — the platform can focus it`
+                );
+            } else {
+                assert.ok(!state.focusableElements.includes(btn), `${label}: control — must stay excluded`);
+            }
+        };
+
+        // One modal at a time — multiple open modals degrade to the last one.
+        // Direct case first with only its own modal open.
+        (slottedDialog as unknown as { close?: () => void }).close?.();
+        selfInertDialog.removeAttribute('open');
+        scanAndAssert(dialog, directBtn, true, 'direct nesting');
+
+        (dialog as unknown as { close?: () => void }).close?.();
+        dialog.removeAttribute('open');
+        makeModal(slottedDialog as unknown as HTMLElement);
+        scanAndAssert(slottedDialog as unknown as HTMLElement, slottedBtn, true, 'slotted dialog');
+
+        (slottedDialog as unknown as { close?: () => void }).close?.();
+        slottedDialog.removeAttribute('open');
+        makeModal(selfInertDialog);
+        scanAndAssert(selfInertDialog, selfInertBtn, false, 'inert on the modal itself');
+    });
+
+    test('slotted members of a shadow focus group receive membership — containment coherence', () => {
+        // Movement-time containment (containsShadowAware) and the incremental
+        // insertion path measure membership over slot-aware flat-tree ancestry.
+        // The scan must use the same definition: a light-DOM button rendering
+        // inside a shadow focus group through a slot IS a member — otherwise
+        // boundary containment silently drops when it becomes current.
+        const host = attachElement(
+            createElement({ tagName: 'div', rect: { x: 0, y: 0, width: 500, height: 200 } })
+        );
+        const shadow = host.attachShadow({ mode: 'open' });
+        const group = document.createElement('div');
+        group.setAttribute('data-focus-group', 'slotted-group');
+        const firstBtn = createElement({
+            tagName: 'button',
+            tabindex: '0',
+            rect: { x: 10, y: 10, width: 80, height: 30 },
+        });
+        const slot = document.createElement('slot');
+        group.appendChild(firstBtn);
+        group.appendChild(slot);
+        shadow.appendChild(group);
+        const secondBtn = createElement({
+            tagName: 'button',
+            tabindex: '0',
+            rect: { x: 100, y: 10, width: 80, height: 30 },
+        });
+        host.appendChild(secondBtn);
+        const outsideBtn = attachElement(
+            createElement({
+                tagName: 'button',
+                tabindex: '0',
+                rect: { x: 300, y: 10, width: 80, height: 30 },
+            })
+        );
+
+        const state = createTestState([], {}, { traverseShadowDom: true });
+        refreshFocusables(state);
+        const entryOf = (el: HTMLElement) => state.focusables.find((e) => e.element === el);
+        assert.ok(entryOf(firstBtn), 'shadow-internal first button is scanned');
+        assert.equal(
+            entryOf(firstBtn)?.groupId,
+            'slotted-group',
+            'control: the shadow-internal member keeps its group'
+        );
+        assert.equal(
+            entryOf(secondBtn)?.groupId,
+            'slotted-group',
+            'the slotted button renders inside the group — it IS a member by every movement-time measure'
+        );
+        assert.ok(
+            !entryOf(outsideBtn)?.groupId,
+            'control: the genuinely-outside button has no group — membership must not over-assign'
+        );
+    });
+
     test('shadow-hosted modal dialog is discovered through the scan walk', () => {
         const host = attachElement(
             createElement({ tagName: 'div', rect: { x: 0, y: 0, width: 400, height: 400 } })
