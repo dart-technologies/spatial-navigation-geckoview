@@ -267,9 +267,9 @@ describe('spatnav-clear-suppress / spatnav-engage-overlay event handlers', () =>
                 };
             }
         ).spatialNavState;
-        const realNow = Date.now;
         let fakeNow = 1_000_000;
-        Date.now = () => fakeNow;
+        (globalThis as unknown as { __spatialTestNowHook?: () => number }).__spatialTestNowHook = () =>
+            fakeNow;
         try {
             // Force the engage path to need a refresh on every unthrottled dispatch.
             state.focusables = [];
@@ -312,7 +312,7 @@ describe('spatnav-clear-suppress / spatnav-engage-overlay event handlers', () =>
             );
             assert.ok(afterFirst >= before, 'first bridge event reached the handler');
         } finally {
-            Date.now = realNow;
+            delete (globalThis as unknown as { __spatialTestNowHook?: unknown }).__spatialTestNowHook;
         }
     });
 });

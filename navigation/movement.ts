@@ -18,6 +18,7 @@ import { dispatchNavEvent } from '../utils/events';
 import { directionByName, type Direction, type DirectionMap, type SpatialNavConfig } from '../core/config';
 import { sendFocusExit } from '../utils/bridge';
 import { clearOverlaySuppression, suppressOverlay } from '../utils/focus-helpers';
+import { intrinsicNow } from '../utils/intrinsic';
 import { createLogger, DEBUG, debugLog, infoLog, warnThrottled } from '../utils/logger';
 import { isCurrentInstall } from '../utils/installation';
 import { containsShadowAware, walkElementsBounded } from '../utils/dom-walk';
@@ -163,7 +164,7 @@ export function precomputeCandidates(state: SpatialNavState): void {
         // runtime targets shape always covers all four directions.
         state.precomputedTargets = targets as unknown as PrecomputedTargets_State;
         state.precomputedForIndex = currentIndex;
-        state.precomputedTimestamp = Date.now();
+        state.precomputedTimestamp = intrinsicNow() ?? 0;
         // Candidate computation is not a DOM scan. `dirty` remains owned by
         // refreshFocusables so a mutation cannot be hidden by an idle cache fill.
         debugLog(log, `pre-computed candidates for index ${currentIndex}`);
@@ -186,7 +187,11 @@ function getCachedOrComputeCandidate(
     const config = state.config;
     const cacheTimeout = config.precomputeCacheTimeout ?? 500;
 
-    const cacheAge = Date.now() - (state.precomputedTimestamp || 0);
+    // R28-02: cache freshness arithmetic runs on the intrinsic clock —
+    // the same domain as the writes. A null reading treats the cache as
+    // stale (recompute), never as fresh.
+    const cacheNow = intrinsicNow();
+    const cacheAge = cacheNow === null ? Infinity : cacheNow - (state.precomputedTimestamp || 0);
     const cacheValid =
         config.precomputeCandidates !== false &&
         state.precomputedForIndex === currentIndex &&
@@ -666,7 +671,8 @@ export function ensureValidFocus(state: SpatialNavState): Element | null {
     // 2. Position-based recovery using a stored geometric hint.
     // Prevents "popping to top" when virtual scroll recycles the focused element.
     const positionHint = state.lastFocusPosition;
-    const hintAgeMs = positionHint ? Date.now() - positionHint.timestamp : Infinity;
+    const hintNow = intrinsicNow();
+    const hintAgeMs = positionHint && hintNow !== null ? hintNow - positionHint.timestamp : Infinity;
 
     if (positionHint && hintAgeMs < POSITION_HINT_EXPIRY_MS && state.focusables.length > 0) {
         debugLog(log, `using position hint (${hintAgeMs}ms old)`);

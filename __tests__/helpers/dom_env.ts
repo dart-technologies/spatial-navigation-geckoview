@@ -180,6 +180,27 @@ export function setupDomEnv(options: DomEnvOptions = {}): DomEnv {
     (g as { Performance?: unknown }).Performance = (
         window.performance as unknown as { constructor?: unknown }
     ).constructor;
+    // Controllable time hook (R28 harness migration): production throttle
+    // arithmetic reads the captured intrinsic Performance.now, immune to
+    // instance-level clock patches — so tests must control time where the
+    // capture can see it. The prototype wrapper delegates to a mutable
+    // global hook when installed, genuine time otherwise — exactly the
+    // elementFromPoint/:modal bridge pattern. The capture memoizes the
+    // wrapper once; the hook preserves per-test control.
+    const perfProto = (window.performance as unknown as { constructor: { prototype: object } }).constructor
+        .prototype as {
+        now: () => number;
+        __spatialTimeHooked?: boolean;
+    };
+    if (!perfProto.__spatialTimeHooked) {
+        const originalNow = perfProto.now;
+        perfProto.now = function (this: Performance): number {
+            const hook = (globalThis as { __spatialTestNowHook?: () => number }).__spatialTestNowHook;
+            if (hook) return hook();
+            return originalNow.call(this);
+        };
+        perfProto.__spatialTimeHooked = true;
+    }
     // Platform-faithfulness bridge: real browsers expose activeElement as an
     // accessor on Document.prototype; happy-dom implements it deeper in the
     // instance chain. Copy the genuine accessor onto the prototype so the

@@ -119,7 +119,7 @@ describe('ensureValidFocus: position hint', () => {
                 top: 195,
                 left: 105,
                 elementDesc: 'button#recycled',
-                timestamp: Date.now(),
+                timestamp: performance.now(),
             },
         });
 
@@ -144,7 +144,7 @@ describe('ensureValidFocus: position hint', () => {
                 top: 200,
                 left: 100,
                 elementDesc: 'button#old',
-                timestamp: Date.now() - 3000,
+                timestamp: performance.now() - 3000,
             },
         });
 
@@ -170,7 +170,7 @@ describe('ensureValidFocus: position hint', () => {
                 top: 100,
                 left: 100,
                 elementDesc: 'button#target',
-                timestamp: Date.now(),
+                timestamp: performance.now(),
             },
         });
 
@@ -206,7 +206,7 @@ describe('ensureValidFocus: position hint', () => {
                 top: 295,
                 left: 95,
                 elementDesc: 'button#recycled',
-                timestamp: Date.now(),
+                timestamp: performance.now(),
             },
         });
 

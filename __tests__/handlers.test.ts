@@ -703,9 +703,9 @@ describe('attachHandlers', () => {
         );
         const state = createTestState([]);
         attachHandlers(state);
-        const realNow = Date.now;
         let fakeNow = 3_000_000;
-        Date.now = () => fakeNow;
+        (globalThis as unknown as { __spatialTestNowHook?: () => number }).__spatialTestNowHook = () =>
+            fakeNow;
         try {
             ineligible.dispatchEvent(new window.FocusEvent('focus'));
             const firstRefresh = state.lastRefreshTime;
@@ -728,7 +728,7 @@ describe('attachHandlers', () => {
                 'a dirty/mutated DOM permits one fresh eligibility attempt'
             );
         } finally {
-            Date.now = realNow;
+            delete (globalThis as unknown as { __spatialTestNowHook?: unknown }).__spatialTestNowHook;
         }
     });
 
@@ -755,9 +755,9 @@ describe('attachHandlers', () => {
             { precomputeCandidates: true }
         );
         attachHandlers(state);
-        const realNow = Date.now;
         let fakeNow = 2_000_000;
-        Date.now = () => fakeNow;
+        (globalThis as unknown as { __spatialTestNowHook?: () => number }).__spatialTestNowHook = () =>
+            fakeNow;
         try {
             first.dispatchEvent(new window.FocusEvent('focus'));
             await new Promise((resolve) => setTimeout(resolve, 5));
@@ -782,7 +782,7 @@ describe('attachHandlers', () => {
                 'preview recomputes after throttle interval'
             );
         } finally {
-            Date.now = realNow;
+            delete (globalThis as unknown as { __spatialTestNowHook?: unknown }).__spatialTestNowHook;
         }
     });
 

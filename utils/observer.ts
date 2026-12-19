@@ -6,7 +6,7 @@
  */
 
 import { refreshFocusables, refreshAttributes, getActiveElement, focusableSelector } from './dom';
-import { safeIsConnected } from './intrinsic';
+import { safeIsConnected, intrinsicNow } from './intrinsic';
 import { scheduleOverlayUpdate, storePositionHint } from './focus-helpers';
 import { hideOverlay } from '../core/overlay';
 import { createLogger, debugLog } from './logger';
@@ -243,19 +243,28 @@ function flushMutations(state: SpatialNavState): void {
 
     const config = state.config;
     const debounce = config.mutationDebounce ?? 100;
-    const now = Date.now();
+    // R28-04: the anti-starvation window runs on the intrinsic clock — a
+    // frozen or manipulated page clock could defeat the extension bound
+    // (starving refreshes forever) or collapse it (per-mutation scans).
+    // A null reading preserves the existing timer schedule exactly as-is:
+    // no further extension, no reset — the pending flush fires on its
+    // original timer.
+    const now = intrinsicNow();
 
     if (mutationTimer) {
         // Preserve normal trailing debounce for short bursts, but stop resetting
         // the timer after MAX_DEBOUNCE_EXTENSION_MS. This bounds refresh latency
         // even if the page mutates forever.
+        if (now === null) {
+            return;
+        }
         if (now - mutationTimerStartedAt < MAX_DEBOUNCE_EXTENSION_MS) {
             clearTimeout(mutationTimer);
         } else {
             return;
         }
     } else {
-        mutationTimerStartedAt = now;
+        mutationTimerStartedAt = now ?? 0;
     }
 
     mutationTimer = setTimeout(() => {
@@ -443,7 +452,7 @@ export function markInternalAttributeMutation(
         attrs = new Map();
         internalAttributeMutationUntil.set(element, attrs);
     }
-    attrs.set(attributeName, Date.now() + durationMs);
+    attrs.set(attributeName, (intrinsicNow() ?? 0) + durationMs);
 }
 
 function isInternalAttributeMutation(element: Element, attributeName: string | null): boolean {
@@ -452,7 +461,8 @@ function isInternalAttributeMutation(element: Element, attributeName: string | n
     if (!attrs) return false;
     const expiry = attrs.get(attributeName);
     if (expiry === undefined) return false;
-    const now = Date.now();
+    const now = intrinsicNow();
+    if (now === null) return false;
     if (now <= expiry) return true;
     attrs.delete(attributeName);
     if (attrs.size === 0) internalAttributeMutationUntil.delete(element);

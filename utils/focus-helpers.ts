@@ -13,6 +13,7 @@ import { directionByName, type DirectionMap } from '../core/config';
 import { getActiveElement, describeElement } from './dom';
 import { createLogger, DEBUG, debugLog, infoLog } from './logger';
 import { isCurrentInstall } from './installation';
+import { intrinsicNow } from './intrinsic';
 import type { SpatialNavState, FocusPositionHint } from '../core/state';
 
 const log = createLogger('Focus');
@@ -58,7 +59,12 @@ function isNavigationDrivenFocus(target: HTMLElement, state: SpatialNavState, no
  * sustain near-continuous directional scoring with no user input.
  */
 export function updatePreviewVisualsThrottled(target: HTMLElement, state: SpatialNavState): void {
-    const now = Date.now();
+    // R28-02: the expensive-preview throttle and its freshness inputs run on
+    // the intrinsic clock — page-initiated trusted focus events can arrive
+    // in a loop, and a redefined Date.now could reset the gate to per-event
+    // four-direction scoring. Null clock stays throttled (skip the preview).
+    const now = intrinsicNow();
+    if (now === null) return;
     const cacheFresh = hasFreshPreviewCache(target, state, now);
     const navigationDriven = isNavigationDrivenFocus(target, state, now);
     const lastExpensivePreview = expensivePreviewAt.get(state) || 0;
@@ -164,7 +170,7 @@ export function storePositionHint(state: SpatialNavState): void {
         top: entry.top,
         left: entry.left,
         elementDesc: describeElement(active),
-        timestamp: Date.now(),
+        timestamp: intrinsicNow() ?? 0,
     } as FocusPositionHint;
 
     if (DEBUG) {

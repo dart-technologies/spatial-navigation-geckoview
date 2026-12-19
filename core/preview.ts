@@ -9,6 +9,7 @@ import type { SpatialNavState } from './state';
 import type { Direction, DirectionMap } from './config';
 import type { NavigationCandidate, ScoringOptions } from './scoring';
 import { calculateVisualRect } from './geometry';
+import { intrinsicNow } from '../utils/intrinsic';
 
 const previewDirectionKeys = ['up', 'down', 'left', 'right'] as const;
 
@@ -341,7 +342,8 @@ export function updatePreviewTargets(
     // and then scored it again for the actual move.
     const usePrecomputeCache = state.config.precomputeCandidates !== false;
     const cacheTimeout = state.config.precomputeCacheTimeout ?? 500;
-    const cacheAge = Date.now() - (state.precomputedTimestamp || 0);
+    const cacheNow = intrinsicNow();
+    const cacheAge = cacheNow === null ? Infinity : cacheNow - (state.precomputedTimestamp || 0);
     const cacheValid =
         usePrecomputeCache &&
         state.precomputedForIndex === currentIndex &&
@@ -385,7 +387,7 @@ export function updatePreviewTargets(
     if (usePrecomputeCache && !cacheValid) {
         state.precomputedTargets = { ...rawCandidates };
         state.precomputedForIndex = currentIndex;
-        state.precomputedTimestamp = Date.now();
+        state.precomputedTimestamp = intrinsicNow() ?? 0;
         // Do not clear `state.dirty` here: recomputing a cache from the current
         // (possibly stale) focusable list does not constitute a fresh DOM scan.
         // Only refreshFocusables may consume the scan-dirty signal.

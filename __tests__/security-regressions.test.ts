@@ -138,9 +138,9 @@ describe('focus-cycle-full-rescan-amplification', () => {
         const state = createTestState([]);
         attachHandlers(state);
 
-        const realNow = Date.now;
         let fakeTime = 100_000;
-        Date.now = () => fakeTime;
+        (globalThis as unknown as { __spatialTestNowHook?: () => number }).__spatialTestNowHook = () =>
+            fakeTime;
         try {
             const scanCounts: number[] = [];
             let scans = 0;
@@ -179,7 +179,7 @@ describe('focus-cycle-full-rescan-amplification', () => {
             el.focus();
             assert.notEqual(state.focusables, before, 'dirty flag re-arms focus recovery');
         } finally {
-            Date.now = realNow;
+            delete (globalThis as unknown as { __spatialTestNowHook?: unknown }).__spatialTestNowHook;
         }
     });
 
@@ -187,9 +187,9 @@ describe('focus-cycle-full-rescan-amplification', () => {
         const state = createTestState([]);
         attachHandlers(state);
 
-        const realNow = Date.now;
         let fakeTime = 100_000;
-        Date.now = () => fakeTime;
+        (globalThis as unknown as { __spatialTestNowHook?: () => number }).__spatialTestNowHook = () =>
+            fakeTime;
         try {
             const btn = attachElement(
                 createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
@@ -201,7 +201,7 @@ describe('focus-cycle-full-rescan-amplification', () => {
                 'a scannable focus target is picked up by recovery'
             );
         } finally {
-            Date.now = realNow;
+            delete (globalThis as unknown as { __spatialTestNowHook?: unknown }).__spatialTestNowHook;
         }
     });
 });
@@ -3573,6 +3573,62 @@ describe('round-25 remediations', () => {
         assert.ok(
             src.includes('does NOT defeat pre-bundle prototype REDEFINITION'),
             'the provenance model must document its exact boundary — instance shadowing only'
+        );
+    });
+
+    test('R28: page-redefinable clocks cannot reset security throttles', async () => {
+        // The round-28 migration in one discriminating scenario: the focus-
+        // recovery throttle must enforce its interval on the intrinsic clock
+        // even when the page-controlled Date.now jumps backwards arbitrarily.
+        // Drive the intrinsic clock through the harness hook while attacking
+        // the wall clock — pre-migration the backward jump reset the gate.
+        const ineligible = attachElement(createElement({ tagName: 'button', rect: { width: 0, height: 0 } }));
+        const second = attachElement(createElement({ tagName: 'button', rect: { width: 0, height: 0 } }));
+        const state = createTestState([]);
+        attachHandlers(state);
+        let fakeNow = 1_000;
+        (globalThis as unknown as { __spatialTestNowHook?: () => number }).__spatialTestNowHook = () =>
+            fakeNow;
+        const realDateNow = Date.now;
+        // The attack: the wall clock jumps a minute forward per read — every
+        // wall-clock interval dwarfs the throttle, so pre-migration the gate
+        // never engaged and each focus event paid a full recovery scan.
+        Date.now = () => 1_700_000_000_000 + Math.random() * 60_000 + 60_000;
+        try {
+            ineligible.dispatchEvent(new window.FocusEvent('focus'));
+            const firstRefresh = state.lastRefreshTime;
+            assert.ok(firstRefresh > 0, 'control: first unknown focus attempts one recovery scan');
+            // Advance the intrinsic clock only 50ms — inside the 150ms
+            // throttle — while the wall clock insists minutes have passed.
+            fakeNow += 50;
+            second.dispatchEvent(new window.FocusEvent('focus'));
+            assert.equal(
+                state.lastRefreshTime,
+                firstRefresh,
+                'the throttle must hold on the intrinsic clock — the frozen wall clock is inert'
+            );
+            // Positive control: advancing the intrinsic clock past the interval
+            // permits the next recovery scan.
+            fakeNow += 200;
+            second.dispatchEvent(new window.FocusEvent('focus'));
+            assert.ok(
+                state.lastRefreshTime > firstRefresh,
+                'negative control: genuine elapsed time still permits recovery'
+            );
+        } finally {
+            Date.now = realDateNow;
+            delete (globalThis as unknown as { __spatialTestNowHook?: unknown }).__spatialTestNowHook;
+        }
+    });
+
+    test('R28-05: intrinsicNow returns null rather than any direct-clock fallback', async () => {
+        const { readFileSync } = await import('node:fs');
+        const src = readFileSync(new URL('../utils/intrinsic.ts', import.meta.url), 'utf8');
+        const fnIdx = src.indexOf('export function intrinsicNow');
+        const body = src.slice(fnIdx, fnIdx + 1400);
+        assert.ok(
+            !/performance\.now\(\)/.test(body.replace(/fn\.call\(performance\)/, '')),
+            'no direct performance.now() fallback may remain in intrinsicNow — uncaptured means null'
         );
     });
 });

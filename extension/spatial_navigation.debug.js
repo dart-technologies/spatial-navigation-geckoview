@@ -1250,7 +1250,14 @@ var SpatialNavigation = (function (exports) {
     const moduleLoadInnerWidthCapture = captureWindowAccessor('innerWidth');
     const moduleLoadInnerHeightCapture = captureWindowAccessor('innerHeight');
     const moduleLoadGcsCapture = captureWindowMethod('getComputedStyle');
-    const moduleLoadPerformanceNow = typeof Performance !== 'undefined'
+    // Capture is keyed on the window instance existing: in browsers
+    // window.performance.constructor IS the realm's Performance (same object as
+    // the global), while in Node-based test harnesses a global Performance
+    // constructor exists at module-eval time that belongs to NODE's realm, not
+    // the harness window's — capturing it would latch the wrong clock
+    // implementation permanently. The lazy resolver reads the performance
+    // instance's own constructor, correct in both environments.
+    const moduleLoadPerformanceNow = typeof window !== 'undefined' && typeof Performance !== 'undefined'
         ? captureMethodAtLoad(Performance, 'now')
         : undefined;
     const moduleLoadGetPropertyValue = typeof CSSStyleDeclaration !== 'undefined'
@@ -1823,35 +1830,44 @@ var SpatialNavigation = (function (exports) {
      */
     function intrinsicNow() {
         const fn = moduleLoadPerformanceNow ?? lazyPerformanceNowResolve();
-        if (typeof fn === 'function') {
-            try {
-                const v = fn.call(performance);
-                if (typeof v === 'number' && Number.isFinite(v) && v >= 0)
-                    return v;
-            }
-            catch {
-                // fall through to null
-            }
+        if (typeof fn !== 'function') {
+            // R28-05: no capture — return null rather than reading the direct
+            // clock. A page-installed own performance.now would otherwise
+            // recreate exactly the clock-control problem this function exists to
+            // close; security TTL callers keep cached verdicts in place on null,
+            // which is strictly safer than trusting a replaceable clock. Non-DOM
+            // embeddings that genuinely lack performance capture must shim the
+            // Performance constructor, not rely on a fallible fallback.
             return null;
         }
-        // No capture (non-DOM embeddings): the direct read is the only signal —
-        // accept finite values, reject everything else.
         try {
-            const v = performance.now();
+            const v = fn.call(performance);
             if (typeof v === 'number' && Number.isFinite(v) && v >= 0)
                 return v;
         }
         catch {
-            // fall through
+            // fall through to null
         }
         return null;
     }
     function lazyPerformanceNowResolve() {
         if (lazyPerformanceNow == null) {
-            lazyPerformanceNow =
-                typeof Performance !== 'undefined'
-                    ? (captureMethodAtLoad(Performance, 'now') ?? null)
-                    : null;
+            let captured;
+            try {
+                if (typeof performance !== 'undefined') {
+                    const ctor = performance.constructor;
+                    if (typeof ctor === 'function') {
+                        captured = captureMethodAtLoad(ctor, 'now');
+                    }
+                }
+            }
+            catch {
+                captured = undefined;
+            }
+            if (!captured && typeof window !== 'undefined' && typeof Performance !== 'undefined') {
+                captured = captureMethodAtLoad(Performance, 'now');
+            }
+            lazyPerformanceNow = captured ?? null;
         }
         return lazyPerformanceNow ?? undefined;
     }
@@ -3757,7 +3773,8 @@ body *:focus, body *:focus-visible {
         // and then scored it again for the actual move.
         const usePrecomputeCache = state.config.precomputeCandidates !== false;
         const cacheTimeout = state.config.precomputeCacheTimeout ?? 500;
-        const cacheAge = Date.now() - (state.precomputedTimestamp || 0);
+        const cacheNow = intrinsicNow();
+        const cacheAge = cacheNow === null ? Infinity : cacheNow - (state.precomputedTimestamp || 0);
         const cacheValid = usePrecomputeCache &&
             state.precomputedForIndex === currentIndex &&
             !state.dirty &&
@@ -3799,7 +3816,7 @@ body *:focus, body *:focus-visible {
         if (usePrecomputeCache && !cacheValid) {
             state.precomputedTargets = { ...rawCandidates };
             state.precomputedForIndex = currentIndex;
-            state.precomputedTimestamp = Date.now();
+            state.precomputedTimestamp = intrinsicNow() ?? 0;
             // Do not clear `state.dirty` here: recomputing a cache from the current
             // (possibly stale) focusable list does not constitute a fresh DOM scan.
             // Only refreshFocusables may consume the scan-dirty signal.
@@ -6045,11 +6062,17 @@ body *:focus, body *:focus-visible {
         // re-cache (R20-07).
         const connectedButInvalid = intrinsic === true || probeThrew;
         if (connectedButInvalid) {
+            // R28-03: the throttle clock is the intrinsic time source — a page-
+            // redefined Date.now could otherwise force per-flush composed-tree
+            // re-walks or freeze the throttle shut. On an unverifiable clock the
+            // cached verdict stands and no re-walk happens, matching the
+            // probe-TTL fail-bounded policy (R27-02).
+            const now = intrinsicNow();
             const lastReeval = modalReevalAt.get(state) || 0;
-            if (Date.now() - lastReeval < MODAL_REEVAL_MIN_INTERVAL_MS) {
+            if (now === null || now - lastReeval < MODAL_REEVAL_MIN_INTERVAL_MS) {
                 return cached;
             }
-            modalReevalAt.set(state, Date.now());
+            modalReevalAt.set(state, now);
         }
         // intrinsic === false (genuine detachment) and non-throwing invalid probes
         // both land here without throttling — exactly the pre-existing amortized
@@ -6852,7 +6875,13 @@ body *:focus, body *:focus-visible {
      * sustain near-continuous directional scoring with no user input.
      */
     function updatePreviewVisualsThrottled(target, state) {
-        const now = Date.now();
+        // R28-02: the expensive-preview throttle and its freshness inputs run on
+        // the intrinsic clock — page-initiated trusted focus events can arrive
+        // in a loop, and a redefined Date.now could reset the gate to per-event
+        // four-direction scoring. Null clock stays throttled (skip the preview).
+        const now = intrinsicNow();
+        if (now === null)
+            return;
         const cacheFresh = hasFreshPreviewCache(target, state, now);
         const navigationDriven = isNavigationDrivenFocus(target, state, now);
         const lastExpensivePreview = expensivePreviewAt.get(state) || 0;
@@ -6952,7 +6981,7 @@ body *:focus, body *:focus-visible {
             top: entry.top,
             left: entry.left,
             elementDesc: describeElement(active),
-            timestamp: Date.now(),
+            timestamp: intrinsicNow() ?? 0,
         };
         {
             debugLog(log$b, `Stored position hint: ${state.lastFocusPosition.elementDesc} at (${entry.centerX.toFixed(0)}, ${entry.centerY.toFixed(0)})`);
@@ -7430,11 +7459,20 @@ body *:focus, body *:focus-visible {
             return;
         const config = state.config;
         const debounce = config.mutationDebounce ?? 100;
-        const now = Date.now();
+        // R28-04: the anti-starvation window runs on the intrinsic clock — a
+        // frozen or manipulated page clock could defeat the extension bound
+        // (starving refreshes forever) or collapse it (per-mutation scans).
+        // A null reading preserves the existing timer schedule exactly as-is:
+        // no further extension, no reset — the pending flush fires on its
+        // original timer.
+        const now = intrinsicNow();
         if (mutationTimer) {
             // Preserve normal trailing debounce for short bursts, but stop resetting
             // the timer after MAX_DEBOUNCE_EXTENSION_MS. This bounds refresh latency
             // even if the page mutates forever.
+            if (now === null) {
+                return;
+            }
             if (now - mutationTimerStartedAt < MAX_DEBOUNCE_EXTENSION_MS) {
                 clearTimeout(mutationTimer);
             }
@@ -7443,7 +7481,7 @@ body *:focus, body *:focus-visible {
             }
         }
         else {
-            mutationTimerStartedAt = now;
+            mutationTimerStartedAt = now ?? 0;
         }
         mutationTimer = setTimeout(() => {
             if (state.mutationObserver && staleObserverDisconnect(state, state.mutationObserver))
@@ -7617,7 +7655,7 @@ body *:focus, body *:focus-visible {
             attrs = new Map();
             internalAttributeMutationUntil.set(element, attrs);
         }
-        attrs.set(attributeName, Date.now() + durationMs);
+        attrs.set(attributeName, (intrinsicNow() ?? 0) + durationMs);
     }
     function isInternalAttributeMutation(element, attributeName) {
         if (!attributeName)
@@ -7628,7 +7666,9 @@ body *:focus, body *:focus-visible {
         const expiry = attrs.get(attributeName);
         if (expiry === undefined)
             return false;
-        const now = Date.now();
+        const now = intrinsicNow();
+        if (now === null)
+            return false;
         if (now <= expiry)
             return true;
         attrs.delete(attributeName);
@@ -7901,7 +7941,7 @@ body *:focus, body *:focus-visible {
             // runtime targets shape always covers all four directions.
             state.precomputedTargets = targets;
             state.precomputedForIndex = currentIndex;
-            state.precomputedTimestamp = Date.now();
+            state.precomputedTimestamp = intrinsicNow() ?? 0;
             // Candidate computation is not a DOM scan. `dirty` remains owned by
             // refreshFocusables so a mutation cannot be hidden by an idle cache fill.
             debugLog(log$8, `pre-computed candidates for index ${currentIndex}`);
@@ -7918,7 +7958,11 @@ body *:focus, body *:focus-visible {
     function getCachedOrComputeCandidate(currentIndex, direction, state) {
         const config = state.config;
         const cacheTimeout = config.precomputeCacheTimeout ?? 500;
-        const cacheAge = Date.now() - (state.precomputedTimestamp || 0);
+        // R28-02: cache freshness arithmetic runs on the intrinsic clock —
+        // the same domain as the writes. A null reading treats the cache as
+        // stale (recompute), never as fresh.
+        const cacheNow = intrinsicNow();
+        const cacheAge = cacheNow === null ? Infinity : cacheNow - (state.precomputedTimestamp || 0);
         const cacheValid = config.precomputeCandidates !== false &&
             state.precomputedForIndex === currentIndex &&
             !state.dirty &&
@@ -8309,7 +8353,8 @@ body *:focus, body *:focus-visible {
         // 2. Position-based recovery using a stored geometric hint.
         // Prevents "popping to top" when virtual scroll recycles the focused element.
         const positionHint = state.lastFocusPosition;
-        const hintAgeMs = positionHint ? Date.now() - positionHint.timestamp : Infinity;
+        const hintNow = intrinsicNow();
+        const hintAgeMs = positionHint && hintNow !== null ? hintNow - positionHint.timestamp : Infinity;
         if (positionHint && hintAgeMs < POSITION_HINT_EXPIRY_MS && state.focusables.length > 0) {
             debugLog(log$8, `using position hint (${hintAgeMs}ms old)`);
             let bestEntry = null;
@@ -8726,28 +8771,31 @@ body *:focus, body *:focus-visible {
     function isElementVisible(el) {
         if (!el)
             return false;
-        // R26-03: intrinsic classification — this read decides menu-open state
-        // when aria-expanded is absent, and therefore whether the hover-exit and
-        // deferred outside-click fallback fire. A page-replaceable global
-        // getComputedStyle must not participate. Null (unverifiable) falls
-        // through to geometry exactly as a throw did before — the geometry axis
-        // remains an independent genuine signal.
+        // R26-03/R28-06: intrinsic classification — this read decides menu-open
+        // state when aria-expanded is absent, and therefore whether the
+        // hover-exit and deferred outside-click fallback fire. A page-replaceable
+        // global getComputedStyle must not participate, and unverifiable reads
+        // fail toward not-visible rather than letting geometry alone prove a
+        // menu open.
         const style = intrinsicComputedStyle(el);
-        if (style !== null) {
-            const display = intrinsicStyleProperty(style, 'display');
-            const visibility = intrinsicStyleProperty(style, 'visibility');
-            const opacity = intrinsicStyleProperty(style, 'opacity');
-            // R27-03: unverifiable display/visibility reads (null) must not let
-            // the geometry fallback alone prove open state — a visibility:hidden
-            // submenu has a non-zero rect. Null fails toward not-visible; the
-            // geometry-only fallback remains only for the style === null case.
-            if (display === null || visibility === null)
-                return false;
-            if (display === 'none' || visibility === 'hidden' || visibility === 'collapse')
-                return false;
-            if (opacity !== null && opacity.length > 0 && parseFloat(opacity) <= 0)
-                return false;
-        }
+        // R28-06: when the whole style read is unverifiable the geometry fallback
+        // must not alone prove open state — visibility classification is the
+        // menu-open signal and geometry cannot corroborate what was never
+        // measured. This matches the eligibility posture (style null → closed).
+        if (style === null)
+            return false;
+        const display = intrinsicStyleProperty(style, 'display');
+        const visibility = intrinsicStyleProperty(style, 'visibility');
+        const opacity = intrinsicStyleProperty(style, 'opacity');
+        // R27-03: unverifiable display/visibility reads (null) must not let
+        // the geometry fallback alone prove open state — a visibility:hidden
+        // submenu has a non-zero rect. Null fails toward not-visible.
+        if (display === null || visibility === null)
+            return false;
+        if (display === 'none' || visibility === 'hidden' || visibility === 'collapse')
+            return false;
+        if (opacity !== null && opacity.length > 0 && parseFloat(opacity) <= 0)
+            return false;
         try {
             const rect = el.getBoundingClientRect();
             return rect.width > 0 && rect.height > 0;
@@ -9432,16 +9480,19 @@ body *:focus, body *:focus-visible {
         state.lastReportedModality = 'hardware-nav';
         event.stopImmediatePropagation();
         debugLog(log$6, `directional key: ${event.key}`);
-        const now = Date.now();
+        // R28-02: the keypress refresh throttle runs on the intrinsic clock —
+        // null stays throttled for the time-based path; genuine dirty state
+        // always refreshes regardless.
+        const now = intrinsicNow();
         const lastRefresh = state.lastRefreshTime || 0;
-        if (state.dirty || now - lastRefresh > REFRESH_THROTTLE_MS) {
+        if (state.dirty || (now !== null && now - lastRefresh > REFRESH_THROTTLE_MS)) {
             refreshFocusables(state);
-            state.lastRefreshTime = now;
+            state.lastRefreshTime = now ?? 0;
             state.dirty = false;
         }
         if (state.focusables.length === 0) {
             refreshFocusables(state);
-            state.lastRefreshTime = Date.now();
+            state.lastRefreshTime = intrinsicNow() ?? 0;
             if (state.focusables.length === 0) {
                 debugLog(log$6, 'no focusable elements found');
                 // Block default to keep focus from escaping to the address bar.
@@ -10248,7 +10299,10 @@ body *:focus, body *:focus-visible {
             // that recovery path: pages can programmatically focus elements in
             // a loop, and those browser-generated focus events are trusted even
             // though they are ultimately page-initiated.
-            const now = Date.now();
+            // R28-02: recovery scans triggered by page-initiated trusted
+            // focus events are throttled on the intrinsic clock — null
+            // stays throttled (no recovery scan).
+            const now = intrinsicNow();
             // Focus events are retargeted to the shadow host at this document
             // boundary. Resolve the deepest open-shadow active element so focus
             // inside shadow DOM synchronizes with the same candidate identity
@@ -10259,6 +10313,7 @@ body *:focus, body *:focus-visible {
                 (state.dirty || focusRecoveryMisses < MAX_FOCUS_RECOVERY_MISSES);
             if (targetIndex === -1 &&
                 recoveryAllowed &&
+                now !== null &&
                 now - (state.lastRefreshTime || 0) > REFRESH_THROTTLE_MS) {
                 const wasDirty = state.dirty;
                 refreshFocusables(state);
@@ -11845,8 +11900,12 @@ body *:focus, body *:focus-visible {
         document.addEventListener('spatnav-clear-suppress', () => {
             if (!isCurrentInstall(installedHandlerId))
                 return;
-            const now = Date.now();
-            if (now - lastClearSuppressBridgeAt < HOST_BRIDGE_MIN_INTERVAL_MS)
+            // R28-01: bridge rate limits run on the intrinsic clock — these gates
+            // are the only bound on page-dispatchable bridge events, and a
+            // redefined Date.now could reset them to zero-cost amplification.
+            // Null clock fails toward throttled (the event is dropped).
+            const now = intrinsicNow();
+            if (now === null || now - lastClearSuppressBridgeAt < HOST_BRIDGE_MIN_INTERVAL_MS)
                 return;
             lastClearSuppressBridgeAt = now;
             if (state.overlaySuppressed) {
@@ -11896,8 +11955,8 @@ body *:focus, body *:focus-visible {
         document.addEventListener('spatnav-engage-overlay', () => {
             if (!isCurrentInstall(installedHandlerId))
                 return;
-            const now = Date.now();
-            if (now - lastEngageOverlayBridgeAt < HOST_BRIDGE_MIN_INTERVAL_MS)
+            const now = intrinsicNow();
+            if (now === null || now - lastEngageOverlayBridgeAt < HOST_BRIDGE_MIN_INTERVAL_MS)
                 return;
             lastEngageOverlayBridgeAt = now;
             try {

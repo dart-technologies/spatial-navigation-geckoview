@@ -1045,11 +1045,17 @@ function resolveFlushModalDialog(state: SpatialNavState): Element | null {
     // re-cache (R20-07).
     const connectedButInvalid = intrinsic === true || probeThrew;
     if (connectedButInvalid) {
+        // R28-03: the throttle clock is the intrinsic time source — a page-
+        // redefined Date.now could otherwise force per-flush composed-tree
+        // re-walks or freeze the throttle shut. On an unverifiable clock the
+        // cached verdict stands and no re-walk happens, matching the
+        // probe-TTL fail-bounded policy (R27-02).
+        const now = intrinsicNow();
         const lastReeval = modalReevalAt.get(state) || 0;
-        if (Date.now() - lastReeval < MODAL_REEVAL_MIN_INTERVAL_MS) {
+        if (now === null || now - lastReeval < MODAL_REEVAL_MIN_INTERVAL_MS) {
             return cached;
         }
-        modalReevalAt.set(state, Date.now());
+        modalReevalAt.set(state, now);
     }
     // intrinsic === false (genuine detachment) and non-throwing invalid probes
     // both land here without throttling — exactly the pre-existing amortized

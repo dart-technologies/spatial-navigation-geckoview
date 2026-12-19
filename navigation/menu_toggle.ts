@@ -49,25 +49,27 @@ export function isMenuToggleElement(el: Element): boolean {
 
 function isElementVisible(el: HTMLElement | null): boolean {
     if (!el) return false;
-    // R26-03: intrinsic classification — this read decides menu-open state
-    // when aria-expanded is absent, and therefore whether the hover-exit and
-    // deferred outside-click fallback fire. A page-replaceable global
-    // getComputedStyle must not participate. Null (unverifiable) falls
-    // through to geometry exactly as a throw did before — the geometry axis
-    // remains an independent genuine signal.
+    // R26-03/R28-06: intrinsic classification — this read decides menu-open
+    // state when aria-expanded is absent, and therefore whether the
+    // hover-exit and deferred outside-click fallback fire. A page-replaceable
+    // global getComputedStyle must not participate, and unverifiable reads
+    // fail toward not-visible rather than letting geometry alone prove a
+    // menu open.
     const style = intrinsicComputedStyle(el);
-    if (style !== null) {
-        const display = intrinsicStyleProperty(style, 'display');
-        const visibility = intrinsicStyleProperty(style, 'visibility');
-        const opacity = intrinsicStyleProperty(style, 'opacity');
-        // R27-03: unverifiable display/visibility reads (null) must not let
-        // the geometry fallback alone prove open state — a visibility:hidden
-        // submenu has a non-zero rect. Null fails toward not-visible; the
-        // geometry-only fallback remains only for the style === null case.
-        if (display === null || visibility === null) return false;
-        if (display === 'none' || visibility === 'hidden' || visibility === 'collapse') return false;
-        if (opacity !== null && opacity.length > 0 && parseFloat(opacity) <= 0) return false;
-    }
+    // R28-06: when the whole style read is unverifiable the geometry fallback
+    // must not alone prove open state — visibility classification is the
+    // menu-open signal and geometry cannot corroborate what was never
+    // measured. This matches the eligibility posture (style null → closed).
+    if (style === null) return false;
+    const display = intrinsicStyleProperty(style, 'display');
+    const visibility = intrinsicStyleProperty(style, 'visibility');
+    const opacity = intrinsicStyleProperty(style, 'opacity');
+    // R27-03: unverifiable display/visibility reads (null) must not let
+    // the geometry fallback alone prove open state — a visibility:hidden
+    // submenu has a non-zero rect. Null fails toward not-visible.
+    if (display === null || visibility === null) return false;
+    if (display === 'none' || visibility === 'hidden' || visibility === 'collapse') return false;
+    if (opacity !== null && opacity.length > 0 && parseFloat(opacity) <= 0) return false;
     try {
         const rect = el.getBoundingClientRect();
         return rect.width > 0 && rect.height > 0;

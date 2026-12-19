@@ -28,6 +28,7 @@ import {
 import { getState, type SpatialNavState } from './core/state';
 import { ensureStyles, ensureOverlay, refreshOverlayConfig, showOverlay } from './core/overlay';
 import { updatePreviewVisualsThrottled } from './utils/focus-helpers';
+import { intrinsicNow } from './utils/intrinsic';
 import {
     refreshFocusables,
     getActiveElement,
@@ -593,8 +594,12 @@ export function initSpatialNavigation(): void {
     // `scheduleOverlayUpdate` is silently early-returned.
     document.addEventListener('spatnav-clear-suppress', () => {
         if (!isCurrentInstall(installedHandlerId)) return;
-        const now = Date.now();
-        if (now - lastClearSuppressBridgeAt < HOST_BRIDGE_MIN_INTERVAL_MS) return;
+        // R28-01: bridge rate limits run on the intrinsic clock — these gates
+        // are the only bound on page-dispatchable bridge events, and a
+        // redefined Date.now could reset them to zero-cost amplification.
+        // Null clock fails toward throttled (the event is dropped).
+        const now = intrinsicNow();
+        if (now === null || now - lastClearSuppressBridgeAt < HOST_BRIDGE_MIN_INTERVAL_MS) return;
         lastClearSuppressBridgeAt = now;
         if (state.overlaySuppressed) {
             // log.warn (preserved in prod) — the load-bearing transition
@@ -644,8 +649,8 @@ export function initSpatialNavigation(): void {
 
     document.addEventListener('spatnav-engage-overlay', () => {
         if (!isCurrentInstall(installedHandlerId)) return;
-        const now = Date.now();
-        if (now - lastEngageOverlayBridgeAt < HOST_BRIDGE_MIN_INTERVAL_MS) return;
+        const now = intrinsicNow();
+        if (now === null || now - lastEngageOverlayBridgeAt < HOST_BRIDGE_MIN_INTERVAL_MS) return;
         lastEngageOverlayBridgeAt = now;
         try {
             if (state.overlaySuppressed) {

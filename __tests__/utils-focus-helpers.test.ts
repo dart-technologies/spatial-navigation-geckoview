@@ -257,9 +257,11 @@ describe('updatePreviewVisualsThrottled (round 7)', () => {
         state.currentIndex = 0;
         setActiveElement(target);
 
-        const realNow = Date.now;
+        // R28 harness migration: drive the intrinsic clock through the
+        // harness time hook — own Date.now patches are inert by design.
         let fakeNow = 5_000_000;
-        Date.now = () => fakeNow;
+        (globalThis as unknown as { __spatialTestNowHook?: () => number }).__spatialTestNowHook = () =>
+            fakeNow;
         try {
             updatePreviewVisualsThrottled(target, state);
             const firstTargets = state.nextTargets;
@@ -278,7 +280,7 @@ describe('updatePreviewVisualsThrottled (round 7)', () => {
             updatePreviewVisualsThrottled(target, state);
             assert.notEqual(state.nextTargets, firstTargets, 'scoring resumes once the interval elapses');
         } finally {
-            Date.now = realNow;
+            delete (globalThis as unknown as { __spatialTestNowHook?: unknown }).__spatialTestNowHook;
         }
     });
 });

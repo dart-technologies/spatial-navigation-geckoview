@@ -44,6 +44,7 @@ import {
     intrinsicTagNameGet,
     intrinsicDevicePixelRatio,
     intrinsicViewportSize,
+    intrinsicNow,
 } from '../utils/intrinsic';
 import { walkComposedElementsBounded } from '../utils/dom-walk';
 import { isMenuToggleElement, tryCloseOpenMenuToggle } from './menu_toggle';
@@ -213,17 +214,20 @@ export function handleKeyDown(event: KeyboardEvent, state: SpatialNavState): voi
 
     debugLog(log, `directional key: ${event.key}`);
 
-    const now = Date.now();
+    // R28-02: the keypress refresh throttle runs on the intrinsic clock —
+    // null stays throttled for the time-based path; genuine dirty state
+    // always refreshes regardless.
+    const now = intrinsicNow();
     const lastRefresh = state.lastRefreshTime || 0;
-    if (state.dirty || now - lastRefresh > REFRESH_THROTTLE_MS) {
+    if (state.dirty || (now !== null && now - lastRefresh > REFRESH_THROTTLE_MS)) {
         refreshFocusables(state);
-        state.lastRefreshTime = now;
+        state.lastRefreshTime = now ?? 0;
         state.dirty = false;
     }
 
     if (state.focusables.length === 0) {
         refreshFocusables(state);
-        state.lastRefreshTime = Date.now();
+        state.lastRefreshTime = intrinsicNow() ?? 0;
 
         if (state.focusables.length === 0) {
             debugLog(log, 'no focusable elements found');
@@ -1115,7 +1119,10 @@ export function attachHandlers(state: SpatialNavState): void {
             // that recovery path: pages can programmatically focus elements in
             // a loop, and those browser-generated focus events are trusted even
             // though they are ultimately page-initiated.
-            const now = Date.now();
+            // R28-02: recovery scans triggered by page-initiated trusted
+            // focus events are throttled on the intrinsic clock — null
+            // stays throttled (no recovery scan).
+            const now = intrinsicNow();
             // Focus events are retargeted to the shadow host at this document
             // boundary. Resolve the deepest open-shadow active element so focus
             // inside shadow DOM synchronizes with the same candidate identity
@@ -1128,6 +1135,7 @@ export function attachHandlers(state: SpatialNavState): void {
             if (
                 targetIndex === -1 &&
                 recoveryAllowed &&
+                now !== null &&
                 now - (state.lastRefreshTime || 0) > REFRESH_THROTTLE_MS
             ) {
                 const wasDirty = state.dirty;

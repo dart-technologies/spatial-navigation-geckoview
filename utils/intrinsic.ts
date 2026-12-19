@@ -183,8 +183,15 @@ const moduleLoadInnerHeightCapture: WindowCapture<InnerHeightGet> | undefined =
     captureWindowAccessor<InnerHeightGet>('innerHeight');
 const moduleLoadGcsCapture: WindowCapture<GetComputedStyleFn> | undefined =
     captureWindowMethod<GetComputedStyleFn>('getComputedStyle');
+// Capture is keyed on the window instance existing: in browsers
+// window.performance.constructor IS the realm's Performance (same object as
+// the global), while in Node-based test harnesses a global Performance
+// constructor exists at module-eval time that belongs to NODE's realm, not
+// the harness window's — capturing it would latch the wrong clock
+// implementation permanently. The lazy resolver reads the performance
+// instance's own constructor, correct in both environments.
 const moduleLoadPerformanceNow: PerformanceNowFn | undefined =
-    typeof Performance !== 'undefined'
+    typeof window !== 'undefined' && typeof Performance !== 'undefined'
         ? captureMethodAtLoad<PerformanceNowFn>(Performance, 'now')
         : undefined;
 const moduleLoadGetPropertyValue: GetPropertyValueFn | undefined =
@@ -752,31 +759,41 @@ let lazyPerformanceNow: PerformanceNowFn | null | undefined = null;
  */
 export function intrinsicNow(): number | null {
     const fn = moduleLoadPerformanceNow ?? lazyPerformanceNowResolve();
-    if (typeof fn === 'function') {
-        try {
-            const v = fn.call(performance);
-            if (typeof v === 'number' && Number.isFinite(v) && v >= 0) return v;
-        } catch {
-            // fall through to null
-        }
+    if (typeof fn !== 'function') {
+        // R28-05: no capture — return null rather than reading the direct
+        // clock. A page-installed own performance.now would otherwise
+        // recreate exactly the clock-control problem this function exists to
+        // close; security TTL callers keep cached verdicts in place on null,
+        // which is strictly safer than trusting a replaceable clock. Non-DOM
+        // embeddings that genuinely lack performance capture must shim the
+        // Performance constructor, not rely on a fallible fallback.
         return null;
     }
-    // No capture (non-DOM embeddings): the direct read is the only signal —
-    // accept finite values, reject everything else.
     try {
-        const v = performance.now();
+        const v = fn.call(performance);
         if (typeof v === 'number' && Number.isFinite(v) && v >= 0) return v;
     } catch {
-        // fall through
+        // fall through to null
     }
     return null;
 }
 function lazyPerformanceNowResolve(): PerformanceNowFn | undefined {
     if (lazyPerformanceNow == null) {
-        lazyPerformanceNow =
-            typeof Performance !== 'undefined'
-                ? (captureMethodAtLoad<PerformanceNowFn>(Performance, 'now') ?? null)
-                : null;
+        let captured: PerformanceNowFn | undefined;
+        try {
+            if (typeof performance !== 'undefined') {
+                const ctor = (performance as { constructor?: unknown }).constructor;
+                if (typeof ctor === 'function') {
+                    captured = captureMethodAtLoad<PerformanceNowFn>(ctor as { prototype: object }, 'now');
+                }
+            }
+        } catch {
+            captured = undefined;
+        }
+        if (!captured && typeof window !== 'undefined' && typeof Performance !== 'undefined') {
+            captured = captureMethodAtLoad<PerformanceNowFn>(Performance, 'now');
+        }
+        lazyPerformanceNow = captured ?? null;
     }
     return lazyPerformanceNow ?? undefined;
 }

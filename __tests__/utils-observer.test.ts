@@ -404,20 +404,24 @@ describe('flushMutations / needsFullRefresh matrix', () => {
         const state = createTestState([], {}, { observeMutations: true, mutationDebounce: 200 });
         attachMutationObserver(state);
 
-        const realNow = Date.now;
-        const t0 = realNow();
+        // R28 harness migration: production throttle arithmetic reads the
+        // intrinsic monotonic clock, so the simulation drives time through
+        // the controllable harness hook — own Date.now patches are inert by
+        // design (that inertness IS the security property).
+        let fakeNow = 10_000;
+        (globalThis as unknown as { __spatialTestNowHook?: () => number }).__spatialTestNowHook = () =>
+            fakeNow;
         try {
-            Date.now = () => t0;
             fireMutations([{ type: 'attributes', target: victim, attributeName: 'class' }]);
             await new Promise((r) => setTimeout(r, 50));
 
             // Simulate a continuous mutation stream whose wall-clock start is now
             // beyond the maximum debounce extension. This second mutation must not
             // push the flush another full debounce interval into the future.
-            Date.now = () => t0 + 600;
+            fakeNow = 10_600;
             fireMutations([{ type: 'attributes', target: victim, attributeName: 'class' }]);
         } finally {
-            Date.now = realNow;
+            delete (globalThis as unknown as { __spatialTestNowHook?: unknown }).__spatialTestNowHook;
         }
 
         await new Promise((r) => setTimeout(r, 170));
