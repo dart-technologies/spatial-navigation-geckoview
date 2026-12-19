@@ -1210,6 +1210,59 @@ var SpatialNavigation = (function (exports) {
     const moduleLoadChildNodesGet = typeof Node !== 'undefined' ? captureAtLoad(Node, 'childNodes') : undefined;
     const moduleLoadGetAttribute = typeof Element !== 'undefined' ? captureMethodAtLoad(Element, 'getAttribute') : undefined;
     const moduleLoadHasAttribute = typeof Element !== 'undefined' ? captureMethodAtLoad(Element, 'hasAttribute') : undefined;
+    // R25-01/R25-03: window-level captures. Engine reality differs by family:
+    // spec-compliant engines (Gecko) expose devicePixelRatio/innerWidth/
+    // innerHeight as readonly accessors on Window.prototype and getComputedStyle
+    // as a prototype method — but Chromium exposes them as OWN properties of the
+    // window instance itself (verified empirically: own accessor with get+set for
+    // the scalars, own writable function for getComputedStyle). Capture therefore
+    // prefers the prototype (cross-instance correct where present) and falls back
+    // to the window instance's own descriptor. Either way the capture happens at
+    // module load — before any page tampering — so the captured getter/function
+    // is the genuine platform implementation in every real deployment.
+    const captureWindowAccessor = (key) => {
+        try {
+            if (typeof Window !== 'undefined') {
+                const protoGet = Object.getOwnPropertyDescriptor(Window.prototype, key)?.get;
+                if (typeof protoGet === 'function')
+                    return protoGet;
+            }
+            if (typeof window !== 'undefined') {
+                const ownGet = Object.getOwnPropertyDescriptor(window, key)?.get;
+                if (typeof ownGet === 'function')
+                    return ownGet;
+            }
+            return undefined;
+        }
+        catch {
+            return undefined;
+        }
+    };
+    const captureWindowMethod = (key) => {
+        try {
+            if (typeof Window !== 'undefined') {
+                const protoFn = Window.prototype[key];
+                if (typeof protoFn === 'function')
+                    return protoFn;
+            }
+            if (typeof window !== 'undefined') {
+                const ownFn = window[key];
+                if (typeof ownFn === 'function')
+                    return ownFn;
+            }
+            return undefined;
+        }
+        catch {
+            return undefined;
+        }
+    };
+    const moduleLoadDprGet = captureWindowAccessor('devicePixelRatio');
+    const moduleLoadInnerWidthGet = captureWindowAccessor('innerWidth');
+    const moduleLoadInnerHeightGet = captureWindowAccessor('innerHeight');
+    const moduleLoadGetComputedStyle = captureWindowMethod('getComputedStyle');
+    const moduleLoadCreateElement = typeof Document !== 'undefined'
+        ? captureMethodAtLoad(Document, 'createElement')
+        : undefined;
     let lazyTagNameGet = null;
     let lazyIsConnectedGet = null;
     let lazyShadowRootGet = null;
@@ -1570,6 +1623,149 @@ var SpatialNavigation = (function (exports) {
             return undefined;
         }
     }
+    // ---------------------------------------------------------------------------
+    // R25-01/R25-03: window-intrinsic resolvers.
+    // ---------------------------------------------------------------------------
+    let lazyDprGet = null;
+    /** Intrinsic Window devicePixelRatio getter — see module comment for the capture ordering. */
+    function intrinsicDprGet() {
+        if (moduleLoadDprGet)
+            return moduleLoadDprGet;
+        if (lazyDprGet == null) {
+            lazyDprGet = captureWindowAccessor('devicePixelRatio') ?? null;
+        }
+        return lazyDprGet ?? undefined;
+    }
+    /**
+     * Intrinsic devicePixelRatio read for trusted-click coordinate scaling
+     * (R25-01). Returns a finite positive number only when the genuine platform
+     * getter produces one — own overrides, throwing replacements, and missing
+     * intrinsics all yield null, and callers MUST fail closed (untrusted JS
+     * activation) rather than substitute an arbitrary scale: the proved CSS
+     * point and the physically delivered MotionEvent point diverge under any
+     * attacker-influenced scale, re-opening the cross-principal delivery bypass.
+     */
+    function intrinsicDevicePixelRatio() {
+        const get = intrinsicDprGet();
+        if (typeof get !== 'function')
+            return null;
+        try {
+            const v = get.call(window);
+            if (typeof v === 'number' && Number.isFinite(v) && v > 0 && v <= 10)
+                return v;
+            return null;
+        }
+        catch {
+            return null;
+        }
+    }
+    let lazyInnerWidthGet = null;
+    /** Intrinsic Window innerWidth getter. */
+    function intrinsicInnerWidthGet() {
+        if (moduleLoadInnerWidthGet)
+            return moduleLoadInnerWidthGet;
+        if (lazyInnerWidthGet == null) {
+            lazyInnerWidthGet = captureWindowAccessor('innerWidth') ?? null;
+        }
+        return lazyInnerWidthGet ?? undefined;
+    }
+    let lazyInnerHeightGet = null;
+    /** Intrinsic Window innerHeight getter. */
+    function intrinsicInnerHeightGet() {
+        if (moduleLoadInnerHeightGet)
+            return moduleLoadInnerHeightGet;
+        if (lazyInnerHeightGet == null) {
+            lazyInnerHeightGet = captureWindowAccessor('innerHeight') ?? null;
+        }
+        return lazyInnerHeightGet ?? undefined;
+    }
+    /**
+     * Intrinsic viewport dimensions in CSS pixels (R25-01) — null when
+     * unverifiable. Used to validate physical delivery coordinates against the
+     * genuine viewport before spending the trusted click.
+     */
+    function intrinsicViewportSize() {
+        const wGet = intrinsicInnerWidthGet();
+        const hGet = intrinsicInnerHeightGet();
+        if (typeof wGet !== 'function' || typeof hGet !== 'function')
+            return null;
+        try {
+            const width = wGet.call(window);
+            const height = hGet.call(window);
+            if (typeof width === 'number' &&
+                Number.isFinite(width) &&
+                width >= 0 &&
+                typeof height === 'number' &&
+                Number.isFinite(height) &&
+                height >= 0) {
+                return { width, height };
+            }
+            return null;
+        }
+        catch {
+            return null;
+        }
+    }
+    let lazyGetComputedStyle = null;
+    /** Intrinsic Window.getComputedStyle — see module comment for the capture ordering. */
+    function intrinsicGetComputedStyleFn() {
+        if (moduleLoadGetComputedStyle)
+            return moduleLoadGetComputedStyle;
+        if (lazyGetComputedStyle == null) {
+            lazyGetComputedStyle = captureWindowMethod('getComputedStyle') ?? null;
+        }
+        return lazyGetComputedStyle ?? undefined;
+    }
+    /**
+     * Intrinsic getComputedStyle invocation for eligibility visibility
+     * classification (R25-03). Returns the genuine declaration, or null when
+     * the intrinsic function is missing or itself throws — callers decide the
+     * fail direction (eligibility fails closed). A replaced global
+     * getComputedStyle never participates.
+     */
+    function intrinsicComputedStyle(el) {
+        const fn = intrinsicGetComputedStyleFn();
+        if (typeof fn !== 'function')
+            return null;
+        try {
+            const style = fn.call(window, el);
+            if (style === null || typeof style !== 'object')
+                return null;
+            return style;
+        }
+        catch {
+            return null;
+        }
+    }
+    let lazyCreateElement = null;
+    /**
+     * Intrinsic Document.createElement (R25-02) — probe elements for pseudo
+     * support detection must be genuine platform elements; a page-controlled
+     * createElement returning a fake receiver poisons the support cache.
+     */
+    function intrinsicCreateElement(doc, tag) {
+        const fn = moduleLoadCreateElement ?? lazyCreateElementResolve();
+        if (typeof fn !== 'function')
+            return null;
+        try {
+            const el = fn.call(doc, tag);
+            if (el === null || typeof el !== 'object')
+                return null;
+            return el;
+        }
+        catch {
+            return null;
+        }
+    }
+    function lazyCreateElementResolve() {
+        if (lazyCreateElement == null) {
+            lazyCreateElement =
+                typeof Document !== 'undefined'
+                    ? (captureMethodAtLoad(Document, 'createElement') ?? null)
+                    : null;
+        }
+        return lazyCreateElement ?? undefined;
+    }
 
     /**
      * Bounded DOM-walk primitive.
@@ -1790,9 +1986,12 @@ var SpatialNavigation = (function (exports) {
                     text += (child.nodeValue || '').slice(0, maxChars - text.length);
                     continue;
                 }
-                if (child.childNodes.length > 0) {
-                    stack.push({ node: child, nextChild: 0 });
-                }
+                // R25-04: push every non-text child unconditionally — the descent
+                // decision must not consult the child's own childNodes (a lying
+                // length of 0 would starve genuine descendant text). Empty frames
+                // cost one bounded iteration when popped, and the visited cap
+                // already bounds total work.
+                stack.push({ node: child, nextChild: 0 });
             }
             catch {
                 // treat as leaf — see above
@@ -5622,24 +5821,24 @@ body *:focus, body *:focus-visible {
         const cached = pseudoSupportCache.get(pseudo);
         if (cached !== undefined)
             return cached;
-        try {
-            const probe = doc.createElement(pseudo === ':modal' ? 'dialog' : 'button');
-            // Tri-state: boolean = the pseudo parsed and evaluated (supported);
-            // null = the read was unverifiable — for a fresh detached element the
-            // only realistic cause is the engine throwing on the unknown pseudo.
-            const result = intrinsicMatches(probe, pseudo);
-            if (result === null) {
-                pseudoSupportCache.set(pseudo, false);
-                return false;
-            }
-            pseudoSupportCache.set(pseudo, true);
-            return true;
-        }
-        catch {
-            // createElement itself unreadable — the probe is inconclusive, NOT a
-            // negative: callers must fail toward discovery, not filtering absence.
+        // R25-02: the probe element must come from the INTRINSIC createElement —
+        // a page-controlled replacement returning a fake receiver makes
+        // intrinsicMatches throw, and caching that throw as 'unsupported' poisons
+        // the cache for the engine's lifetime. Tri-state: true = the pseudo
+        // provably parses and evaluates (supported — a boolean result in either
+        // direction is proof of support); null = inconclusive (genuinely
+        // unsupported engine OR unverifiable probe). Inconclusive results are
+        // NEVER cached — only positive proof is — so a transiently unverifiable
+        // probe cannot latch wrong state, and genuinely unsupported engines
+        // simply re-probe (one bounded matches call per scan).
+        const probe = intrinsicCreateElement(doc, pseudo === ':modal' ? 'dialog' : 'button');
+        if (probe === null)
             return null;
-        }
+        const result = intrinsicMatches(probe, pseudo);
+        if (result === null)
+            return null;
+        pseudoSupportCache.set(pseudo, true);
+        return true;
     }
     function findOpenModalDialog(doc) {
         // Uniform composed-order discovery — no light fast path: a light hit that
@@ -5647,7 +5846,9 @@ body *:focus, body *:focus-visible {
         // dialog and a later shadow dialog are stacked (R8-1). Engines without
         // :modal support degrade to no filtering, exactly as before; an
         // inconclusive probe fails toward discovery (R24-04).
-        if (probePseudoSupport(doc, ':modal') === false) {
+        if (probePseudoSupport(doc, ':modal') !== true) {
+            // Inconclusive/unsupported: no incremental modal filtering — fail
+            // toward discovery semantics exactly as pre-probe versions did.
             return null;
         }
         const modals = [];
@@ -5843,17 +6044,23 @@ body *:focus, body *:focus-visible {
             actuallyDisabled = intrinsicDisabled;
         }
         else {
-            try {
-                if (!actuallyDisabled && typeof el.matches === 'function') {
-                    actuallyDisabled = el.matches(':disabled');
-                }
-            }
-            catch {
-                // Keep the IDL-property result on engines without :disabled.
-            }
+            // R25-02: an inconclusive probe is fail-closed ineligible, not a
+            // fallback to own matches — the probe receiver is intrinsically
+            // genuine in every real deployment, so inconclusive means either a
+            // genuinely ancient engine (outside the supported GeckoView target)
+            // or active tampering with platform object graphs, and neither
+            // justifies trusting page-controlled classification for a security
+            // gate. The own-IDL `disabled` property read above is retained as
+            // belt-and-suspenders only — it can ADD blocking, never remove it.
+            return null;
         }
-        const style = window.getComputedStyle(el);
-        if (!style ||
+        // R25-03: visibility/display classification is a browser-enforced
+        // eligibility signal — reading it through page-controllable
+        // window.getComputedStyle lets a replaced global admit invisible decoys
+        // focus() can never reach. The intrinsic capture bypasses the
+        // replacement; unverifiable visibility fails closed (ineligible).
+        const style = intrinsicComputedStyle(el);
+        if (style === null ||
             style.visibility === 'hidden' ||
             style.display === 'none' ||
             actuallyDisabled ||
@@ -9448,22 +9655,23 @@ body *:focus, body *:focus-visible {
             log$6.warn('native click suppressed: target point is occluded or untestable; using untrusted JS click');
         }
         let primeRevalidated = true;
-        // R22-02: devicePixelRatio is a page-controllable accessor in shared-realm
-        // deployments — reading it AFTER revalidation reopens the synchronous
-        // TOCTOU window the revalidation design exists to close (the getter can
-        // synchronously rearrange layout post-proof). Read and sanitize it before
-        // the prime sequence so nothing page-visible runs after the last proof.
-        let cachedDpr = 1.0;
-        if (canUseTrustedNativeClick) {
-            try {
-                const rawDpr = window.devicePixelRatio || 1.0;
-                cachedDpr = Number.isFinite(rawDpr) && rawDpr > 0 && rawDpr <= 10 ? rawDpr : 1.0;
-            }
-            catch {
-                cachedDpr = 1.0;
-            }
+        // R22-02/R25-01: devicePixelRatio is a page-controllable accessor in
+        // shared-realm deployments. The trusted-click proof is performed in CSS
+        // pixels but delivery multiplies by this scale — any attacker-influenced
+        // value makes the physically delivered MotionEvent diverge from the
+        // proved point, re-opening cross-principal delivery. Read the INTRINSIC
+        // platform value before the prime sequence (nothing page-visible may run
+        // after the last proof), and fail closed to untrusted JS activation when
+        // no genuine value is available — never substitute an arbitrary scale.
+        const cachedDpr = canUseTrustedNativeClick ? intrinsicDevicePixelRatio() : null;
+        if (canUseTrustedNativeClick && cachedDpr === null) {
+            log$6.warn('native click suppressed: devicePixelRatio unverifiable; using untrusted JS click');
         }
-        if (canUseTrustedNativeClick) {
+        // trustedClickReady folds DPR availability into the trusted gate — a
+        // derived const so TS's aliased-condition narrowing of runtimeApi and
+        // cachedDpr survives into the delivery block.
+        const trustedClickReady = canUseTrustedNativeClick && cachedDpr !== null;
+        if (trustedClickReady) {
             dispatchHoverPrime(clickTarget, commonOptions);
             if (typeof htmlElement.focus === 'function')
                 htmlElement.focus();
@@ -9508,7 +9716,7 @@ body *:focus, body *:focus-visible {
                 log$6.warn('native click suppressed: target moved during hover/focus prime; using untrusted JS click');
             }
         }
-        if (canUseTrustedNativeClick && primeRevalidated) {
+        if (trustedClickReady && primeRevalidated) {
             debugLog(log$6, 'requesting native MotionEvent injection');
             // Convert CSS px → physical px for Android MotionEvent. Uses the
             // pre-prime cached value (R22-02) — no page-visible reads after
@@ -9522,12 +9730,23 @@ body *:focus, body *:focus-visible {
                 final: { x: finalX, y: finalY },
             });
             try {
+                // R25-01: validate the final physical coordinates against the
+                // intrinsic viewport size in physical pixels — a proved point
+                // that lands outside the genuine viewport cannot be the proved
+                // target. Unverifiable viewport fails closed.
+                const viewport = intrinsicViewportSize();
+                const physWidth = viewport === null ? null : viewport.width * dpr;
+                const physHeight = viewport === null ? null : viewport.height * dpr;
                 if (!Number.isFinite(finalX) ||
                     !Number.isFinite(finalY) ||
                     finalX < 0 ||
                     finalY < 0 ||
                     finalX > 100000 ||
-                    finalY > 100000) {
+                    finalY > 100000 ||
+                    physWidth === null ||
+                    physHeight === null ||
+                    finalX > physWidth ||
+                    finalY > physHeight) {
                     throw new Error('native click coordinate outside safe bounds');
                 }
                 const message = {

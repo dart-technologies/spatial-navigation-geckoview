@@ -236,9 +236,12 @@ export function getBoundedTextContent(root: Node, maxChars = 256, maxNodes = 100
                 text += (child.nodeValue || '').slice(0, maxChars - text.length);
                 continue;
             }
-            if (child.childNodes.length > 0) {
-                stack.push({ node: child, nextChild: 0 });
-            }
+            // R25-04: push every non-text child unconditionally — the descent
+            // decision must not consult the child's own childNodes (a lying
+            // length of 0 would starve genuine descendant text). Empty frames
+            // cost one bounded iteration when popped, and the visited cap
+            // already bounds total work.
+            stack.push({ node: child, nextChild: 0 });
         } catch {
             // treat as leaf — see above
         }

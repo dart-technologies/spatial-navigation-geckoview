@@ -47,6 +47,13 @@ interface DomEnv {
 
 let activeWindow: Window | null = null;
 
+// Symbol-keyed backing store for the window-intrinsic bridge (R25-01): the
+// prototype accessors read ONLY this backing — never instance-own
+// properties — so test-page tampering with own devicePixelRatio/innerWidth/
+// innerHeight accessors is invisible to the intrinsic path, exactly as own
+// shadowing is invisible to production's captured prototype getters.
+const INTRINSIC_BACKING = Symbol('spatial-test-window-intrinsic-backing');
+
 /**
  * Install a fresh happy-dom Window on globalThis. Call from `beforeEach`.
  */
@@ -95,6 +102,32 @@ export function setupDomEnv(options: DomEnvOptions = {}): DomEnv {
             return originalMatches.call(this, selector);
         };
         matchesProto.__spatialModalEmulated = true;
+    }
+
+    // R25-01/R25-03 harness bridge: happy-dom exposes devicePixelRatio,
+    // innerWidth and innerHeight as instance-own value properties and never
+    // installs Window.prototype accessors — real engines expose them as
+    // readonly prototype accessors, which is where production's intrinsic
+    // capture reads. Bridge the gap with delegating prototype getters that
+    // reflect each instance's own value (falls back to a default when the
+    // own property is absent — impossible for constructor-created windows,
+    // but the descriptor read avoids any recursion either way). Per-test
+    // configuration keeps working unchanged: setup still writes the own
+    // value, and both normal reads and the intrinsic capture observe it.
+    const winProto = Window.prototype as unknown as Record<string, unknown>;
+    for (const key of ['devicePixelRatio', 'innerWidth', 'innerHeight'] as const) {
+        if (!Object.getOwnPropertyDescriptor(winProto, key)) {
+            Object.defineProperty(winProto, key, {
+                configurable: true,
+                get(this: object) {
+                    const backing = (this as Record<PropertyKey, unknown>)[INTRINSIC_BACKING] as
+                        Record<string, unknown> | undefined;
+                    const v = backing?.[key];
+                    if (typeof v === 'number') return v;
+                    return key === 'devicePixelRatio' ? 1 : 1024;
+                },
+            });
+        }
     }
 
     // Expose the standard browser globals the production code uses directly.
@@ -201,6 +234,7 @@ export function setupDomEnv(options: DomEnvOptions = {}): DomEnv {
         }
     }
     delete (globalThis as { __spatialTestElementFromPoint?: unknown }).__spatialTestElementFromPoint;
+    (g as { Window?: unknown }).Window = window.Window ?? Window;
     g.MouseEvent = window.MouseEvent as unknown as typeof MouseEvent;
     g.KeyboardEvent = window.KeyboardEvent as unknown as typeof KeyboardEvent;
     // happy-dom doesn't export PointerEvent; alias to MouseEvent which production code feature-detects.
@@ -224,6 +258,13 @@ export function setupDomEnv(options: DomEnvOptions = {}): DomEnv {
         configurable: true,
         writable: true,
     });
+    // Intrinsic backing for the prototype accessors — the ONLY source the
+    // production intrinsic capture can observe (see the bridge comment).
+    (window as unknown as Record<PropertyKey, unknown>)[INTRINSIC_BACKING] = {
+        devicePixelRatio: options.devicePixelRatio ?? 2,
+        innerWidth: options.innerWidth ?? 1920,
+        innerHeight: options.innerHeight ?? 1080,
+    };
 
     // happy-dom provides MutationObserver/IntersectionObserver — surface them as globals.
     g.MutationObserver = (

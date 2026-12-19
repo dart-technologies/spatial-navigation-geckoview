@@ -16,6 +16,8 @@ import {
     intrinsicMatches,
     intrinsicAttr,
     intrinsicHasAttr,
+    intrinsicComputedStyle,
+    intrinsicCreateElement,
 } from './intrinsic';
 import {
     FocusGroup,
@@ -908,23 +910,22 @@ const pseudoSupportCache = new Map<string, boolean>();
 function probePseudoSupport(doc: Document, pseudo: string): boolean | null {
     const cached = pseudoSupportCache.get(pseudo);
     if (cached !== undefined) return cached;
-    try {
-        const probe = doc.createElement(pseudo === ':modal' ? 'dialog' : 'button');
-        // Tri-state: boolean = the pseudo parsed and evaluated (supported);
-        // null = the read was unverifiable — for a fresh detached element the
-        // only realistic cause is the engine throwing on the unknown pseudo.
-        const result = intrinsicMatches(probe, pseudo);
-        if (result === null) {
-            pseudoSupportCache.set(pseudo, false);
-            return false;
-        }
-        pseudoSupportCache.set(pseudo, true);
-        return true;
-    } catch {
-        // createElement itself unreadable — the probe is inconclusive, NOT a
-        // negative: callers must fail toward discovery, not filtering absence.
-        return null;
-    }
+    // R25-02: the probe element must come from the INTRINSIC createElement —
+    // a page-controlled replacement returning a fake receiver makes
+    // intrinsicMatches throw, and caching that throw as 'unsupported' poisons
+    // the cache for the engine's lifetime. Tri-state: true = the pseudo
+    // provably parses and evaluates (supported — a boolean result in either
+    // direction is proof of support); null = inconclusive (genuinely
+    // unsupported engine OR unverifiable probe). Inconclusive results are
+    // NEVER cached — only positive proof is — so a transiently unverifiable
+    // probe cannot latch wrong state, and genuinely unsupported engines
+    // simply re-probe (one bounded matches call per scan).
+    const probe = intrinsicCreateElement(doc, pseudo === ':modal' ? 'dialog' : 'button');
+    if (probe === null) return null;
+    const result = intrinsicMatches(probe, pseudo);
+    if (result === null) return null;
+    pseudoSupportCache.set(pseudo, true);
+    return true;
 }
 
 export function findOpenModalDialog(doc: Document): Element | null {
@@ -933,7 +934,9 @@ export function findOpenModalDialog(doc: Document): Element | null {
     // dialog and a later shadow dialog are stacked (R8-1). Engines without
     // :modal support degrade to no filtering, exactly as before; an
     // inconclusive probe fails toward discovery (R24-04).
-    if (probePseudoSupport(doc, ':modal') === false) {
+    if (probePseudoSupport(doc, ':modal') !== true) {
+        // Inconclusive/unsupported: no incremental modal filtering — fail
+        // toward discovery semantics exactly as pre-probe versions did.
         return null;
     }
     const modals: Element[] = [];
@@ -1124,18 +1127,25 @@ function buildEligibleFocusableEntry(
         }
         actuallyDisabled = intrinsicDisabled;
     } else {
-        try {
-            if (!actuallyDisabled && typeof el.matches === 'function') {
-                actuallyDisabled = el.matches(':disabled');
-            }
-        } catch {
-            // Keep the IDL-property result on engines without :disabled.
-        }
+        // R25-02: an inconclusive probe is fail-closed ineligible, not a
+        // fallback to own matches — the probe receiver is intrinsically
+        // genuine in every real deployment, so inconclusive means either a
+        // genuinely ancient engine (outside the supported GeckoView target)
+        // or active tampering with platform object graphs, and neither
+        // justifies trusting page-controlled classification for a security
+        // gate. The own-IDL `disabled` property read above is retained as
+        // belt-and-suspenders only — it can ADD blocking, never remove it.
+        return null;
     }
 
-    const style = window.getComputedStyle(el);
+    // R25-03: visibility/display classification is a browser-enforced
+    // eligibility signal — reading it through page-controllable
+    // window.getComputedStyle lets a replaced global admit invisible decoys
+    // focus() can never reach. The intrinsic capture bypasses the
+    // replacement; unverifiable visibility fails closed (ineligible).
+    const style = intrinsicComputedStyle(el);
     if (
-        !style ||
+        style === null ||
         style.visibility === 'hidden' ||
         style.display === 'none' ||
         actuallyDisabled ||

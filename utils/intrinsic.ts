@@ -42,6 +42,11 @@ type GetRootNodeFn = (this: Node) => Node;
 type ChildNodesGet = (this: Node) => NodeListOf<ChildNode>;
 type GetAttributeFn = (this: Element, name: string) => string | null;
 type HasAttributeFn = (this: Element, name: string) => boolean;
+type DprGet = (this: Window) => number;
+type InnerWidthGet = (this: Window) => number;
+type InnerHeightGet = (this: Window) => number;
+type GetComputedStyleFn = (this: Window, el: Element, pseudo?: string | null) => CSSStyleDeclaration;
+type CreateElementFn = (this: Document, tag: string) => Element;
 
 const moduleLoadTagNameGet: TagNameGet | undefined =
     typeof Element !== 'undefined' ? captureAtLoad<TagNameGet>(Element, 'tagName') : undefined;
@@ -107,6 +112,59 @@ const moduleLoadGetAttribute: GetAttributeFn | undefined =
     typeof Element !== 'undefined' ? captureMethodAtLoad<GetAttributeFn>(Element, 'getAttribute') : undefined;
 const moduleLoadHasAttribute: HasAttributeFn | undefined =
     typeof Element !== 'undefined' ? captureMethodAtLoad<HasAttributeFn>(Element, 'hasAttribute') : undefined;
+// R25-01/R25-03: window-level captures. Engine reality differs by family:
+// spec-compliant engines (Gecko) expose devicePixelRatio/innerWidth/
+// innerHeight as readonly accessors on Window.prototype and getComputedStyle
+// as a prototype method — but Chromium exposes them as OWN properties of the
+// window instance itself (verified empirically: own accessor with get+set for
+// the scalars, own writable function for getComputedStyle). Capture therefore
+// prefers the prototype (cross-instance correct where present) and falls back
+// to the window instance's own descriptor. Either way the capture happens at
+// module load — before any page tampering — so the captured getter/function
+// is the genuine platform implementation in every real deployment.
+const captureWindowAccessor = <T>(key: string): T | undefined => {
+    try {
+        if (typeof Window !== 'undefined') {
+            const protoGet = Object.getOwnPropertyDescriptor(
+                (Window as unknown as { prototype: object }).prototype,
+                key
+            )?.get;
+            if (typeof protoGet === 'function') return protoGet as T;
+        }
+        if (typeof window !== 'undefined') {
+            const ownGet = Object.getOwnPropertyDescriptor(window, key)?.get;
+            if (typeof ownGet === 'function') return ownGet as T;
+        }
+        return undefined;
+    } catch {
+        return undefined;
+    }
+};
+const captureWindowMethod = <T>(key: string): T | undefined => {
+    try {
+        if (typeof Window !== 'undefined') {
+            const protoFn = (Window as unknown as { prototype: Record<string, unknown> }).prototype[key];
+            if (typeof protoFn === 'function') return protoFn as T;
+        }
+        if (typeof window !== 'undefined') {
+            const ownFn = (window as unknown as Record<string, unknown>)[key];
+            if (typeof ownFn === 'function') return ownFn as T;
+        }
+        return undefined;
+    } catch {
+        return undefined;
+    }
+};
+const moduleLoadDprGet: DprGet | undefined = captureWindowAccessor<DprGet>('devicePixelRatio');
+const moduleLoadInnerWidthGet: InnerWidthGet | undefined = captureWindowAccessor<InnerWidthGet>('innerWidth');
+const moduleLoadInnerHeightGet: InnerHeightGet | undefined =
+    captureWindowAccessor<InnerHeightGet>('innerHeight');
+const moduleLoadGetComputedStyle: GetComputedStyleFn | undefined =
+    captureWindowMethod<GetComputedStyleFn>('getComputedStyle');
+const moduleLoadCreateElement: CreateElementFn | undefined =
+    typeof Document !== 'undefined'
+        ? captureMethodAtLoad<CreateElementFn>(Document, 'createElement')
+        : undefined;
 
 let lazyTagNameGet: TagNameGet | null | undefined = null;
 let lazyIsConnectedGet: IsConnectedGet | null | undefined = null;
@@ -464,4 +522,142 @@ export function intrinsicHasAttr(el: Element, name: string): boolean | undefined
     } catch {
         return undefined;
     }
+}
+// ---------------------------------------------------------------------------
+// R25-01/R25-03: window-intrinsic resolvers.
+// ---------------------------------------------------------------------------
+
+let lazyDprGet: DprGet | null | undefined = null;
+/** Intrinsic Window devicePixelRatio getter — see module comment for the capture ordering. */
+export function intrinsicDprGet(): DprGet | undefined {
+    if (moduleLoadDprGet) return moduleLoadDprGet;
+    if (lazyDprGet == null) {
+        lazyDprGet = captureWindowAccessor<DprGet>('devicePixelRatio') ?? null;
+    }
+    return lazyDprGet ?? undefined;
+}
+
+/**
+ * Intrinsic devicePixelRatio read for trusted-click coordinate scaling
+ * (R25-01). Returns a finite positive number only when the genuine platform
+ * getter produces one — own overrides, throwing replacements, and missing
+ * intrinsics all yield null, and callers MUST fail closed (untrusted JS
+ * activation) rather than substitute an arbitrary scale: the proved CSS
+ * point and the physically delivered MotionEvent point diverge under any
+ * attacker-influenced scale, re-opening the cross-principal delivery bypass.
+ */
+export function intrinsicDevicePixelRatio(): number | null {
+    const get = intrinsicDprGet();
+    if (typeof get !== 'function') return null;
+    try {
+        const v = get.call(window);
+        if (typeof v === 'number' && Number.isFinite(v) && v > 0 && v <= 10) return v;
+        return null;
+    } catch {
+        return null;
+    }
+}
+
+let lazyInnerWidthGet: InnerWidthGet | null | undefined = null;
+/** Intrinsic Window innerWidth getter. */
+export function intrinsicInnerWidthGet(): InnerWidthGet | undefined {
+    if (moduleLoadInnerWidthGet) return moduleLoadInnerWidthGet;
+    if (lazyInnerWidthGet == null) {
+        lazyInnerWidthGet = captureWindowAccessor<InnerWidthGet>('innerWidth') ?? null;
+    }
+    return lazyInnerWidthGet ?? undefined;
+}
+
+let lazyInnerHeightGet: InnerHeightGet | null | undefined = null;
+/** Intrinsic Window innerHeight getter. */
+export function intrinsicInnerHeightGet(): InnerHeightGet | undefined {
+    if (moduleLoadInnerHeightGet) return moduleLoadInnerHeightGet;
+    if (lazyInnerHeightGet == null) {
+        lazyInnerHeightGet = captureWindowAccessor<InnerHeightGet>('innerHeight') ?? null;
+    }
+    return lazyInnerHeightGet ?? undefined;
+}
+
+/**
+ * Intrinsic viewport dimensions in CSS pixels (R25-01) — null when
+ * unverifiable. Used to validate physical delivery coordinates against the
+ * genuine viewport before spending the trusted click.
+ */
+export function intrinsicViewportSize(): { width: number; height: number } | null {
+    const wGet = intrinsicInnerWidthGet();
+    const hGet = intrinsicInnerHeightGet();
+    if (typeof wGet !== 'function' || typeof hGet !== 'function') return null;
+    try {
+        const width = wGet.call(window);
+        const height = hGet.call(window);
+        if (
+            typeof width === 'number' &&
+            Number.isFinite(width) &&
+            width >= 0 &&
+            typeof height === 'number' &&
+            Number.isFinite(height) &&
+            height >= 0
+        ) {
+            return { width, height };
+        }
+        return null;
+    } catch {
+        return null;
+    }
+}
+
+let lazyGetComputedStyle: GetComputedStyleFn | null | undefined = null;
+/** Intrinsic Window.getComputedStyle — see module comment for the capture ordering. */
+export function intrinsicGetComputedStyleFn(): GetComputedStyleFn | undefined {
+    if (moduleLoadGetComputedStyle) return moduleLoadGetComputedStyle;
+    if (lazyGetComputedStyle == null) {
+        lazyGetComputedStyle = captureWindowMethod<GetComputedStyleFn>('getComputedStyle') ?? null;
+    }
+    return lazyGetComputedStyle ?? undefined;
+}
+
+/**
+ * Intrinsic getComputedStyle invocation for eligibility visibility
+ * classification (R25-03). Returns the genuine declaration, or null when
+ * the intrinsic function is missing or itself throws — callers decide the
+ * fail direction (eligibility fails closed). A replaced global
+ * getComputedStyle never participates.
+ */
+export function intrinsicComputedStyle(el: Element): CSSStyleDeclaration | null {
+    const fn = intrinsicGetComputedStyleFn();
+    if (typeof fn !== 'function') return null;
+    try {
+        const style = fn.call(window, el);
+        if (style === null || typeof style !== 'object') return null;
+        return style;
+    } catch {
+        return null;
+    }
+}
+
+let lazyCreateElement: CreateElementFn | null | undefined = null;
+/**
+ * Intrinsic Document.createElement (R25-02) — probe elements for pseudo
+ * support detection must be genuine platform elements; a page-controlled
+ * createElement returning a fake receiver poisons the support cache.
+ */
+export function intrinsicCreateElement(doc: Document, tag: string): Element | null {
+    const fn = moduleLoadCreateElement ?? lazyCreateElementResolve();
+    if (typeof fn !== 'function') return null;
+    try {
+        const el = fn.call(doc, tag);
+        if (el === null || typeof el !== 'object') return null;
+        return el;
+    } catch {
+        return null;
+    }
+}
+function lazyCreateElementResolve(): CreateElementFn | undefined {
+    if (lazyCreateElement == null) {
+        lazyCreateElement =
+            typeof Document !== 'undefined'
+                ? (captureMethodAtLoad<CreateElementFn>(Document, 'createElement') ?? null)
+                : null;
+    }
+    return lazyCreateElement ?? undefined;
 }

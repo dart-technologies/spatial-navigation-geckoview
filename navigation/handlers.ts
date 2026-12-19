@@ -42,6 +42,8 @@ import {
     intrinsicNodeContains,
     intrinsicMatches,
     intrinsicTagNameGet,
+    intrinsicDevicePixelRatio,
+    intrinsicViewportSize,
 } from '../utils/intrinsic';
 import { walkComposedElementsBounded } from '../utils/dom-walk';
 import { isMenuToggleElement, tryCloseOpenMenuToggle } from './menu_toggle';
@@ -600,21 +602,23 @@ function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handl
     }
 
     let primeRevalidated = true;
-    // R22-02: devicePixelRatio is a page-controllable accessor in shared-realm
-    // deployments — reading it AFTER revalidation reopens the synchronous
-    // TOCTOU window the revalidation design exists to close (the getter can
-    // synchronously rearrange layout post-proof). Read and sanitize it before
-    // the prime sequence so nothing page-visible runs after the last proof.
-    let cachedDpr = 1.0;
-    if (canUseTrustedNativeClick) {
-        try {
-            const rawDpr = window.devicePixelRatio || 1.0;
-            cachedDpr = Number.isFinite(rawDpr) && rawDpr > 0 && rawDpr <= 10 ? rawDpr : 1.0;
-        } catch {
-            cachedDpr = 1.0;
-        }
+    // R22-02/R25-01: devicePixelRatio is a page-controllable accessor in
+    // shared-realm deployments. The trusted-click proof is performed in CSS
+    // pixels but delivery multiplies by this scale — any attacker-influenced
+    // value makes the physically delivered MotionEvent diverge from the
+    // proved point, re-opening cross-principal delivery. Read the INTRINSIC
+    // platform value before the prime sequence (nothing page-visible may run
+    // after the last proof), and fail closed to untrusted JS activation when
+    // no genuine value is available — never substitute an arbitrary scale.
+    const cachedDpr = canUseTrustedNativeClick ? intrinsicDevicePixelRatio() : null;
+    if (canUseTrustedNativeClick && cachedDpr === null) {
+        log.warn('native click suppressed: devicePixelRatio unverifiable; using untrusted JS click');
     }
-    if (canUseTrustedNativeClick) {
+    // trustedClickReady folds DPR availability into the trusted gate — a
+    // derived const so TS's aliased-condition narrowing of runtimeApi and
+    // cachedDpr survives into the delivery block.
+    const trustedClickReady = canUseTrustedNativeClick && cachedDpr !== null;
+    if (trustedClickReady) {
         dispatchHoverPrime(clickTarget, commonOptions);
         if (typeof htmlElement.focus === 'function') htmlElement.focus();
 
@@ -662,7 +666,7 @@ function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handl
         }
     }
 
-    if (canUseTrustedNativeClick && primeRevalidated) {
+    if (trustedClickReady && primeRevalidated) {
         debugLog(log, 'requesting native MotionEvent injection');
 
         // Convert CSS px → physical px for Android MotionEvent. Uses the
@@ -678,13 +682,24 @@ function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handl
         });
 
         try {
+            // R25-01: validate the final physical coordinates against the
+            // intrinsic viewport size in physical pixels — a proved point
+            // that lands outside the genuine viewport cannot be the proved
+            // target. Unverifiable viewport fails closed.
+            const viewport = intrinsicViewportSize();
+            const physWidth = viewport === null ? null : viewport.width * dpr;
+            const physHeight = viewport === null ? null : viewport.height * dpr;
             if (
                 !Number.isFinite(finalX) ||
                 !Number.isFinite(finalY) ||
                 finalX < 0 ||
                 finalY < 0 ||
                 finalX > 100_000 ||
-                finalY > 100_000
+                finalY > 100_000 ||
+                physWidth === null ||
+                physHeight === null ||
+                finalX > physWidth ||
+                finalY > physHeight
             ) {
                 throw new Error('native click coordinate outside safe bounds');
             }

@@ -2749,7 +2749,14 @@ describe('round-17 remediations', () => {
         // the cache. Reordering reopens the synchronous TOCTOU.
         const { readFileSync } = await import('node:fs');
         const src = readFileSync(new URL('../navigation/handlers.ts', import.meta.url), 'utf8');
-        const dprRead = src.indexOf('window.devicePixelRatio');
+        // R25-01 strengthened the invariant: the read is the INTRINSIC
+        // platform value, and no own window.devicePixelRatio read may exist
+        // anywhere in the file at all.
+        assert.ok(
+            !src.includes('window.devicePixelRatio'),
+            'no own window.devicePixelRatio read may remain — the intrinsic capture is the only legitimate source'
+        );
+        const dprRead = src.indexOf('intrinsicDevicePixelRatio()');
         const prime = src.indexOf('dispatchHoverPrime(clickTarget');
         const revalidation = src.indexOf('resolveComposedHit(x, y)');
         assert.ok(dprRead > 0 && prime > 0 && revalidation > 0, 'control: all landmarks exist');
@@ -3216,6 +3223,185 @@ describe('round-25 remediations', () => {
         assert.ok(
             (state.focusableElements as Element[]).includes(controlBtn),
             'negative control: the unwrapped button is unaffected'
+        );
+    });
+
+    test('R25-01: lying devicePixelRatio cannot rescale trusted-click delivery', () => {
+        // Muse's high: the proof is in CSS px but delivery scales by DPR — an
+        // attacker-controlled scale makes the physical MotionEvent diverge
+        // from the proved point. Post-fix the scale is the intrinsic platform
+        // value; the own-shadowing lie never participates.
+        const el = attachElement(
+            createElement({ tagName: 'button', rect: { x: 100, y: 200, width: 100, height: 100 } })
+        );
+        setElementFromPointHook((px: number, py: number) => {
+            if (px >= 100 && px < 200 && py >= 200 && py < 300) return el as unknown as Element;
+            return null;
+        });
+        setActiveElement(el);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const capture = installBrowserBridge();
+        // The attack: shadow devicePixelRatio with a lying own accessor.
+        Object.defineProperty(window, 'devicePixelRatio', {
+            get: () => 99,
+            configurable: true,
+        });
+        try {
+            handleKeyDown(
+                createKeyboardEvent({ key: 'Enter', timeStamp: 1 }),
+                createTestState([el], { handlerId: 1 })
+            );
+        } finally {
+            delete (window as unknown as Record<string, unknown>).devicePixelRatio;
+        }
+        const msg = capture.messages[0] as { x: number; y: number };
+        assert.ok(msg, 'control: a trusted click was still delivered');
+        // Center is (150, 250); the genuine harness DPR is 2 — NOT the lying 99.
+        assert.equal(msg.x, 300, 'physical x must use the intrinsic DPR, not the own lie');
+        assert.equal(msg.y, 500, 'physical y must use the intrinsic DPR, not the own lie');
+    });
+
+    test('R25-01b: physical coordinates are validated against the intrinsic viewport', async () => {
+        // Source-level invariant for the viewport cross-check — behavioral
+        // validation requires layout control the harness lacks, so pin the
+        // proof shape: delivery rejects when physWidth/physHeight are null
+        // (unverifiable) and compares finalX/finalY against them.
+        const { readFileSync } = await import('node:fs');
+        const src = readFileSync(new URL('../navigation/handlers.ts', import.meta.url), 'utf8');
+        assert.ok(src.includes('intrinsicViewportSize()'), 'delivery must read the intrinsic viewport');
+        assert.ok(
+            src.includes('finalX > physWidth') && src.includes('finalY > physHeight'),
+            'physical coordinates must be bounded by the intrinsic viewport in physical pixels'
+        );
+        assert.ok(
+            src.includes('physWidth === null'),
+            'unverifiable viewport must fail closed rather than deliver unvalidated coordinates'
+        );
+    });
+
+    test('R25-03: replaced window.getComputedStyle cannot admit visibility-hidden decoys', () => {
+        // A visibility:hidden button is genuinely unfocusable; replacing the
+        // global getComputedStyle with an always-visible lie must not admit it.
+        const hiddenBtn = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { x: 10, y: 10, width: 80, height: 30 } })
+        );
+        hiddenBtn.style.visibility = 'hidden';
+        const visibleBtn = attachElement(
+            createElement({
+                tagName: 'button',
+                tabindex: '0',
+                rect: { x: 300, y: 10, width: 80, height: 30 },
+            })
+        );
+        const originalGcs = window.getComputedStyle;
+        Object.defineProperty(window, 'getComputedStyle', {
+            value: () => ({ visibility: 'visible', display: 'block' }),
+            configurable: true,
+        });
+        const state = createTestState([], {}, {});
+        try {
+            refreshFocusables(state);
+        } finally {
+            Object.defineProperty(window, 'getComputedStyle', {
+                value: originalGcs,
+                configurable: true,
+            });
+        }
+        assert.ok(
+            !(state.focusableElements as Element[]).includes(hiddenBtn),
+            'intrinsic style classification must exclude the hidden decoy despite the replaced global'
+        );
+        assert.ok(
+            (state.focusableElements as Element[]).includes(visibleBtn),
+            'negative control: the visible button is unaffected'
+        );
+    });
+
+    test('R25-04: lying childNodes length cannot starve descendant text extraction', async () => {
+        const { getBoundedTextContent } = await import('../utils/dom-walk');
+        const root = createElement({ tagName: 'div' });
+        const mid = createElement({ tagName: 'span' });
+        mid.appendChild(document.createTextNode('genuine descendant text'));
+        root.appendChild(mid);
+        // The attack: the intermediate node's own childNodes lies length 0.
+        Object.defineProperty(mid, 'childNodes', {
+            get: () => ({ length: 0 }),
+            configurable: true,
+        });
+        try {
+            const text = getBoundedTextContent(root, 256, 1000);
+            assert.equal(
+                text,
+                'genuine descendant text',
+                'descent must not consult the lying own childNodes'
+            );
+        } finally {
+            delete (mid as unknown as Record<string, unknown>).childNodes;
+        }
+    });
+
+    test('R25-02: fake createElement receivers cannot poison the probe into the lying fallback', () => {
+        // Muse's exploit chain: (1) a page-controlled createElement returns a
+        // fake receiver that makes the probe's intrinsicMatches throw,
+        // latching ':disabled unsupported' in the cache; (2) with the engine
+        // probe poisoned, eligibility falls back to own matches — which the
+        // decoy overrides to lie about its genuinely-disabled state.
+        // Post-fix the probe receiver comes from the intrinsic capture, the
+        // cache never poisons, and the own matches lie never participates.
+        const disabledBtn = attachElement(
+            createElement({ tagName: 'button', rect: { x: 10, y: 10, width: 80, height: 30 } })
+        );
+        disabledBtn.setAttribute('disabled', '');
+        const enabledBtn = attachElement(
+            createElement({
+                tagName: 'button',
+                tabindex: '0',
+                rect: { x: 300, y: 10, width: 80, height: 30 },
+            })
+        );
+        // Exploit step 2: instrument the decoy's own matches — post-fix the
+        // :disabled classification is intrinsic end-to-end, so own matches
+        // must NEVER be consulted with ':disabled'. Pre-fix the poisoned
+        // probe forced the fallback, which called it. The invocation count
+        // is the non-vacuous discriminator: 0 post-fix, ≥1 pre-fix.
+        let ownDisabledConsults = 0;
+        const genuineMatches = disabledBtn.matches.bind(disabledBtn);
+        Object.defineProperty(disabledBtn, 'matches', {
+            value: (selector: string) => {
+                if (selector === ':disabled') ownDisabledConsults++;
+                return genuineMatches(selector);
+            },
+            configurable: true,
+        });
+        // Exploit step 1: createElement returns a fake probe receiver.
+        const original = document.createElement;
+        Object.defineProperty(document, 'createElement', {
+            value: () => ({ notARealElement: true }),
+            configurable: true,
+        });
+        const state = createTestState([], {}, {});
+        try {
+            refreshFocusables(state);
+        } finally {
+            Object.defineProperty(document, 'createElement', {
+                value: original,
+                configurable: true,
+                writable: true,
+            });
+            delete (disabledBtn as unknown as Record<string, unknown>).matches;
+        }
+        assert.ok(
+            !(state.focusableElements as Element[]).includes(disabledBtn),
+            'the genuinely-disabled decoy must be excluded — the probe must not poison into the lying own-matches fallback'
+        );
+        assert.equal(
+            ownDisabledConsults,
+            0,
+            'the intrinsic :disabled classification must never consult own matches — pre-fix the poisoned fallback did'
+        );
+        assert.ok(
+            (state.focusableElements as Element[]).includes(enabledBtn),
+            'negative control: the enabled button is unaffected'
         );
     });
 });
