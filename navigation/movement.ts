@@ -21,7 +21,7 @@ import { clearOverlaySuppression, suppressOverlay } from '../utils/focus-helpers
 import { intrinsicNow } from '../utils/intrinsic';
 import { createLogger, DEBUG, debugLog, infoLog, warnThrottled } from '../utils/logger';
 import { isCurrentInstall } from '../utils/installation';
-import { containsShadowAware, walkElementsBounded, closestShadowAware } from '../utils/dom-walk';
+import { containsShadowAware, walkElementsFlatBounded, closestShadowAware } from '../utils/dom-walk';
 import { markInternalAttributeMutation } from '../utils/observer';
 import type {
     SpatialNavState,
@@ -89,7 +89,14 @@ export function detectFocusTrap(element: Element, config: Partial<SpatialNavConf
                 // querySelector over the trap's whole subtree.
                 let closeButton: Element | null = null;
                 const budget = { nodes: CLOSE_BUTTON_SEARCH_BUDGET };
-                walkElementsBounded(trap, budget, (node) => {
+                // Rendered-descendant search (flat tree): the trap itself is
+                // found through slot-aware ancestry, so its visible close
+                // control may equally arrive through a slot — the DOM-tree
+                // walk would report the slot's UNRENDERED fallback content
+                // and miss the visible slotted control entirely (Devin
+                // Review round 4 — same coherence class as the trap
+                // membership proof above).
+                walkElementsFlatBounded(trap, budget, (node) => {
                     if (node.matches?.(CLOSE_BUTTON_SELECTOR)) {
                         closeButton = node;
                         return false;

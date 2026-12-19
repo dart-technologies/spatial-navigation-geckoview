@@ -4151,6 +4151,73 @@ describe('flat-tree coherence — traps, click containment, shadow focus (pre-me
         );
     });
 
+    test('trap close search finds the slotted close control, not unrendered fallback', async () => {
+        // The trap itself is found through slot-aware ancestry, but the
+        // close-button search walked DOM descendants: a shadow dialog whose
+        // visible close button arrives through a footer slot reported the
+        // slot's UNRENDERED fallback button (or nothing) as the escape
+        // control — the boundary navnotarget event pointed integrators at
+        // hidden content. The search must walk the flat tree: assigned nodes
+        // at slot positions, fallback only for unassigned slots.
+        const { detectFocusTrap } = await import('../navigation/movement');
+        const host = attachElement(
+            createElement({ tagName: 'div', rect: { x: 0, y: 0, width: 400, height: 300 } })
+        );
+        const shadow = host.attachShadow({ mode: 'open' });
+        const dialog = document.createElement('div');
+        dialog.setAttribute('role', 'dialog');
+        const slot = document.createElement('slot');
+        const fallbackClose = document.createElement('button');
+        fallbackClose.setAttribute('data-dismiss', '');
+        fallbackClose.textContent = 'fallback';
+        slot.appendChild(fallbackClose);
+        dialog.appendChild(slot);
+        shadow.appendChild(dialog);
+        const slottedClose = createElement({ tagName: 'button' });
+        slottedClose.setAttribute('data-dismiss', '');
+        host.appendChild(slottedClose);
+        const member = createElement({
+            tagName: 'button',
+            tabindex: '0',
+            rect: { x: 20, y: 20, width: 80, height: 30 },
+        });
+        host.appendChild(member);
+
+        const trap = detectFocusTrap(member as unknown as HTMLElement, { focusTrapDetection: true } as never);
+        assert.ok(trap, 'control: the slotted member is detected as trapped');
+        assert.equal(
+            trap?.closeButton,
+            slottedClose,
+            'the escape control is the RENDERED slotted close button, not the unrendered fallback'
+        );
+
+        // Unassigned slot: the fallback IS rendered and must be found.
+        const host2 = attachElement(
+            createElement({ tagName: 'div', rect: { x: 0, y: 0, width: 400, height: 300 } })
+        );
+        const shadow2 = host2.attachShadow({ mode: 'open' });
+        const dialog2 = document.createElement('div');
+        dialog2.setAttribute('role', 'dialog');
+        const slot2 = document.createElement('slot');
+        const fallback2 = document.createElement('button');
+        fallback2.setAttribute('data-dismiss', '');
+        slot2.appendChild(fallback2);
+        dialog2.appendChild(slot2);
+        shadow2.appendChild(dialog2);
+        const member2 = createElement({ tagName: 'button', tabindex: '0' });
+        dialog2.appendChild(member2);
+
+        const trap2 = detectFocusTrap(
+            member2 as unknown as HTMLElement,
+            { focusTrapDetection: true } as never
+        );
+        assert.equal(
+            trap2?.closeButton,
+            fallback2,
+            'control: fallback content renders when the slot is unassigned — it must still be found'
+        );
+    });
+
     test('unverifiable hit ancestry still fails the click containment proof closed', async () => {
         // Fail-direction pin: the proof is a security gate — an unreadable
         // ancestry chain must answer NOT-within rather than permissively

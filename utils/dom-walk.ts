@@ -11,6 +11,7 @@
 import { createLogger, warnThrottled } from './logger';
 import {
     intrinsicShadowRootGet,
+    intrinsicTagNameGet,
     intrinsicFirstElementChild,
     intrinsicNextElementSibling,
     intrinsicParentElementGet,
@@ -313,6 +314,110 @@ export function getShadowAwareParent(element: Element): Element | null {
         // Detached/mock nodes may not support getRootNode.
     }
     return null;
+}
+
+/**
+ * Flat-tree (rendered-descendant) variant of walkElementsBounded.
+ *
+ * The DOM-tree walk visits a <slot>'s fallback children — which are NOT
+ * rendered when the slot has assigned nodes — and never visits the assigned
+ * nodes, which ARE. Consumers searching for rendered content (the trap
+ * close-button search being the load-bearing one) therefore find unrendered
+ * fallback controls and miss the visible ones. This walk follows rendering
+ * structure instead: slot-assigned nodes at the slot position, fallback
+ * children only for unassigned slots, open shadow subtrees instead of the
+ * host's light children (light children render only through slots and are
+ * reached there). Same shared budget, same stop-on-false visitor contract.
+ * Shadow access uses the intrinsic capture where present — a lying own
+ * shadowRoot accessor ends that branch of the walk rather than steering it,
+ * consistent with the containment consumers' fail direction.
+ */
+export function walkElementsFlatBounded(
+    root: ParentNode,
+    budget: { nodes: number },
+    visit: (el: Element, depth: number) => unknown
+): void {
+    const ownChildrenOf = (node: ParentNode): Element[] => {
+        const kids: Element[] = [];
+        for (let child = safeFirstChild(node); child;) {
+            kids.push(child);
+            child = safeNextSibling(child);
+        }
+        return kids;
+    };
+    const renderedChildrenOf = (node: Element): Element[] => {
+        // Intrinsic tagName: an own tagName getter could steer the walk into
+        // or out of slot semantics — nuisance-level here (the close-control
+        // search feeds host convenience affordances, not trust decisions),
+        // but the capture is cheap and the discipline is uniform. An
+        // unreadable tag treats the node as a non-slot — the ordinary
+        // children walk is the conservative continuation.
+        let tag: string | null;
+        try {
+            const tnGet = intrinsicTagNameGet();
+            const raw =
+                typeof tnGet === 'function' ? tnGet.call(node) : ((node as HTMLElement).tagName ?? null);
+            tag = typeof raw === 'string' ? raw : null;
+        } catch {
+            tag = null;
+        }
+        if (tag === 'SLOT') {
+            // Slots distribute assigned light-DOM nodes; fallback children
+            // render only when nothing is assigned.
+            let assigned: Element[];
+            try {
+                assigned = ((node as HTMLSlotElement).assignedNodes?.() ?? []).filter(
+                    (n): n is Element => n.nodeType === 1
+                ) as Element[];
+            } catch {
+                assigned = [];
+            }
+            if (assigned.length > 0) return assigned;
+            return ownChildrenOf(node);
+        }
+        // Open shadow host: rendered content is the shadow tree, not the
+        // light children (which render only through slots and are reached at
+        // their slot positions).
+        try {
+            const srGet = intrinsicShadowRootGet();
+            const shadow =
+                typeof srGet === 'function' ? srGet.call(node) : ((node as HTMLElement).shadowRoot ?? null);
+            if (shadow) {
+                const shadowKids = ownChildrenOf(shadow as unknown as ParentNode);
+                if (shadowKids.length > 0) return shadowKids;
+            }
+        } catch {
+            // unreadable shadow hop — treat as no shadow content
+        }
+        return ownChildrenOf(node);
+    };
+
+    // Iterative explicit-stack pre-order walk — recursion depth is bounded by
+    // the node budget, but hostile deep trees must not multiply stack frames.
+    // The root seeds through the same rendered-children logic as interior
+    // nodes when it is an Element — a shadow-host trap container's rendered
+    // content is its shadow tree, not its light children.
+    const seed = root.nodeType === 1 ? renderedChildrenOf(root as unknown as Element) : ownChildrenOf(root);
+    type Frame = { items: Element[]; index: number; depth: number };
+    const stack: Frame[] = [{ items: seed, index: 0, depth: 1 }];
+    while (stack.length > 0) {
+        const frame = stack[stack.length - 1] as Frame;
+        if (frame.index >= frame.items.length) {
+            stack.pop();
+            continue;
+        }
+        const current = frame.items[frame.index++] as Element;
+        if (budget.nodes <= 0) {
+            warnThrottled(log, 'dom-scan-node-budget', 10_000, 'flat DOM scan hit node budget; truncating');
+            break;
+        }
+        budget.nodes--;
+        if (visit(current, frame.depth) === false) break;
+        const kids = renderedChildrenOf(current);
+        if (kids.length > 0) {
+            stack.push({ items: kids, index: 0, depth: frame.depth + 1 });
+        }
+    }
 }
 
 /**
