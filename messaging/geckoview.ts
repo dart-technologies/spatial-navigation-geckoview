@@ -7,10 +7,18 @@
  * into the content script. If no native direct channel is usable, outbound
  * messages fall back to the extension background relay via `runtime.sendMessage`.
  *
- * The previous implementation connected a `runtime.connect()` port to the
- * background script, but background.ts had no `runtime.onConnect` listener —
- * outbound init/modality messages were silently blackholed. Direct GeckoView
- * native messaging is both the documented API and the smaller trust boundary.
+ * Transport routing (corrected after review): in GeckoView a content script's
+ * direct `runtime.sendNativeMessage` is delivered to the SESSION-level message
+ * delegate (`session.webExtensionController.setMessageDelegate`), NOT the
+ * extension-level delegate (`extension.setMessageDelegate`) that the README
+ * integration registers. The extension-level delegate receives the BACKGROUND
+ * script's native sends. Outbound therefore defaults to the background relay
+ * (`runtime.sendMessage`), which reaches the documented delegate; the direct
+ * session transport is an explicit opt-in for hosts that genuinely register a
+ * session delegate. Without a session delegate direct sends can stay pending
+ * indefinitely — no rejection ever arrives — so the default never uses them.
+ * Rejection of the first-choice transport falls through to the other for that
+ * message rather than retrying the same broken transport forever.
  *
  * Reconnect strategy:
  *   - Each disconnect/transport failure schedules a retry with exponential backoff
@@ -86,6 +94,20 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
     private reconnectAttempts = 0;
     private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     private manuallyDisconnected = false;
+
+    /**
+     * When true, direct content-script `sendNativeMessage` (the SESSION-level
+     * delegate transport) is preferred over the background relay. Only enable
+     * for hosts that register a session-level message delegate — the documented
+     * integration registers the extension-level delegate, which the session
+     * transport never reaches.
+     */
+    private readonly preferDirectNativeTransport: boolean;
+
+    constructor(options: { preferDirectNativeTransport?: boolean } = {}) {
+        super();
+        this.preferDirectNativeTransport = options.preferDirectNativeTransport === true;
+    }
 
     /** Probe-and-lock sender over the hard-coded native-app-id allowlist. */
     private readonly sendToNative = createNativeSender();
@@ -182,93 +204,110 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
 
         const b = getBrowser();
         const runtime = b?.runtime;
+        const directAvailable = typeof runtime?.sendNativeMessage === 'function';
+        const relayAvailable = typeof runtime?.sendMessage === 'function';
 
-        // Direct one-shot native send. This path performs host probe-and-lock;
-        // after it succeeds we can safely open connectNative() to the locked id
-        // for native-initiated inbound commands.
-        if (runtime?.sendNativeMessage) {
-            const sendNative = (appId: string, msg: unknown) => runtime.sendNativeMessage!(appId, msg);
-            try {
-                this.sendToNative(sendNative, fullMessage)
-                    .then(() => {
-                        this.reconnectAttempts = 0;
-                        this.establishNativePort();
-                    })
-                    .catch((err) => {
-                        warnThrottled(
-                            log,
-                            'send-native-rejected',
-                            10_000,
-                            'sendNativeMessage rejected, requeueing',
-                            err
-                        );
-                        this.queueMessage(fullMessage);
-                        this.scheduleReconnect();
-                    });
-                return true;
-            } catch (err) {
-                warnThrottled(log, 'send-native-threw', 10_000, 'sendNativeMessage threw, requeueing', err);
-                this.queueMessage(fullMessage);
-                this.scheduleReconnect();
-                return false;
-            }
+        // Transport order. The background relay reaches the EXTENSION-level
+        // message delegate — the one the documented integration registers —
+        // so it is the default. The direct session transport reaches the
+        // SESSION-level delegate; without one, sends can stay pending forever
+        // with no rejection, so it is used only on explicit opt-in or when it
+        // is the only transport that exists at all.
+        const chain: Array<{ name: string; attempt: () => Promise<void> }> = [];
+        if (this.preferDirectNativeTransport && directAvailable) {
+            chain.push({ name: 'direct-native', attempt: () => this.attemptDirectNative(fullMessage) });
+        }
+        if (relayAvailable) {
+            chain.push({ name: 'background-relay', attempt: () => this.attemptRelay(fullMessage) });
+        }
+        if (chain.length === 0 && directAvailable) {
+            chain.push({ name: 'direct-native', attempt: () => this.attemptDirectNative(fullMessage) });
         }
 
-        // Last resort: relay through background.ts. This keeps init/modality
-        // delivery working in WebExtension environments where content scripts
-        // cannot call sendNativeMessage directly. Inbound native pushes require
-        // connectNative and are unavailable on this fallback.
-        if (runtime?.sendMessage) {
-            try {
-                const response = runtime.sendMessage(fullMessage);
-                if (response && typeof response.then === 'function') {
-                    response
-                        .then((relayResponse) => {
-                            const relayResult = relayResponse as
-                                { success?: unknown; error?: unknown } | undefined;
-                            if (relayResult?.success === true) {
-                                this.reconnectAttempts = 0;
-                            } else if (relayResult?.success === false) {
-                                log.warn(
-                                    'background relay reported native failure, requeueing',
-                                    typeof relayResult.error === 'string'
-                                        ? relayResult.error
-                                        : 'unknown error'
-                                );
-                                this.queueMessage(fullMessage);
-                                this.scheduleReconnect();
-                            }
-                        })
-                        .catch((err) => {
-                            warnThrottled(
-                                log,
-                                'background-relay-rejected',
-                                10_000,
-                                'background relay rejected, requeueing',
-                                err
-                            );
-                            this.queueMessage(fullMessage);
-                            this.scheduleReconnect();
-                        });
-                }
-                return true;
-            } catch (err) {
+        const first = chain[0];
+        if (first) {
+            // First-choice rejection falls through to the other transport for
+            // this message — retrying the same broken transport forever was
+            // the delivery black hole. Only when every transport fails does
+            // the message queue for reconnect.
+            let attempt = first.attempt();
+            for (const fallback of chain.slice(1)) {
+                attempt = attempt.catch((err) => {
+                    warnThrottled(
+                        log,
+                        'transport-fallback',
+                        10_000,
+                        `${first.name} failed, trying ${fallback.name}`,
+                        err
+                    );
+                    return fallback.attempt();
+                });
+            }
+            attempt.catch((err) => {
                 warnThrottled(
                     log,
-                    'background-relay-threw',
+                    'all-transports-failed',
                     10_000,
-                    'background relay threw, requeueing',
+                    'every outbound transport failed, requeueing',
                     err
                 );
                 this.queueMessage(fullMessage);
                 this.scheduleReconnect();
-                return false;
-            }
+            });
+            return true;
         }
 
         // Not connected — queue.
         this.queueMessage(fullMessage);
         return false;
+    }
+
+    /**
+     * Direct one-shot native send. This path performs host probe-and-lock;
+     * after it succeeds we can safely open connectNative() to the locked id
+     * for native-initiated inbound commands. Rejects on any failure so the
+     * caller can fall through to the relay transport.
+     */
+    private async attemptDirectNative(fullMessage: OutboundMessage): Promise<void> {
+        const runtime = getBrowser()?.runtime;
+        if (typeof runtime?.sendNativeMessage !== 'function') {
+            throw new Error('sendNativeMessage unavailable');
+        }
+        const sendNative = (appId: string, msg: unknown) => runtime.sendNativeMessage!(appId, msg);
+        await this.sendToNative(sendNative, fullMessage);
+        this.reconnectAttempts = 0;
+        this.establishNativePort();
+    }
+
+    /**
+     * Relay through background.ts — reaches the extension-level delegate that
+     * the documented integration registers. Inbound native pushes require
+     * connectNative and are unavailable on this transport. Rejects when the
+     * relay reports or itself encounters failure so the caller can fall
+     * through to the direct transport.
+     */
+    private async attemptRelay(fullMessage: OutboundMessage): Promise<void> {
+        const runtime = getBrowser()?.runtime;
+        if (typeof runtime?.sendMessage !== 'function') {
+            throw new Error('sendMessage unavailable');
+        }
+        const response = runtime.sendMessage(fullMessage);
+        if (!response || typeof response.then !== 'function') {
+            // Fire-and-forget environments give no delivery signal — treat as
+            // sent rather than falsely failing over into a duplicate, but do
+            // NOT reset the retry counter: nothing here proves connectivity.
+            return;
+        }
+        const relayResponse = (await response) as { success?: unknown; error?: unknown } | undefined;
+        if (relayResponse?.success === true) {
+            this.reconnectAttempts = 0;
+            return;
+        }
+        throw new Error(
+            typeof relayResponse?.error === 'string'
+                ? relayResponse.error
+                : 'background relay reported failure'
+        );
     }
 
     /**

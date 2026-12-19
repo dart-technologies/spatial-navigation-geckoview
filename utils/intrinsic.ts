@@ -50,6 +50,7 @@ type InnerHeightGet = (this: Window) => number;
 type GetComputedStyleFn = (this: Window, el: Element, pseudo?: string | null) => CSSStyleDeclaration;
 type CreateElementFn = (this: Document, tag: string) => Element;
 type GetPropertyValueFn = (this: CSSStyleDeclaration, property: string) => string;
+type AssignedSlotGet = (this: Element) => HTMLSlotElement | null;
 
 const moduleLoadTagNameGet: TagNameGet | undefined =
     typeof Element !== 'undefined' ? captureAtLoad<TagNameGet>(Element, 'tagName') : undefined;
@@ -103,6 +104,12 @@ const moduleLoadNextSiblingGet: NextSiblingGet | undefined =
     typeof Element !== 'undefined' ? captureAtLoad<NextSiblingGet>(Element, 'nextElementSibling') : undefined;
 const moduleLoadParentElementGet: ParentElementGet | undefined =
     typeof Node !== 'undefined' ? captureAtLoad<ParentElementGet>(Node, 'parentElement') : undefined;
+// assignedSlot is the flat-tree hop (slotted modal controls finding): a
+// slotted element's rendering ancestry passes through its slot, not its
+// light-DOM parent. Element.prototype in browsers.
+const moduleLoadAssignedSlotGet: AssignedSlotGet | undefined =
+    typeof Element !== 'undefined' ? captureAtLoad<AssignedSlotGet>(Element, 'assignedSlot') : undefined;
+
 const moduleLoadDocActiveGet: DocActiveGet | undefined =
     typeof Document !== 'undefined' ? captureAtLoad<DocActiveGet>(Document, 'activeElement') : undefined;
 const moduleLoadShadowHostGet: ShadowHostGet | undefined =
@@ -472,6 +479,25 @@ export function intrinsicShadowHostGet(): ShadowHostGet | undefined {
     return lazyShadowHostGet ?? undefined;
 }
 let lazyShadowHostGet: ShadowHostGet | null | undefined = null;
+
+/**
+ * Intrinsic Element.assignedSlot getter — the flat-tree slot hop. Modal
+ * implicit-inert containment is a security gate that must follow RENDERING
+ * ancestry: a slotted control renders inside the dialog even though its DOM
+ * parent chain never enters the shadow tree, and an own assignedSlot getter
+ * pointing into the modal would fail the proof open. Null when unassigned.
+ */
+export function intrinsicAssignedSlotGet(): AssignedSlotGet | undefined {
+    if (moduleLoadAssignedSlotGet) return moduleLoadAssignedSlotGet;
+    if (lazyAssignedSlotGet == null) {
+        lazyAssignedSlotGet =
+            typeof Element !== 'undefined'
+                ? (captureAtLoad<AssignedSlotGet>(Element, 'assignedSlot') ?? null)
+                : null;
+    }
+    return lazyAssignedSlotGet ?? undefined;
+}
+let lazyAssignedSlotGet: AssignedSlotGet | null | undefined = null;
 
 /** Intrinsic Node.getRootNode method (R23-04). */
 export function intrinsicGetRootNode(): GetRootNodeFn | undefined {

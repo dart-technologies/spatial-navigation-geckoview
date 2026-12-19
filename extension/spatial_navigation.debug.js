@@ -1299,6 +1299,10 @@ var SpatialNavigation = (function (exports) {
     const moduleLoadDocFirstChildGet = typeof Document !== 'undefined' ? captureAtLoad(Document, 'firstElementChild') : undefined;
     const moduleLoadNextSiblingGet = typeof Element !== 'undefined' ? captureAtLoad(Element, 'nextElementSibling') : undefined;
     const moduleLoadParentElementGet = typeof Node !== 'undefined' ? captureAtLoad(Node, 'parentElement') : undefined;
+    // assignedSlot is the flat-tree hop (slotted modal controls finding): a
+    // slotted element's rendering ancestry passes through its slot, not its
+    // light-DOM parent. Element.prototype in browsers.
+    const moduleLoadAssignedSlotGet = typeof Element !== 'undefined' ? captureAtLoad(Element, 'assignedSlot') : undefined;
     const moduleLoadDocActiveGet = typeof Document !== 'undefined' ? captureAtLoad(Document, 'activeElement') : undefined;
     const moduleLoadShadowHostGet = typeof ShadowRoot !== 'undefined' ? captureAtLoad(ShadowRoot, 'host') : undefined;
     const moduleLoadGetRootNode = typeof Node !== 'undefined' ? captureMethodAtLoad(Node, 'getRootNode') : undefined;
@@ -1633,6 +1637,25 @@ var SpatialNavigation = (function (exports) {
         return lazyShadowHostGet ?? undefined;
     }
     let lazyShadowHostGet = null;
+    /**
+     * Intrinsic Element.assignedSlot getter — the flat-tree slot hop. Modal
+     * implicit-inert containment is a security gate that must follow RENDERING
+     * ancestry: a slotted control renders inside the dialog even though its DOM
+     * parent chain never enters the shadow tree, and an own assignedSlot getter
+     * pointing into the modal would fail the proof open. Null when unassigned.
+     */
+    function intrinsicAssignedSlotGet() {
+        if (moduleLoadAssignedSlotGet)
+            return moduleLoadAssignedSlotGet;
+        if (lazyAssignedSlotGet == null) {
+            lazyAssignedSlotGet =
+                typeof Element !== 'undefined'
+                    ? (captureAtLoad(Element, 'assignedSlot') ?? null)
+                    : null;
+        }
+        return lazyAssignedSlotGet ?? undefined;
+    }
+    let lazyAssignedSlotGet = null;
     /** Intrinsic Node.getRootNode method (R23-04). */
     function intrinsicGetRootNode() {
         if (moduleLoadGetRootNode)
@@ -2158,6 +2181,25 @@ var SpatialNavigation = (function (exports) {
         // An unreadable hop ends the chain — ancestry that cannot be verified is
         // no ancestry, which fails CLOSED for the containment consumers (treated
         // as not-within).
+        //
+        // Slot assignment first: the consumers care about RENDERING ancestry
+        // (browser inertness and focus confinement are flat-tree concepts). A
+        // slotted element renders inside its slot's shadow tree even though its
+        // light-DOM parent chain never enters it — modal controls slotted into a
+        // shadow dialog are unreachable when the walk ignores the assignment.
+        // Nested slots chain naturally: the slot itself is an Element whose own
+        // assignment is resolved on the next iteration.
+        try {
+            const slotGet = intrinsicAssignedSlotGet();
+            const assigned = typeof slotGet === 'function'
+                ? slotGet.call(element)
+                : (element.assignedSlot ?? null);
+            if (assigned)
+                return assigned;
+        }
+        catch {
+            return null; // unreadable hop — fail closed for containment consumers
+        }
         let parent = null;
         const parentGet = intrinsicParentElementGet();
         try {
@@ -11059,10 +11101,18 @@ body *:focus, body *:focus-visible {
      * into the content script. If no native direct channel is usable, outbound
      * messages fall back to the extension background relay via `runtime.sendMessage`.
      *
-     * The previous implementation connected a `runtime.connect()` port to the
-     * background script, but background.ts had no `runtime.onConnect` listener —
-     * outbound init/modality messages were silently blackholed. Direct GeckoView
-     * native messaging is both the documented API and the smaller trust boundary.
+     * Transport routing (corrected after review): in GeckoView a content script's
+     * direct `runtime.sendNativeMessage` is delivered to the SESSION-level message
+     * delegate (`session.webExtensionController.setMessageDelegate`), NOT the
+     * extension-level delegate (`extension.setMessageDelegate`) that the README
+     * integration registers. The extension-level delegate receives the BACKGROUND
+     * script's native sends. Outbound therefore defaults to the background relay
+     * (`runtime.sendMessage`), which reaches the documented delegate; the direct
+     * session transport is an explicit opt-in for hosts that genuinely register a
+     * session delegate. Without a session delegate direct sends can stay pending
+     * indefinitely — no rejection ever arrives — so the default never uses them.
+     * Rejection of the first-choice transport falls through to the other for that
+     * message rather than retrying the same broken transport forever.
      *
      * Reconnect strategy:
      *   - Each disconnect/transport failure schedules a retry with exponential backoff
@@ -11103,8 +11153,8 @@ body *:focus, body *:focus-visible {
      * the wrong allowlist candidate.
      */
     class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
-        constructor() {
-            super(...arguments);
+        constructor(options = {}) {
+            super();
             this.id = 'geckoview';
             this.name = 'GeckoView WebExtension';
             this.port = null;
@@ -11114,6 +11164,7 @@ body *:focus, body *:focus-visible {
             this.manuallyDisconnected = false;
             /** Probe-and-lock sender over the hard-coded native-app-id allowlist. */
             this.sendToNative = createNativeSender();
+            this.preferDirectNativeTransport = options.preferDirectNativeTransport === true;
         }
         isAvailable() {
             const b = getBrowser();
@@ -11196,71 +11247,91 @@ body *:focus, body *:focus-visible {
             }
             const b = getBrowser();
             const runtime = b?.runtime;
-            // Direct one-shot native send. This path performs host probe-and-lock;
-            // after it succeeds we can safely open connectNative() to the locked id
-            // for native-initiated inbound commands.
-            if (runtime?.sendNativeMessage) {
-                const sendNative = (appId, msg) => runtime.sendNativeMessage(appId, msg);
-                try {
-                    this.sendToNative(sendNative, fullMessage)
-                        .then(() => {
-                        this.reconnectAttempts = 0;
-                        this.establishNativePort();
-                    })
-                        .catch((err) => {
-                        warnThrottled(log$3, 'send-native-rejected', 10000, 'sendNativeMessage rejected, requeueing', err);
-                        this.queueMessage(fullMessage);
-                        this.scheduleReconnect();
-                    });
-                    return true;
-                }
-                catch (err) {
-                    warnThrottled(log$3, 'send-native-threw', 10000, 'sendNativeMessage threw, requeueing', err);
-                    this.queueMessage(fullMessage);
-                    this.scheduleReconnect();
-                    return false;
-                }
+            const directAvailable = typeof runtime?.sendNativeMessage === 'function';
+            const relayAvailable = typeof runtime?.sendMessage === 'function';
+            // Transport order. The background relay reaches the EXTENSION-level
+            // message delegate — the one the documented integration registers —
+            // so it is the default. The direct session transport reaches the
+            // SESSION-level delegate; without one, sends can stay pending forever
+            // with no rejection, so it is used only on explicit opt-in or when it
+            // is the only transport that exists at all.
+            const chain = [];
+            if (this.preferDirectNativeTransport && directAvailable) {
+                chain.push({ name: 'direct-native', attempt: () => this.attemptDirectNative(fullMessage) });
             }
-            // Last resort: relay through background.ts. This keeps init/modality
-            // delivery working in WebExtension environments where content scripts
-            // cannot call sendNativeMessage directly. Inbound native pushes require
-            // connectNative and are unavailable on this fallback.
-            if (runtime?.sendMessage) {
-                try {
-                    const response = runtime.sendMessage(fullMessage);
-                    if (response && typeof response.then === 'function') {
-                        response
-                            .then((relayResponse) => {
-                            const relayResult = relayResponse;
-                            if (relayResult?.success === true) {
-                                this.reconnectAttempts = 0;
-                            }
-                            else if (relayResult?.success === false) {
-                                log$3.warn('background relay reported native failure, requeueing', typeof relayResult.error === 'string'
-                                    ? relayResult.error
-                                    : 'unknown error');
-                                this.queueMessage(fullMessage);
-                                this.scheduleReconnect();
-                            }
-                        })
-                            .catch((err) => {
-                            warnThrottled(log$3, 'background-relay-rejected', 10000, 'background relay rejected, requeueing', err);
-                            this.queueMessage(fullMessage);
-                            this.scheduleReconnect();
-                        });
-                    }
-                    return true;
+            if (relayAvailable) {
+                chain.push({ name: 'background-relay', attempt: () => this.attemptRelay(fullMessage) });
+            }
+            if (chain.length === 0 && directAvailable) {
+                chain.push({ name: 'direct-native', attempt: () => this.attemptDirectNative(fullMessage) });
+            }
+            const first = chain[0];
+            if (first) {
+                // First-choice rejection falls through to the other transport for
+                // this message — retrying the same broken transport forever was
+                // the delivery black hole. Only when every transport fails does
+                // the message queue for reconnect.
+                let attempt = first.attempt();
+                for (const fallback of chain.slice(1)) {
+                    attempt = attempt.catch((err) => {
+                        warnThrottled(log$3, 'transport-fallback', 10000, `${first.name} failed, trying ${fallback.name}`, err);
+                        return fallback.attempt();
+                    });
                 }
-                catch (err) {
-                    warnThrottled(log$3, 'background-relay-threw', 10000, 'background relay threw, requeueing', err);
+                attempt.catch((err) => {
+                    warnThrottled(log$3, 'all-transports-failed', 10000, 'every outbound transport failed, requeueing', err);
                     this.queueMessage(fullMessage);
                     this.scheduleReconnect();
-                    return false;
-                }
+                });
+                return true;
             }
             // Not connected — queue.
             this.queueMessage(fullMessage);
             return false;
+        }
+        /**
+         * Direct one-shot native send. This path performs host probe-and-lock;
+         * after it succeeds we can safely open connectNative() to the locked id
+         * for native-initiated inbound commands. Rejects on any failure so the
+         * caller can fall through to the relay transport.
+         */
+        async attemptDirectNative(fullMessage) {
+            const runtime = getBrowser()?.runtime;
+            if (typeof runtime?.sendNativeMessage !== 'function') {
+                throw new Error('sendNativeMessage unavailable');
+            }
+            const sendNative = (appId, msg) => runtime.sendNativeMessage(appId, msg);
+            await this.sendToNative(sendNative, fullMessage);
+            this.reconnectAttempts = 0;
+            this.establishNativePort();
+        }
+        /**
+         * Relay through background.ts — reaches the extension-level delegate that
+         * the documented integration registers. Inbound native pushes require
+         * connectNative and are unavailable on this transport. Rejects when the
+         * relay reports or itself encounters failure so the caller can fall
+         * through to the direct transport.
+         */
+        async attemptRelay(fullMessage) {
+            const runtime = getBrowser()?.runtime;
+            if (typeof runtime?.sendMessage !== 'function') {
+                throw new Error('sendMessage unavailable');
+            }
+            const response = runtime.sendMessage(fullMessage);
+            if (!response || typeof response.then !== 'function') {
+                // Fire-and-forget environments give no delivery signal — treat as
+                // sent rather than falsely failing over into a duplicate, but do
+                // NOT reset the retry counter: nothing here proves connectivity.
+                return;
+            }
+            const relayResponse = (await response);
+            if (relayResponse?.success === true) {
+                this.reconnectAttempts = 0;
+                return;
+            }
+            throw new Error(typeof relayResponse?.error === 'string'
+                ? relayResponse.error
+                : 'background relay reported failure');
         }
         /**
          * Open the direct native port after the probe-and-lock sender has selected

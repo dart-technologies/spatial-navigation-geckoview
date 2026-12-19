@@ -278,6 +278,104 @@ describe('GeckoViewMessagingAdapter', () => {
         );
     });
 
+    test('default transport is the background relay — a never-settling direct send is never used', async () => {
+        // The documented integration registers the EXTENSION-level delegate,
+        // which only the relay reaches. Direct content-script sends route to
+        // the session delegate — absent in documented hosts — where they can
+        // stay pending forever. Regression test for the review finding: with
+        // BOTH methods exposed, the adapter must not even attempt the direct
+        // transport by default.
+        let directAttempts = 0;
+        let relayed: unknown[] = [];
+        await withMockBrowser(
+            {
+                sendNativeMessage: async () => {
+                    directAttempts++;
+                    return new Promise(() => {}); // never settles — the documented-host black hole
+                },
+                sendMessage: async (msg) => {
+                    relayed.push(msg);
+                    return { success: true };
+                },
+            },
+            async () => {
+                const a = new GeckoViewMessagingAdapter();
+                await a.connect();
+                assert.equal(a.send(validInit()), true);
+                await settle();
+                await settle();
+                assert.equal(relayed.length, 1, 'the init message must reach the working relay');
+                assert.equal((relayed[0] as { type: string }).type, 'spatialNavInit');
+                assert.equal(
+                    directAttempts,
+                    0,
+                    'the pending-forever session transport must not be probed by default'
+                );
+                a.disconnect();
+            }
+        );
+    });
+
+    test('direct rejection falls through to the relay for that message', async () => {
+        // Opted-into-direct deployments still recover when the session
+        // transport definitively fails — rejection must not retry the same
+        // broken transport forever.
+        let relayed: unknown[] = [];
+        await withMockBrowser(
+            {
+                sendNativeMessage: async () => {
+                    throw new Error('session delegate absent');
+                },
+                sendMessage: async (msg) => {
+                    relayed.push(msg);
+                    return { success: true };
+                },
+            },
+            async () => {
+                const a = new GeckoViewMessagingAdapter({ preferDirectNativeTransport: true });
+                await a.connect();
+                assert.equal(a.send(validInit()), true);
+                await settle();
+                await settle();
+                await settle();
+                assert.equal(relayed.length, 1, 'the rejected direct send must fall through to the relay');
+                assert.equal(
+                    (a as unknown as { messageQueue: unknown[] }).messageQueue.length,
+                    0,
+                    'a relay-delivered message must not also queue'
+                );
+                a.disconnect();
+            }
+        );
+    });
+
+    test('opt-in prefers the direct transport when both methods exist', async () => {
+        let directAttempts = 0;
+        let relayAttempts = 0;
+        await withMockBrowser(
+            {
+                sendNativeMessage: async () => {
+                    directAttempts++;
+                    return undefined;
+                },
+                sendMessage: async () => {
+                    relayAttempts++;
+                    return { success: true };
+                },
+            },
+            async () => {
+                const a = new GeckoViewMessagingAdapter({ preferDirectNativeTransport: true });
+                await a.connect();
+                assert.equal(a.send(validInit()), true);
+                await settle();
+                await settle();
+                assert.ok(directAttempts > 0, 'opted-in direct transport must be attempted first');
+                assert.equal(relayAttempts, 0, 'relay must not duplicate a successful direct send');
+                a.disconnect();
+            }
+        );
+    });
+
     test('successful native send resets the retry backoff counter', async () => {
         await withMockBrowser({ sendNativeMessage: async () => undefined }, async () => {
             const a = new GeckoViewMessagingAdapter();

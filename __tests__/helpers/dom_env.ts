@@ -227,6 +227,31 @@ export function setupDomEnv(options: DomEnvOptions = {}): DomEnv {
         }
     }
 
+    // assignedSlot platform emulation: happy-dom tracks slot assignment
+    // (slot.assignedNodes() is genuine) but exposes no Element.assignedSlot
+    // accessor at all. Emulate the spec algorithm on the prototype — the
+    // production intrinsic capture resolves it exactly as in browsers, and
+    // the inversion uses happy-dom's genuine assignment matching rather than
+    // test-controlled state.
+    const elemProto = window.Element.prototype as object;
+    if (!Object.getOwnPropertyDescriptor(elemProto, 'assignedSlot')) {
+        Object.defineProperty(elemProto, 'assignedSlot', {
+            configurable: true,
+            get(this: Element): HTMLSlotElement | null {
+                const parent = this.parentElement as HTMLElement | null;
+                if (!parent) return null;
+                const root = parent.shadowRoot;
+                if (!root) return null;
+                for (const slot of Array.from(root.querySelectorAll('slot'))) {
+                    if ((slot as HTMLSlotElement).assignedNodes().includes(this)) {
+                        return slot as HTMLSlotElement;
+                    }
+                }
+                return null;
+            },
+        });
+    }
+
     // Hit-test platform hook: production reads document.elementFromPoint
     // through a memoized intrinsic capture (R20-01/R21-01), so test control of
     // hit results must live at the PROTOTYPE the capture resolves — own

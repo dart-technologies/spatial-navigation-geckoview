@@ -54,6 +54,18 @@
     </head>
     <body>
         <section>
+            <h2>Slotted shadow modal (flat-tree membership)</h2>
+            <div class="row">
+                <button data-id="modal-opener">Open Modal</button>
+                <button data-id="modal-bg">Background</button>
+            </div>
+            <x-modal-host>
+                <button data-id="slotted-ok">OK</button>
+                <button data-id="slotted-cancel">Cancel</button>
+            </x-modal-host>
+        </section>
+
+        <section>
             <h2>Plain horizontal row (4 buttons)</h2>
             <div class="row" id="row">
                 <button data-id="r1">R1</button>
@@ -124,6 +136,20 @@
                 // enabling wrap here does not affect them.
                 wrapNavigation: true,
             };
+
+            // Slotted-modal structure: the dialog lives in the host's open
+            // shadow root and renders the host's light-DOM buttons through a
+            // slot. Browser focus confinement for showModal() is flat-tree —
+            // exactly the semantics under test.
+            const modalHost = document.querySelector('x-modal-host');
+            const modalShadow = modalHost.attachShadow({ mode: 'open' });
+            const modalDialog = document.createElement('dialog');
+            const modalSlot = document.createElement('slot');
+            modalDialog.appendChild(modalSlot);
+            modalShadow.appendChild(modalDialog);
+            document.querySelector('[data-id="modal-opener"]').addEventListener('click', () => {
+                if (!modalDialog.open) modalDialog.showModal();
+            });
 
             // No auto-focus — tests pick the starting element themselves so
             // there's no race between an automatic focus and keyboard navigation.

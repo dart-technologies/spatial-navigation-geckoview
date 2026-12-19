@@ -17,6 +17,12 @@ const result = spawnSync(npmCommand, ['audit', '--json'], {
     maxBuffer: 16 * 1024 * 1024,
 });
 
+if (result.error) {
+    console.error('Unable to run `npm audit` at all — the audit did not complete:');
+    console.error(String(result.error));
+    process.exit(2);
+}
+
 let report;
 try {
     report = JSON.parse(result.stdout);
@@ -26,7 +32,33 @@ try {
     process.exit(2);
 }
 
-const vulnerabilities = report.vulnerabilities ?? {};
+// Fail closed on an incomplete audit. When npm itself errors (registry
+// unreachable, audit endpoint failure, lockfile problems), `npm audit --json`
+// prints an error object — valid JSON with an `error` key and NO
+// `vulnerabilities` key. Treating that as an empty report would pass the gate
+// on an audit that never ran (CWE-636). A completed audit always carries the
+// `vulnerabilities` object, even when empty — its absence is proof the report
+// is not an audit result.
+if (report && typeof report === 'object' && 'error' in report) {
+    console.error('`npm audit` did not complete — refusing to pass the gate on a missing report:');
+    console.error(report.error?.summary || report.error?.message || JSON.stringify(report.error));
+    if (result.stderr) console.error(result.stderr);
+    process.exit(2);
+}
+if (
+    !report ||
+    typeof report !== 'object' ||
+    typeof report.vulnerabilities !== 'object' ||
+    report.vulnerabilities === null
+) {
+    console.error(
+        '`npm audit` output is not a vulnerability report (no `vulnerabilities` key) — audit incomplete.'
+    );
+    if (result.stderr) console.error(result.stderr);
+    process.exit(2);
+}
+
+const vulnerabilities = report.vulnerabilities;
 
 /**
  * Reviewed exceptions (2026-12): TypeDoc 0.28.x depends on a nested minimatch

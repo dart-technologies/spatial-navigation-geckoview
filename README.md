@@ -129,6 +129,16 @@ private fun setupMessageDelegate(extension: WebExtension) {
 }
 ```
 
+**Transport note:** the extension-level delegate above receives messages the
+extension's **background script** sends — which is exactly the path outbound
+messages take by default (content script → background relay → native). If your
+host instead registers a _session-level_ delegate
+(`session.webExtensionController.setMessageDelegate(extension, delegate, "your-host")`),
+direct content-script sends can reach it, but that requires opting the library
+adapter into the session transport (`new GeckoViewMessagingAdapter({ preferDirectNativeTransport: true })`
+or the factory's `preferDirectNativeTransport` option). The documented
+extension-level integration needs no such option.
+
 ### Web Page Configuration
 
 ```html

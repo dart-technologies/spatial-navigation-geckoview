@@ -17,6 +17,7 @@ import {
     intrinsicShadowHostGet,
     intrinsicGetRootNode,
     intrinsicChildNodesGet,
+    intrinsicAssignedSlotGet,
 } from './intrinsic';
 
 const log = createLogger('DOM');
@@ -269,6 +270,24 @@ export function getShadowAwareParent(element: Element): Element | null {
     // An unreadable hop ends the chain — ancestry that cannot be verified is
     // no ancestry, which fails CLOSED for the containment consumers (treated
     // as not-within).
+    //
+    // Slot assignment first: the consumers care about RENDERING ancestry
+    // (browser inertness and focus confinement are flat-tree concepts). A
+    // slotted element renders inside its slot's shadow tree even though its
+    // light-DOM parent chain never enters it — modal controls slotted into a
+    // shadow dialog are unreachable when the walk ignores the assignment.
+    // Nested slots chain naturally: the slot itself is an Element whose own
+    // assignment is resolved on the next iteration.
+    try {
+        const slotGet = intrinsicAssignedSlotGet();
+        const assigned =
+            typeof slotGet === 'function'
+                ? slotGet.call(element)
+                : ((element as Element & { assignedSlot?: HTMLSlotElement | null }).assignedSlot ?? null);
+        if (assigned) return assigned;
+    } catch {
+        return null; // unreadable hop — fail closed for containment consumers
+    }
     let parent: Element | null = null;
     const parentGet = intrinsicParentElementGet();
     try {

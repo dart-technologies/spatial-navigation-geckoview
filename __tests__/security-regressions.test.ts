@@ -1242,6 +1242,57 @@ describe('modal-dialog-implicit-inert (round 7)', () => {
         assert.ok(state.focusableElements.includes(insideBtn), 'dialog content remains focusable');
     });
 
+    test('slotted light-DOM controls render inside a shadow modal and stay reachable', () => {
+        // Flat-tree membership: a button that is a light-DOM child of the host
+        // but slotted INTO the shadow dialog renders inside the modal and
+        // accepts browser focus. DOM-parent ancestry never enters the shadow
+        // tree, so pre-fix the modal containment proof rejected these controls
+        // and the D-pad could never reach them.
+        const host = attachElement(
+            createElement({ tagName: 'div', rect: { x: 0, y: 0, width: 400, height: 400 } })
+        );
+        const shadow = host.attachShadow({ mode: 'open' });
+        const dialog = document.createElement('dialog');
+        const slot = document.createElement('slot');
+        dialog.appendChild(slot);
+        shadow.appendChild(dialog);
+        const okBtn = createElement({
+            tagName: 'button',
+            tabindex: '0',
+            rect: { x: 10, y: 10, width: 80, height: 30 },
+        });
+        const cancelBtn = createElement({
+            tagName: 'button',
+            tabindex: '0',
+            rect: { x: 100, y: 10, width: 80, height: 30 },
+        });
+        host.appendChild(okBtn);
+        host.appendChild(cancelBtn);
+        const outsideBtn = attachElement(
+            createElement({
+                tagName: 'button',
+                tabindex: '0',
+                rect: { x: 10, y: 300, width: 80, height: 30 },
+            })
+        );
+        makeModal(dialog as unknown as HTMLElement);
+
+        const state = createTestState([], {}, {});
+        refreshFocusables(state);
+        assert.ok(
+            state.focusableElements.includes(okBtn),
+            'slotted OK control renders inside the modal — it must remain reachable'
+        );
+        assert.ok(
+            state.focusableElements.includes(cancelBtn),
+            'slotted Cancel control renders inside the modal — it must remain reachable'
+        );
+        assert.ok(
+            !state.focusableElements.includes(outsideBtn),
+            'control: the genuinely-outside button stays excluded — the fix must not fail the gate open'
+        );
+    });
+
     test('shadow-hosted modal dialog is discovered through the scan walk', () => {
         const host = attachElement(
             createElement({ tagName: 'div', rect: { x: 0, y: 0, width: 400, height: 400 } })

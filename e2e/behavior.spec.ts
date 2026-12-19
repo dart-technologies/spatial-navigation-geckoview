@@ -208,3 +208,48 @@ test.describe('Behavior: overlay accessibility', () => {
         expect(api.useCSSProperties).toBe(true);
     });
 });
+
+// ---------------------------------------------------------------------------
+// Slotted shadow modal — flat-tree membership (review finding)
+// ---------------------------------------------------------------------------
+
+test.describe('Behavior: slotted shadow modal', () => {
+    test.beforeEach(async ({ page }) => {
+        await page.goto('/behavior.html');
+        await page.waitForFunction(() => !!(window as { spatialNavState?: object }).spatialNavState);
+    });
+
+    test('D-pad moves between slotted light-DOM controls inside a shadow showModal dialog', async ({
+        page,
+    }) => {
+        await page.locator('[data-id="modal-opener"]').click();
+        await page.waitForFunction(() => {
+            const host = document.querySelector('x-modal-host');
+            return (host?.shadowRoot?.querySelector('dialog') as HTMLDialogElement | null)?.open === true;
+        });
+        // The open-attribute mutation rescans on the mutation debounce — wait
+        // for scan convergence deterministically rather than racing it.
+        await page.waitForFunction(() => {
+            const st = (window as { spatialNavState?: { focusableElements?: Element[] } }).spatialNavState;
+            const cancel = document.querySelector('[data-id="slotted-cancel"]');
+            return !!cancel && !!st?.focusableElements?.includes(cancel);
+        });
+        // Platform sanity: the slotted control accepts browser focus at all —
+        // it renders inside the modal through the slot.
+        await page.locator('[data-id="slotted-ok"]').focus();
+        expect(await focusedDataId(page)).toBe('slotted-ok');
+
+        // The finding: navigation between the slotted controls was impossible
+        // because modal membership followed DOM parents, not the slot
+        // assignment. Real-browser proof of the fix.
+        await pressAndSettle(page, 'ArrowRight');
+        expect(await focusedDataId(page)).toBe('slotted-cancel');
+        await pressAndSettle(page, 'ArrowLeft');
+        expect(await focusedDataId(page)).toBe('slotted-ok');
+
+        // The genuinely-outside background button stays unreachable while the
+        // modal is open — the fix must not fail the confinement open.
+        await pressAndSettle(page, 'ArrowDown');
+        expect(await focusedDataId(page)).not.toBe('modal-bg');
+    });
+});
