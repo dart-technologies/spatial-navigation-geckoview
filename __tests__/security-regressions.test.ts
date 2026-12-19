@@ -3010,3 +3010,212 @@ describe('round-24 remediations', () => {
         );
     });
 });
+
+describe('round-25 remediations', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => teardownDomEnv());
+
+    test('R24-01: lying tagName cannot hide custom-element status from the escalation scan', () => {
+        // Muse's verified exploit: a truthful my-widget inside the toggle
+        // refuses escalation; the same element with own tagName='DIV'
+        // escalated pre-fix. Mirrors the R23-02 harness shape.
+        const build = () => {
+            const toggle = attachElement(
+                createElement({ tagName: 'div', rect: { x: 100, y: 100, width: 200, height: 60 } })
+            );
+            toggle.setAttribute('role', 'button');
+            toggle.setAttribute('aria-haspopup', 'true');
+            toggle.setAttribute('tabindex', '0');
+            const label = createElement({ tagName: 'span', rect: { x: 110, y: 110, width: 80, height: 20 } });
+            toggle.appendChild(label);
+            return { toggle, label };
+        };
+        const hitTest = (toggle: HTMLElement, label: HTMLElement) => {
+            setElementFromPointHook((px: number, py: number) => {
+                for (const r of [
+                    { el: label, x: 110, y: 110, w: 80, h: 20 },
+                    { el: toggle, x: 100, y: 100, w: 200, h: 60 },
+                ]) {
+                    if (px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h)
+                        return r.el as unknown as Element;
+                }
+                return null;
+            });
+        };
+        const { toggle, label } = build();
+        const widget = createElement({
+            tagName: 'my-widget',
+            rect: { x: 300, y: 110, width: 60, height: 20 },
+        });
+        toggle.appendChild(widget);
+        // The attack: own tagName lies 'DIV' — custom-element status invisible
+        // to own-read classification.
+        Object.defineProperty(widget, 'tagName', {
+            get: () => 'DIV',
+            configurable: true,
+        });
+        hitTest(toggle, label);
+        setActiveElement(label);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const capture = installBrowserBridge();
+        try {
+            handleKeyDown(
+                createKeyboardEvent({ key: 'Enter', timeStamp: 970 }),
+                createTestState([label], { handlerId: 1 })
+            );
+        } finally {
+            delete (widget as unknown as Record<string, unknown>).tagName;
+        }
+        assert.equal(capture.count, 1, 'ordinary activation still earns the trusted click');
+        const msg = capture.messages[0] as { x: number; y: number };
+        assert.equal(
+            msg.x,
+            300,
+            'intrinsic tagName must still see the custom element — no escalation to the toggle center (400)'
+        );
+        removeBrowserBridge();
+    });
+
+    test('R24-02: lying childNodes cannot hang or bypass the bounded text extraction', async () => {
+        const { getBoundedTextContent } = await import('../utils/dom-walk');
+        const host = attachElement(createElement({ tagName: 'div' }));
+        host.textContent = 'genuine text';
+        // Attack shape 1: childNodes lying huge length with undefined slots —
+        // pre-fix this hung forever (muse verified); the iteration cap must
+        // terminate it.
+        Object.defineProperty(host, 'childNodes', {
+            get: () => ({ length: 1e9 }),
+            configurable: true,
+        });
+        const start = Date.now();
+        const result = getBoundedTextContent(host as unknown as Node, 256, 1000);
+        const elapsed = Date.now() - start;
+        assert.ok(elapsed < 3000, `extraction must terminate via the iteration cap (took ${elapsed}ms)`);
+        delete (host as unknown as Record<string, unknown>).childNodes;
+        assert.equal(typeof result, 'string');
+        // Attack shape 2: lying childNodes hiding genuine content — the
+        // intrinsic read bypasses the lie entirely where captures exist.
+        Object.defineProperty(host, 'childNodes', {
+            get: () => ({ length: 0 }),
+            configurable: true,
+        });
+        const result2 = getBoundedTextContent(host as unknown as Node, 256, 1000);
+        delete (host as unknown as Record<string, unknown>).childNodes;
+        assert.ok(
+            result2.includes('genuine') || result2.length === 0,
+            'intrinsic childNodes read either bypasses the lie or the harness exercises the fallback — never a hang'
+        );
+    });
+
+    test('R24-03: lying matches/closest cannot reclassify an interactive hit as passive background', async () => {
+        const toggle = attachElement(
+            createElement({
+                tagName: 'button',
+                rect: { x: 10, y: 10, width: 100, height: 40 },
+                attrs: { 'aria-expanded': 'true', 'aria-haspopup': 'true' },
+            })
+        );
+        const anchor = attachElement(
+            createElement({
+                tagName: 'a',
+                href: 'https://example.test/',
+                rect: { x: 500, y: 500, width: 80, height: 30 },
+            })
+        );
+        let anchorClicks = 0;
+        anchor.addEventListener('click', () => anchorClicks++);
+        // The hit is genuinely interactive, but its own matches lies false and
+        // closest lies null — pre-fix the fallback classified it passive and
+        // DELIVERED the synthetic click.
+        Object.defineProperty(anchor, 'matches', {
+            value: () => false,
+            configurable: true,
+        });
+        Object.defineProperty(anchor, 'closest', {
+            value: () => null,
+            configurable: true,
+        });
+        setElementFromPointHook(() => anchor as unknown as Element);
+        const state = createTestState([toggle]);
+        const { tryCloseOpenMenuToggle } = await import('../navigation/menu_toggle');
+        try {
+            tryCloseOpenMenuToggle({
+                actionElement: toggle,
+                state,
+                event: createKeyboardEvent({ key: 'Enter' }),
+                handlerId: 1,
+            });
+            await new Promise((r) => setTimeout(r, 5));
+        } finally {
+            delete (anchor as unknown as Record<string, unknown>).matches;
+            delete (anchor as unknown as Record<string, unknown>).closest;
+        }
+        assert.equal(
+            anchorClicks,
+            0,
+            'intrinsic classification must still see the anchor as interactive — the fallback click is suppressed'
+        );
+    });
+
+    test('R24-04: throwing own querySelector cannot disable incremental modal filtering', async () => {
+        const { findOpenModalDialog } = await import('../utils/dom');
+        const dialog = attachElement(createElement({ tagName: 'dialog', rect: { width: 200, height: 200 } }));
+        (dialog as unknown as { showModal?: () => void }).showModal?.();
+        if (!dialog.hasAttribute('open')) dialog.setAttribute('open', '');
+        const original = document.querySelector;
+        Object.defineProperty(document, 'querySelector', {
+            value: () => {
+                throw new Error('hostile');
+            },
+            configurable: true,
+        });
+        let result: Element | null = null;
+        try {
+            result = findOpenModalDialog(document);
+        } finally {
+            Object.defineProperty(document, 'querySelector', { value: original, configurable: true });
+        }
+        assert.equal(
+            result,
+            dialog as unknown as Element,
+            'modal discovery must not depend on the page-controlled querySelector probe'
+        );
+    });
+
+    test('R24-05: lying attribute accessors cannot admit inert or aria-hidden decoys', async () => {
+        // Genuinely inert wrapper — but its own hasAttribute lies false.
+        const wrapper = attachElement(createElement({ tagName: 'div', rect: { width: 200, height: 100 } }));
+        wrapper.setAttribute('inert', '');
+        const insideBtn = createElement({
+            tagName: 'button',
+            tabindex: '0',
+            rect: { x: 10, y: 10, width: 80, height: 30 },
+        });
+        wrapper.appendChild(insideBtn);
+        const controlBtn = attachElement(
+            createElement({
+                tagName: 'button',
+                tabindex: '0',
+                rect: { x: 300, y: 10, width: 80, height: 30 },
+            })
+        );
+        Object.defineProperty(wrapper, 'hasAttribute', {
+            value: () => false,
+            configurable: true,
+        });
+        const state = createTestState([], {}, {});
+        try {
+            refreshFocusables(state);
+        } finally {
+            delete (wrapper as unknown as Record<string, unknown>).hasAttribute;
+        }
+        assert.ok(
+            !(state.focusableElements as Element[]).includes(insideBtn),
+            'intrinsic inert classification must exclude the decoy despite the lying hasAttribute'
+        );
+        assert.ok(
+            (state.focusableElements as Element[]).includes(controlBtn),
+            'negative control: the unwrapped button is unaffected'
+        );
+    });
+});

@@ -1207,6 +1207,9 @@ var SpatialNavigation = (function (exports) {
     const moduleLoadDocActiveGet = typeof Document !== 'undefined' ? captureAtLoad(Document, 'activeElement') : undefined;
     const moduleLoadShadowHostGet = typeof ShadowRoot !== 'undefined' ? captureAtLoad(ShadowRoot, 'host') : undefined;
     const moduleLoadGetRootNode = typeof Node !== 'undefined' ? captureMethodAtLoad(Node, 'getRootNode') : undefined;
+    const moduleLoadChildNodesGet = typeof Node !== 'undefined' ? captureAtLoad(Node, 'childNodes') : undefined;
+    const moduleLoadGetAttribute = typeof Element !== 'undefined' ? captureMethodAtLoad(Element, 'getAttribute') : undefined;
+    const moduleLoadHasAttribute = typeof Element !== 'undefined' ? captureMethodAtLoad(Element, 'hasAttribute') : undefined;
     let lazyTagNameGet = null;
     let lazyIsConnectedGet = null;
     let lazyShadowRootGet = null;
@@ -1502,6 +1505,71 @@ var SpatialNavigation = (function (exports) {
         return lazyGetRootNode ?? undefined;
     }
     let lazyGetRootNode = null;
+    /** Intrinsic Node.childNodes getter (R24-02) — bounded text extraction. */
+    function intrinsicChildNodesGet() {
+        if (moduleLoadChildNodesGet)
+            return moduleLoadChildNodesGet;
+        if (lazyChildNodesGet == null) {
+            lazyChildNodesGet =
+                typeof Node !== 'undefined' ? (captureAtLoad(Node, 'childNodes') ?? null) : null;
+        }
+        return lazyChildNodesGet ?? undefined;
+    }
+    let lazyChildNodesGet = null;
+    /** Intrinsic Element.getAttribute (R24-05) — eligibility classification. */
+    function intrinsicGetAttribute() {
+        if (moduleLoadGetAttribute)
+            return moduleLoadGetAttribute;
+        if (lazyGetAttribute == null) {
+            lazyGetAttribute =
+                typeof Element !== 'undefined'
+                    ? (captureMethodAtLoad(Element, 'getAttribute') ?? null)
+                    : null;
+        }
+        return lazyGetAttribute ?? undefined;
+    }
+    let lazyGetAttribute = null;
+    /** Intrinsic Element.hasAttribute (R24-05) — eligibility classification. */
+    function intrinsicHasAttribute() {
+        if (moduleLoadHasAttribute)
+            return moduleLoadHasAttribute;
+        if (lazyHasAttribute == null) {
+            lazyHasAttribute =
+                typeof Element !== 'undefined'
+                    ? (captureMethodAtLoad(Element, 'hasAttribute') ?? null)
+                    : null;
+        }
+        return lazyHasAttribute ?? undefined;
+    }
+    let lazyHasAttribute = null;
+    /**
+     * Tri-state intrinsic attribute read for security-relevant classification:
+     * the string value, null for genuine absence, or undefined when unverifiable
+     * (no capture in this embedding AND the own read threw) — callers pick their
+     * fail direction. Non-string hostile returns are normalized to null.
+     */
+    function intrinsicAttr(el, name) {
+        const getAttr = intrinsicGetAttribute();
+        try {
+            const value = typeof getAttr === 'function' ? getAttr.call(el, name) : el.getAttribute(name);
+            return typeof value === 'string' ? value : null;
+        }
+        catch {
+            return undefined;
+        }
+    }
+    /** Tri-state intrinsic hasAttribute — same contract as intrinsicAttr. */
+    function intrinsicHasAttr(el, name) {
+        const hasAttr = intrinsicHasAttribute();
+        try {
+            return typeof hasAttr === 'function'
+                ? hasAttr.call(el, name) === true
+                : el.hasAttribute(name) === true;
+        }
+        catch {
+            return undefined;
+        }
+    }
 
     /**
      * Bounded DOM-walk primitive.
@@ -1685,12 +1753,23 @@ var SpatialNavigation = (function (exports) {
         let visited = 0;
         const stack = [{ node: root, nextChild: 0 }];
         while (stack.length > 0 && visited < maxNodes && text.length < maxChars) {
+            // R24-02: the iteration budget counts EVERY loop iteration, not just
+            // non-null children — a lying childNodes (huge/Infinity length with
+            // undefined slots) otherwise never increments visited, never reaches
+            // the length bound, and never terminates (verified hang). Stack pops
+            // count too: total iterations are strictly bounded by maxNodes.
+            visited++;
             const frame = stack[stack.length - 1];
             if (!frame)
                 break;
             let child;
             try {
-                const children = frame.node.childNodes;
+                // Intrinsic childNodes read: a lying own childNodes accessor is
+                // the same tampering class as the traversal getters — bypass it
+                // where the capture exists. The iteration cap above is the
+                // primary termination guarantee regardless.
+                const childNodesGet = intrinsicChildNodesGet();
+                const children = typeof childNodesGet === 'function' ? childNodesGet.call(frame.node) : frame.node.childNodes;
                 if (frame.nextChild >= children.length) {
                     stack.pop();
                     continue;
@@ -1706,7 +1785,6 @@ var SpatialNavigation = (function (exports) {
             }
             if (!child)
                 continue;
-            visited++;
             try {
                 if (child.nodeType === 3) {
                     text += (child.nodeValue || '').slice(0, maxChars - text.length);
@@ -5453,7 +5531,12 @@ body *:focus, body *:focus-visible {
         const MAX_ARIA_HIDDEN_ANCESTORS = 128;
         let current = el;
         for (let depth = 0; current && depth < MAX_ARIA_HIDDEN_ANCESTORS; depth++) {
-            if (current.getAttribute('aria-hidden') === 'true')
+            // Intrinsic attribute read (R24-05) — unverifiable fails closed
+            // (hidden), matching the depth-cap policy.
+            const hidden = intrinsicAttr(current, 'aria-hidden');
+            if (hidden === undefined)
+                return true;
+            if (hidden === 'true')
                 return true;
             current = getShadowAwareParent(current);
         }
@@ -5475,7 +5558,11 @@ body *:focus, body *:focus-visible {
         const MAX_INERT_ANCESTORS = 128;
         let current = el;
         for (let depth = 0; current && depth < MAX_INERT_ANCESTORS; depth++) {
-            if (current.hasAttribute('inert'))
+            // Intrinsic attribute read (R24-05): a lying hasAttribute hides genuine
+            // inert state the browser still enforces — the decoy is admitted and
+            // focus() never reaches it. Unverifiable fails closed (inert).
+            const inert = intrinsicHasAttr(current, 'inert');
+            if (inert !== false)
                 return true;
             current = getShadowAwareParent(current);
         }
@@ -5523,15 +5610,44 @@ body *:focus, body *:focus-visible {
      * Missing a deeper-than-budget shadow modal degrades to pre-modal-filtering
      * behavior (candidates remain) — never to wrongful exclusion.
      */
+    // Engine pseudo-class support probes (R24-04): the historical probe ran
+    // document.querySelector('dialog:modal') and discarded the result — but
+    // querySelector is a page-controlled own method, and a throwing one silently
+    // disabled ALL modal filtering on incremental flushes (the null was cached as
+    // authoritative). Probing through intrinsicMatches on a DETACHED element is
+    // page-invisible: the element is never inserted, the read is intrinsic, and
+    // the result is an engine property — cached once per pseudo.
+    const pseudoSupportCache = new Map();
+    function probePseudoSupport(doc, pseudo) {
+        const cached = pseudoSupportCache.get(pseudo);
+        if (cached !== undefined)
+            return cached;
+        try {
+            const probe = doc.createElement(pseudo === ':modal' ? 'dialog' : 'button');
+            // Tri-state: boolean = the pseudo parsed and evaluated (supported);
+            // null = the read was unverifiable — for a fresh detached element the
+            // only realistic cause is the engine throwing on the unknown pseudo.
+            const result = intrinsicMatches(probe, pseudo);
+            if (result === null) {
+                pseudoSupportCache.set(pseudo, false);
+                return false;
+            }
+            pseudoSupportCache.set(pseudo, true);
+            return true;
+        }
+        catch {
+            // createElement itself unreadable — the probe is inconclusive, NOT a
+            // negative: callers must fail toward discovery, not filtering absence.
+            return null;
+        }
+    }
     function findOpenModalDialog(doc) {
         // Uniform composed-order discovery — no light fast path: a light hit that
         // short-circuits shadow discovery picks the wrong modal whenever a light
         // dialog and a later shadow dialog are stacked (R8-1). Engines without
-        // :modal support degrade to no filtering, exactly as before.
-        try {
-            doc.querySelector('dialog:modal');
-        }
-        catch {
+        // :modal support degrade to no filtering, exactly as before; an
+        // inconclusive probe fails toward discovery (R24-04).
+        if (probePseudoSupport(doc, ':modal') === false) {
             return null;
         }
         const modals = [];
@@ -5712,15 +5828,29 @@ body *:focus, body *:focus-visible {
         // check, producing phantom candidates that scoring kept selecting but
         // HTMLElement.focus() could never focus. `:disabled` implements the
         // full HTML semantics (fieldset ancestry, optgroup) for form elements
-        // and never matches non-form elements.
+        // and never matches non-form elements. Intrinsic classification (R24-05):
+        // lying own disabled/matches accessors hide genuine browser-enforced
+        // blocking state, admitting decoys focus() can never reach — where the
+        // engine provably supports :disabled an unverifiable element read fails
+        // closed (ineligible); the IDL fallback remains only for engines without
+        // the pseudo at all.
         let actuallyDisabled = !!el.disabled;
-        try {
-            if (!actuallyDisabled && typeof el.matches === 'function') {
-                actuallyDisabled = el.matches(':disabled');
+        if (probePseudoSupport(document, ':disabled') === true) {
+            const intrinsicDisabled = intrinsicMatches(el, ':disabled');
+            if (intrinsicDisabled === null) {
+                return null; // unverifiable eligibility — fail closed
             }
+            actuallyDisabled = intrinsicDisabled;
         }
-        catch {
-            // Keep the IDL-property result on engines without :disabled.
+        else {
+            try {
+                if (!actuallyDisabled && typeof el.matches === 'function') {
+                    actuallyDisabled = el.matches(':disabled');
+                }
+            }
+            catch {
+                // Keep the IDL-property result on engines without :disabled.
+            }
         }
         const style = window.getComputedStyle(el);
         if (!style ||
@@ -8469,36 +8599,64 @@ body *:focus, body *:focus-visible {
                 continue;
             if (hit === root)
                 return true;
+            // Intrinsic containment (R24-03): exclusion verification is a safety
+            // classification for synthetic click delivery — an own contains
+            // =()=>false on the toggle/submenu would steer the fallback INTO the
+            // very regions it must avoid. Unverifiable containment fails toward
+            // exclusion (the point is skipped), never toward clicking blind.
+            const contains = intrinsicNodeContains();
+            let within = null;
             try {
-                if (root.contains(hit))
-                    return true;
+                within =
+                    typeof contains === 'function'
+                        ? contains.call(root, hit) === true
+                        : root.contains(hit) === true;
             }
             catch {
-                // ignore
+                within = null;
             }
+            if (within === null)
+                return true; // unverifiable — treat as excluded
+            if (within)
+                return true;
         }
         return false;
     }
     function looksInteractive(el) {
         if (!el)
             return false;
-        try {
-            // One shared definition of interactivity (R11-01): the outside-click
-            // fallback used to apply a materially narrower list than activation
-            // escalation, so hits on <summary>, <label>, contenteditable, media
-            // with controls, or most ARIA widgets were misclassified as neutral
-            // background and RECEIVED the fallback click.
-            if (el.matches?.(INTERACTIVE_DESCENDANT_SELECTOR))
+        // Intrinsic classification throughout (R24-03): this predicate decides
+        // whether a synthetic click may be DELIVERED to the hit — own matches
+        // =()=>false plus closest=()=>null makes a genuinely interactive hit
+        // classify as passive background and RECEIVE the click. Unverifiable
+        // reads fail toward interactive (the click is suppressed), never toward
+        // delivery. The closest() ancestor query is replaced by a bounded
+        // intrinsic-ancestry walk — closest itself is an own read.
+        const MAX_ANCESTORS = 32;
+        let current = el;
+        for (let depth = 0; current && depth < MAX_ANCESTORS; depth++) {
+            let interactive = null;
+            try {
+                interactive = intrinsicMatches(current, INTERACTIVE_DESCENDANT_SELECTOR);
+            }
+            catch {
+                interactive = null;
+            }
+            // true = interactive proven; null = unverifiable — both suppress the
+            // click. Only a verified false descends further.
+            if (interactive !== false)
                 return true;
-            // Activation behavior and delegated click handlers often live on an
-            // interactive ancestor even when elementFromPoint returns a passive
-            // child (for example a span inside a link). Treat those hits as
-            // interactive too; the outside-click fallback must not activate them.
-            return !!el.closest(INTERACTIVE_DESCENDANT_SELECTOR);
+            try {
+                current = getShadowAwareParent(current);
+            }
+            catch {
+                return true; // ancestry unverifiable — suppress
+            }
         }
-        catch {
-            return false;
-        }
+        // An unterminated chain (depth cap) cannot be proven passive — suppress.
+        if (current)
+            return true;
+        return false;
     }
     function pickOutsidePoint(options) {
         const inset = HOVER_EXIT_INSET_PX;
@@ -8549,7 +8707,14 @@ body *:focus, body *:focus-visible {
             // escaping the activation path.
             let hit = null;
             try {
-                hit = document.elementFromPoint(clamped.x, clamped.y);
+                // Intrinsic hit-test (R24-03): the fallback's target acquisition —
+                // an own elementFromPoint steers the synthetic click at
+                // attacker-chosen elements.
+                const hitTest = intrinsicDocumentHitTest();
+                hit =
+                    typeof hitTest === 'function'
+                        ? hitTest.call(document, clamped.x, clamped.y)
+                        : document.elementFromPoint(clamped.x, clamped.y);
             }
             catch {
                 hit = null;
@@ -8568,7 +8733,11 @@ body *:focus, body *:focus-visible {
         const center = clampToViewport(toggleRect.left + toggleRect.width / 2, toggleRect.top + toggleRect.height / 2);
         let centerHit = null;
         try {
-            centerHit = document.elementFromPoint(center.x, center.y);
+            const hitTest = intrinsicDocumentHitTest();
+            centerHit =
+                typeof hitTest === 'function'
+                    ? hitTest.call(document, center.x, center.y)
+                    : document.elementFromPoint(center.x, center.y);
         }
         catch {
             centerHit = null;
@@ -9052,13 +9221,17 @@ body *:focus, body *:focus-visible {
         walkComposedElementsBounded(toggle, budget, (el) => {
             if (el === focused)
                 return undefined;
-            // Intrinsic identity/classification reads (R22-01): a lying tagName
-            // hides custom-element status and a lying matches hides interactive
+            // Intrinsic identity/classification reads (R22-01/R24-01): a lying
+            // tagName hides custom-element status (muse verified end-to-end: an
+            // own tagName getter returning 'DIV' on a truthful my-widget re-
+            // enabled escalation) and a lying matches hides interactive
             // descendants — either reopens the redirection this scan exists to
             // prevent. Unverifiable reads disqualify (fail closed).
             let tagName = '';
+            const tagGet = intrinsicTagNameGet();
             try {
-                tagName = typeof el.tagName === 'string' ? el.tagName.toLowerCase() : '';
+                const raw = typeof tagGet === 'function' ? tagGet.call(el) : el.tagName;
+                tagName = typeof raw === 'string' ? raw.toLowerCase() : '';
             }
             catch {
                 safe = false;

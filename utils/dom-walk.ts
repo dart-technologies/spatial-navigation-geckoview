@@ -16,6 +16,7 @@ import {
     intrinsicParentElementGet,
     intrinsicShadowHostGet,
     intrinsicGetRootNode,
+    intrinsicChildNodesGet,
 } from './intrinsic';
 
 const log = createLogger('DOM');
@@ -200,11 +201,23 @@ export function getBoundedTextContent(root: Node, maxChars = 256, maxNodes = 100
     const stack: Array<{ node: Node; nextChild: number }> = [{ node: root, nextChild: 0 }];
 
     while (stack.length > 0 && visited < maxNodes && text.length < maxChars) {
+        // R24-02: the iteration budget counts EVERY loop iteration, not just
+        // non-null children — a lying childNodes (huge/Infinity length with
+        // undefined slots) otherwise never increments visited, never reaches
+        // the length bound, and never terminates (verified hang). Stack pops
+        // count too: total iterations are strictly bounded by maxNodes.
+        visited++;
         const frame = stack[stack.length - 1];
         if (!frame) break;
         let child: Node | undefined;
         try {
-            const children = frame.node.childNodes;
+            // Intrinsic childNodes read: a lying own childNodes accessor is
+            // the same tampering class as the traversal getters — bypass it
+            // where the capture exists. The iteration cap above is the
+            // primary termination guarantee regardless.
+            const childNodesGet = intrinsicChildNodesGet();
+            const children =
+                typeof childNodesGet === 'function' ? childNodesGet.call(frame.node) : frame.node.childNodes;
             if (frame.nextChild >= children.length) {
                 stack.pop();
                 continue;
@@ -218,7 +231,6 @@ export function getBoundedTextContent(root: Node, maxChars = 256, maxNodes = 100
             continue;
         }
         if (!child) continue;
-        visited++;
         try {
             if (child.nodeType === 3) {
                 text += (child.nodeValue || '').slice(0, maxChars - text.length);

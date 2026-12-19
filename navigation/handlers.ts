@@ -37,7 +37,12 @@ import {
     pickClickPoint,
     resolveComposedHit,
 } from './click_utils';
-import { intrinsicDocumentHitTest, intrinsicNodeContains, intrinsicMatches } from '../utils/intrinsic';
+import {
+    intrinsicDocumentHitTest,
+    intrinsicNodeContains,
+    intrinsicMatches,
+    intrinsicTagNameGet,
+} from '../utils/intrinsic';
 import { walkComposedElementsBounded } from '../utils/dom-walk';
 import { isMenuToggleElement, tryCloseOpenMenuToggle } from './menu_toggle';
 import type { BrowserRuntime } from '../globals';
@@ -350,13 +355,18 @@ function isSafeToggleEscalation(toggle: Element, focused: Element): boolean {
     const budget = { nodes: 1000 };
     walkComposedElementsBounded(toggle, budget, (el) => {
         if (el === focused) return undefined;
-        // Intrinsic identity/classification reads (R22-01): a lying tagName
-        // hides custom-element status and a lying matches hides interactive
+        // Intrinsic identity/classification reads (R22-01/R24-01): a lying
+        // tagName hides custom-element status (muse verified end-to-end: an
+        // own tagName getter returning 'DIV' on a truthful my-widget re-
+        // enabled escalation) and a lying matches hides interactive
         // descendants — either reopens the redirection this scan exists to
         // prevent. Unverifiable reads disqualify (fail closed).
         let tagName = '';
+        const tagGet = intrinsicTagNameGet();
         try {
-            tagName = typeof el.tagName === 'string' ? el.tagName.toLowerCase() : '';
+            const raw =
+                typeof tagGet === 'function' ? tagGet.call(el) : ((el as HTMLElement).tagName as unknown);
+            tagName = typeof raw === 'string' ? raw.toLowerCase() : '';
         } catch {
             safe = false;
             return false;

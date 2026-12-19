@@ -14,6 +14,8 @@ import {
     intrinsicDocumentActiveGet,
     intrinsicTagNameGet,
     intrinsicMatches,
+    intrinsicAttr,
+    intrinsicHasAttr,
 } from './intrinsic';
 import {
     FocusGroup,
@@ -817,7 +819,11 @@ function hasAriaHiddenAncestor(el: Element): boolean {
     const MAX_ARIA_HIDDEN_ANCESTORS = 128;
     let current: Element | null = el;
     for (let depth = 0; current && depth < MAX_ARIA_HIDDEN_ANCESTORS; depth++) {
-        if (current.getAttribute('aria-hidden') === 'true') return true;
+        // Intrinsic attribute read (R24-05) — unverifiable fails closed
+        // (hidden), matching the depth-cap policy.
+        const hidden = intrinsicAttr(current, 'aria-hidden');
+        if (hidden === undefined) return true;
+        if (hidden === 'true') return true;
         current = getShadowAwareParent(current);
     }
     return current !== null;
@@ -839,7 +845,11 @@ function hasInertAncestor(el: Element): boolean {
     const MAX_INERT_ANCESTORS = 128;
     let current: Element | null = el;
     for (let depth = 0; current && depth < MAX_INERT_ANCESTORS; depth++) {
-        if (current.hasAttribute('inert')) return true;
+        // Intrinsic attribute read (R24-05): a lying hasAttribute hides genuine
+        // inert state the browser still enforces — the decoy is admitted and
+        // focus() never reaches it. Unverifiable fails closed (inert).
+        const inert = intrinsicHasAttr(current, 'inert');
+        if (inert !== false) return true;
         current = getShadowAwareParent(current);
     }
     return current !== null;
@@ -887,14 +897,43 @@ function topmostModal(modals: Element[]): Element | null {
  * Missing a deeper-than-budget shadow modal degrades to pre-modal-filtering
  * behavior (candidates remain) — never to wrongful exclusion.
  */
+// Engine pseudo-class support probes (R24-04): the historical probe ran
+// document.querySelector('dialog:modal') and discarded the result — but
+// querySelector is a page-controlled own method, and a throwing one silently
+// disabled ALL modal filtering on incremental flushes (the null was cached as
+// authoritative). Probing through intrinsicMatches on a DETACHED element is
+// page-invisible: the element is never inserted, the read is intrinsic, and
+// the result is an engine property — cached once per pseudo.
+const pseudoSupportCache = new Map<string, boolean>();
+function probePseudoSupport(doc: Document, pseudo: string): boolean | null {
+    const cached = pseudoSupportCache.get(pseudo);
+    if (cached !== undefined) return cached;
+    try {
+        const probe = doc.createElement(pseudo === ':modal' ? 'dialog' : 'button');
+        // Tri-state: boolean = the pseudo parsed and evaluated (supported);
+        // null = the read was unverifiable — for a fresh detached element the
+        // only realistic cause is the engine throwing on the unknown pseudo.
+        const result = intrinsicMatches(probe, pseudo);
+        if (result === null) {
+            pseudoSupportCache.set(pseudo, false);
+            return false;
+        }
+        pseudoSupportCache.set(pseudo, true);
+        return true;
+    } catch {
+        // createElement itself unreadable — the probe is inconclusive, NOT a
+        // negative: callers must fail toward discovery, not filtering absence.
+        return null;
+    }
+}
+
 export function findOpenModalDialog(doc: Document): Element | null {
     // Uniform composed-order discovery — no light fast path: a light hit that
     // short-circuits shadow discovery picks the wrong modal whenever a light
     // dialog and a later shadow dialog are stacked (R8-1). Engines without
-    // :modal support degrade to no filtering, exactly as before.
-    try {
-        doc.querySelector('dialog:modal');
-    } catch {
+    // :modal support degrade to no filtering, exactly as before; an
+    // inconclusive probe fails toward discovery (R24-04).
+    if (probePseudoSupport(doc, ':modal') === false) {
         return null;
     }
     const modals: Element[] = [];
@@ -1071,14 +1110,27 @@ function buildEligibleFocusableEntry(
     // check, producing phantom candidates that scoring kept selecting but
     // HTMLElement.focus() could never focus. `:disabled` implements the
     // full HTML semantics (fieldset ancestry, optgroup) for form elements
-    // and never matches non-form elements.
+    // and never matches non-form elements. Intrinsic classification (R24-05):
+    // lying own disabled/matches accessors hide genuine browser-enforced
+    // blocking state, admitting decoys focus() can never reach — where the
+    // engine provably supports :disabled an unverifiable element read fails
+    // closed (ineligible); the IDL fallback remains only for engines without
+    // the pseudo at all.
     let actuallyDisabled = !!(el as HTMLButtonElement).disabled;
-    try {
-        if (!actuallyDisabled && typeof el.matches === 'function') {
-            actuallyDisabled = el.matches(':disabled');
+    if (probePseudoSupport(document, ':disabled') === true) {
+        const intrinsicDisabled = intrinsicMatches(el, ':disabled');
+        if (intrinsicDisabled === null) {
+            return null; // unverifiable eligibility — fail closed
         }
-    } catch {
-        // Keep the IDL-property result on engines without :disabled.
+        actuallyDisabled = intrinsicDisabled;
+    } else {
+        try {
+            if (!actuallyDisabled && typeof el.matches === 'function') {
+                actuallyDisabled = el.matches(':disabled');
+            }
+        } catch {
+            // Keep the IDL-property result on engines without :disabled.
+        }
     }
 
     const style = window.getComputedStyle(el);

@@ -9,7 +9,13 @@
  */
 
 import { safeGetAttr } from '../utils/json';
-import { safeIsConnected } from '../utils/intrinsic';
+import {
+    safeIsConnected,
+    intrinsicMatches,
+    intrinsicNodeContains,
+    intrinsicDocumentHitTest,
+} from '../utils/intrinsic';
+import { getShadowAwareParent } from '../utils/dom-walk';
 import { safeGetBoundingClientRect } from '../core/geometry';
 import { INTERACTIVE_DESCENDANT_SELECTOR } from './handlers';
 import { describeElement } from '../utils/dom';
@@ -255,32 +261,57 @@ function isWithinAny(hit: Element | null, roots: Array<Element | null | undefine
     for (const root of roots) {
         if (!root) continue;
         if (hit === root) return true;
+        // Intrinsic containment (R24-03): exclusion verification is a safety
+        // classification for synthetic click delivery — an own contains
+        // =()=>false on the toggle/submenu would steer the fallback INTO the
+        // very regions it must avoid. Unverifiable containment fails toward
+        // exclusion (the point is skipped), never toward clicking blind.
+        const contains = intrinsicNodeContains();
+        let within: boolean | null = null;
         try {
-            if (root.contains(hit)) return true;
+            within =
+                typeof contains === 'function'
+                    ? contains.call(root, hit) === true
+                    : root.contains(hit) === true;
         } catch {
-            // ignore
+            within = null;
         }
+        if (within === null) return true; // unverifiable — treat as excluded
+        if (within) return true;
     }
     return false;
 }
 
 function looksInteractive(el: Element | null): boolean {
     if (!el) return false;
-    try {
-        // One shared definition of interactivity (R11-01): the outside-click
-        // fallback used to apply a materially narrower list than activation
-        // escalation, so hits on <summary>, <label>, contenteditable, media
-        // with controls, or most ARIA widgets were misclassified as neutral
-        // background and RECEIVED the fallback click.
-        if (el.matches?.(INTERACTIVE_DESCENDANT_SELECTOR)) return true;
-        // Activation behavior and delegated click handlers often live on an
-        // interactive ancestor even when elementFromPoint returns a passive
-        // child (for example a span inside a link). Treat those hits as
-        // interactive too; the outside-click fallback must not activate them.
-        return !!el.closest(INTERACTIVE_DESCENDANT_SELECTOR);
-    } catch {
-        return false;
+    // Intrinsic classification throughout (R24-03): this predicate decides
+    // whether a synthetic click may be DELIVERED to the hit — own matches
+    // =()=>false plus closest=()=>null makes a genuinely interactive hit
+    // classify as passive background and RECEIVE the click. Unverifiable
+    // reads fail toward interactive (the click is suppressed), never toward
+    // delivery. The closest() ancestor query is replaced by a bounded
+    // intrinsic-ancestry walk — closest itself is an own read.
+    const MAX_ANCESTORS = 32;
+    let current: Element | null = el;
+    for (let depth = 0; current && depth < MAX_ANCESTORS; depth++) {
+        let interactive: boolean | null = null;
+        try {
+            interactive = intrinsicMatches(current, INTERACTIVE_DESCENDANT_SELECTOR);
+        } catch {
+            interactive = null;
+        }
+        // true = interactive proven; null = unverifiable — both suppress the
+        // click. Only a verified false descends further.
+        if (interactive !== false) return true;
+        try {
+            current = getShadowAwareParent(current);
+        } catch {
+            return true; // ancestry unverifiable — suppress
+        }
     }
+    // An unterminated chain (depth cap) cannot be proven passive — suppress.
+    if (current) return true;
+    return false;
 }
 
 function pickOutsidePoint(options: {
@@ -341,7 +372,14 @@ function pickOutsidePoint(options: {
         // escaping the activation path.
         let hit: Element | null = null;
         try {
-            hit = document.elementFromPoint(clamped.x, clamped.y);
+            // Intrinsic hit-test (R24-03): the fallback's target acquisition —
+            // an own elementFromPoint steers the synthetic click at
+            // attacker-chosen elements.
+            const hitTest = intrinsicDocumentHitTest();
+            hit =
+                typeof hitTest === 'function'
+                    ? hitTest.call(document, clamped.x, clamped.y)
+                    : document.elementFromPoint(clamped.x, clamped.y);
         } catch {
             hit = null;
         }
@@ -362,7 +400,11 @@ function pickOutsidePoint(options: {
     );
     let centerHit: Element | null = null;
     try {
-        centerHit = document.elementFromPoint(center.x, center.y);
+        const hitTest = intrinsicDocumentHitTest();
+        centerHit =
+            typeof hitTest === 'function'
+                ? hitTest.call(document, center.x, center.y)
+                : document.elementFromPoint(center.x, center.y);
     } catch {
         centerHit = null;
     }

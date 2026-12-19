@@ -39,6 +39,9 @@ type NextSiblingGet = (this: Element) => Element | null;
 type ParentElementGet = (this: Node) => Element | null;
 type ShadowHostGet = (this: ShadowRoot) => Element | null;
 type GetRootNodeFn = (this: Node) => Node;
+type ChildNodesGet = (this: Node) => NodeListOf<ChildNode>;
+type GetAttributeFn = (this: Element, name: string) => string | null;
+type HasAttributeFn = (this: Element, name: string) => boolean;
 
 const moduleLoadTagNameGet: TagNameGet | undefined =
     typeof Element !== 'undefined' ? captureAtLoad<TagNameGet>(Element, 'tagName') : undefined;
@@ -98,6 +101,12 @@ const moduleLoadShadowHostGet: ShadowHostGet | undefined =
     typeof ShadowRoot !== 'undefined' ? captureAtLoad<ShadowHostGet>(ShadowRoot, 'host') : undefined;
 const moduleLoadGetRootNode: GetRootNodeFn | undefined =
     typeof Node !== 'undefined' ? captureMethodAtLoad<GetRootNodeFn>(Node, 'getRootNode') : undefined;
+const moduleLoadChildNodesGet: ChildNodesGet | undefined =
+    typeof Node !== 'undefined' ? captureAtLoad<ChildNodesGet>(Node, 'childNodes') : undefined;
+const moduleLoadGetAttribute: GetAttributeFn | undefined =
+    typeof Element !== 'undefined' ? captureMethodAtLoad<GetAttributeFn>(Element, 'getAttribute') : undefined;
+const moduleLoadHasAttribute: HasAttributeFn | undefined =
+    typeof Element !== 'undefined' ? captureMethodAtLoad<HasAttributeFn>(Element, 'hasAttribute') : undefined;
 
 let lazyTagNameGet: TagNameGet | null | undefined = null;
 let lazyIsConnectedGet: IsConnectedGet | null | undefined = null;
@@ -391,3 +400,68 @@ export function intrinsicGetRootNode(): GetRootNodeFn | undefined {
     return lazyGetRootNode ?? undefined;
 }
 let lazyGetRootNode: GetRootNodeFn | null | undefined = null;
+
+/** Intrinsic Node.childNodes getter (R24-02) — bounded text extraction. */
+export function intrinsicChildNodesGet(): ChildNodesGet | undefined {
+    if (moduleLoadChildNodesGet) return moduleLoadChildNodesGet;
+    if (lazyChildNodesGet == null) {
+        lazyChildNodesGet =
+            typeof Node !== 'undefined' ? (captureAtLoad<ChildNodesGet>(Node, 'childNodes') ?? null) : null;
+    }
+    return lazyChildNodesGet ?? undefined;
+}
+let lazyChildNodesGet: ChildNodesGet | null | undefined = null;
+
+/** Intrinsic Element.getAttribute (R24-05) — eligibility classification. */
+export function intrinsicGetAttribute(): GetAttributeFn | undefined {
+    if (moduleLoadGetAttribute) return moduleLoadGetAttribute;
+    if (lazyGetAttribute == null) {
+        lazyGetAttribute =
+            typeof Element !== 'undefined'
+                ? (captureMethodAtLoad<GetAttributeFn>(Element, 'getAttribute') ?? null)
+                : null;
+    }
+    return lazyGetAttribute ?? undefined;
+}
+let lazyGetAttribute: GetAttributeFn | null | undefined = null;
+
+/** Intrinsic Element.hasAttribute (R24-05) — eligibility classification. */
+export function intrinsicHasAttribute(): HasAttributeFn | undefined {
+    if (moduleLoadHasAttribute) return moduleLoadHasAttribute;
+    if (lazyHasAttribute == null) {
+        lazyHasAttribute =
+            typeof Element !== 'undefined'
+                ? (captureMethodAtLoad<HasAttributeFn>(Element, 'hasAttribute') ?? null)
+                : null;
+    }
+    return lazyHasAttribute ?? undefined;
+}
+let lazyHasAttribute: HasAttributeFn | null | undefined = null;
+
+/**
+ * Tri-state intrinsic attribute read for security-relevant classification:
+ * the string value, null for genuine absence, or undefined when unverifiable
+ * (no capture in this embedding AND the own read threw) — callers pick their
+ * fail direction. Non-string hostile returns are normalized to null.
+ */
+export function intrinsicAttr(el: Element, name: string): string | null | undefined {
+    const getAttr = intrinsicGetAttribute();
+    try {
+        const value = typeof getAttr === 'function' ? getAttr.call(el, name) : el.getAttribute(name);
+        return typeof value === 'string' ? value : null;
+    } catch {
+        return undefined;
+    }
+}
+
+/** Tri-state intrinsic hasAttribute — same contract as intrinsicAttr. */
+export function intrinsicHasAttr(el: Element, name: string): boolean | undefined {
+    const hasAttr = intrinsicHasAttribute();
+    try {
+        return typeof hasAttr === 'function'
+            ? hasAttr.call(el, name) === true
+            : el.hasAttribute(name) === true;
+    } catch {
+        return undefined;
+    }
+}
