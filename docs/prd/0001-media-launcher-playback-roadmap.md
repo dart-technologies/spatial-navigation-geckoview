@@ -1,0 +1,437 @@
+# PRD 0001 — Media Launcher Playback: Remote-First Navigation
+
+| | |
+|---|---|
+| **Status** | Draft for review |
+| **Author** | Devin (Dart Software Factory) |
+| **Date** | 2026-12-19 |
+| **Product** | `@dart-technologies/spatial-navigation-geckoview` |
+| **Baseline** | v3.2.0 + hardening arc (main @ `2619770`) |
+| **Scope** | Next sprint (detailed) + versioning roadmap through two subsequent major releases (directional) |
+
+---
+
+## 1. Context and thesis
+
+Spatial navigation is the load-bearing input layer of every screen a
+remote control touches. The extension today is a *general-purpose*
+WICG-compatible spatial navigation engine — geometrically accurate,
+hardened to an adversarial standard, and form-factor aware (the `tv`
+preset). But "general purpose" means the specific interaction patterns of
+**media launcher playback** — the dominant use case for GeckoView hosts on
+Android TV and AAOS — have never been designed for as a first-class
+workload.
+
+The thesis of this roadmap: **the remote is not a keyboard.** A handheld
+D-pad remote differs from keyboard input in ways the current architecture
+treats as edge cases rather than the primary design constraint:
+
+1. **Held keys are the norm, not the exception.** Users hold Right to
+   glide across a rail; they hold Down to scan a list. Genuine key-repeat
+   is the dominant input frequency — and today the anti-amplification
+   suppression (50 ms same-key threshold, written for hostile synthetic
+   input) eats genuine hardware repeats whole.
+2. **There are only five buttons that matter** — Up/Down/Left/Right/OK —
+   plus a small media-key cluster (play/pause, fast-forward, rewind, stop)
+   whose semantics are *positional*, not navigational: play/pause must work
+   no matter where focus sits.
+3. **Content outnumbers viewport 100:1.** Rails are long, virtualized, and
+   lazy. Navigation across virtualization boundaries is the defining
+   correctness problem of media browsing, and it is barely a solved problem
+   anywhere in the industry.
+4. **Playback is a mode, not a page.** Transport overlays appear and
+   vanish on timers; focus is constantly being invalidated by the UI
+   itself. The extension already survives hostile invalidation — the
+   playback overlay is the *benign* version of the same problem and should
+   reuse the same machinery deliberately.
+
+Nothing in this document proposes weakening the hardening posture. Every
+feature ships through the same gate: Devin Review convergence, mutation-
+proven regression tests, real-browser e2e, and the full exit-code gate.
+
+## 2. Goals and non-goals
+
+### Goals (next sprint)
+
+- **G1.** Held-key navigation is smooth and correct on genuine hardware
+  repeat — without re-opening the synthetic-amplification hole the
+  suppression exists to close.
+- **G2.** Long-press is a first-class, distinguishable input gesture for
+  both activation keys (context menus on tiles) and directional keys
+  (accelerated traversal).
+- **G3.** Rail ergonomics match platform expectations: per-rail focus
+  memory, correct edge behavior, scroll alignment that keeps the focused
+  tile in the visible band without jank.
+- **G4.** Playback-overlay focus recovery is deterministic: when the
+  transport overlay hides the focused control, focus lands somewhere
+  sensible and returns correctly on re-show.
+- **G5.** A media-launcher reference fixture exercises all of the above in
+  real Chromium e2e — the bar this project set is real-browser proof, and
+  the sprint output must meet it.
+
+### Goals (roadmap)
+
+- **G6.** A media-input protocol surface so GeckoView hosts can route
+  Android remote keycodes (media keys, colored keys) into the page with
+  documented semantics.
+- **G7.** Virtualization-aware navigation: correct directional behavior
+  when candidates leave/enter the DOM across rail scrolling.
+- **G8.** AAOS-specific integration patterns documented and proven in an
+  automotive emulator lane.
+
+### Non-goals
+
+- **N1. Playback itself.** Media decoding, ExoPlayer/Media3 integration,
+  DRM, media sessions — the launcher app and host own playback; the
+  extension owns *navigation and input semantics* only.
+- **N2. Voice/search input.** Deliberately out of scope for the major
+  releases covered here; noted as a 5.0-era consideration.
+- **N3. Touch interaction quality.** Touch already works; the remote is
+  the unsupported input class, and this roadmap is unapologetically
+  remote-first.
+- **N4. TV web-platform emulation.** The extension does not polyfill TV
+  media APIs; pages targeting the launcher use case use standard web
+  platform surfaces.
+
+## 3. Personas and use cases
+
+### Personas
+
+- **Riley — the viewer.** Sits ten feet from the screen, holds the remote,
+  navigates by feel. Never sees a cursor. Forgives nothing: one swallowed
+  keypress or one focus jump to nowhere and the app "feels broken."
+- **Marisol — the launcher developer.** Builds the media launcher as a web
+  app inside the GeckoView host. Wants platform-convergent behavior
+  (Android TV users already know how rails behave) without writing
+  navigation logic.
+- **Gordon — the host integrator.** Embeds GeckoView in the Android/AAOS
+  shell, owns keycode routing from the input system to the web layer.
+  Wants a documented contract, not a behavior they must reverse-engineer.
+
+### Use cases
+
+**UC1 — Rail browsing (home launcher).** Riley scrolls vertically to a
+rail ("Continue Watching"), then horizontally across twenty tiles. The
+rail remembers his position when he leaves and returns vertically. At the
+rail's end, focus either stops or wraps per the launcher's design — and
+holding Right glides across tiles at a comfortable, accelerating rhythm
+rather than stuttering or jumping.
+
+**UC2 — Entering playback.** Riley presses OK on a tile. Playback starts
+full-screen. The transport overlay is hidden. He presses any D-pad key:
+the overlay appears *with focus already on the primary control*
+(play/pause). After five idle seconds the overlay hides; focus does not
+strand — it returns to a defined resting state. When he presses Back, he
+lands on the exact tile he started from, scroll position intact.
+
+**UC3 — Seek and transport.** On the seek bar, Left/Right seek by
+increments; *holding* accelerates. Play/pause works from the media key
+even when focus is on the episode list. Fast-forward/rewind keys step
+through standard speed tiers (2×/4×/10×) without focus ever leaving the
+transport zone.
+
+**UC4 — Long-press context actions.** Riley long-presses OK on a tile and
+gets the context menu (remove from row, more like this). The long-press is
+distinguishable from repeated short presses — three quick OK presses never
+trigger it, one held press always does.
+
+**UC5 — Live catalog density.** The launcher renders thousands of tiles
+across dozens of virtualized rails. Riley's traversal never stalls, never
+loses focus into an unrendered region, and never selects a tile that has
+been recycled out from under him.
+
+**UC6 — Automotive passenger display (AAOS).** The same launcher runs in
+the car's rear-seat or parked-front display. Input arrives through the
+vehicle's rotary controller or touchpad-with-focus semantics rather than a
+handheld remote — the same navigation contract holds because the host
+maps input into the documented protocol.
+
+## 4. Sprint scope — detailed requirements
+
+Duration assumption: one sprint (~2–3 weeks of factory capacity). Every
+requirement carries acceptance criteria verifiable in the project's
+existing gate discipline.
+
+### R1 — Genuine hardware repeat must survive amplification suppression
+
+**Problem.** `RAPID_REPEAT_THRESHOLD_MS = 50` suppresses same-key events
+arriving within 50 ms of the previous one, for navigation and activation
+keys. Android key-repeat for a held D-pad key typically starts after a
+~400–500 ms delay and then fires every 25–50 ms — meaning the current
+suppression treats *genuine held-key input as hostile input* and swallows
+most of it. Rail gliding (UC1) is effectively broken on real hardware
+today. The suppression exists because hostile pages can synthesize
+amplified key streams — the fix must discriminate, not remove.
+
+**Design.** Browsers and embedded platforms set `KeyboardEvent.repeat =
+true` on genuine auto-repeated key events; hostile synthetic dispatch
+(`new KeyboardEvent(...)`) defaults `repeat` to false *and is already
+untrusted at the dispatch level*. The discrimination architecture:
+
+1. Events with `repeat === true` bypass the rapid-repeat suppression —
+   they are the platform's own attestation of held-key state.
+2. The suppression continues to apply to `repeat === false` bursts, which
+   is where synthetic amplification actually lives.
+3. Verify `repeat` semantics in both lanes of the input pipeline: the
+   Playwright/Chromium e2e harness (validates the engine-side contract)
+   and, critically, the GeckoView on-device path where Android key events
+   are injected into Gecko — if the embedded input chain drops the flag
+   (a real risk in host pipelines), the host integration contract must
+   specify it, and the fallback heuristic is direction-key rate-limiting
+   at a *navigation-cost* budget rather than a flat suppression.
+4. The hostile-input analysis must be re-adjudicated in writing: does
+   trusting `repeat` re-open anything? (Answer to verify: hostile pages
+   cannot set `repeat: true` into a *trusted* event chain — synthetic
+   events are already excluded from privileged behavior wholesale; the
+   suppression specifically protects cost amplification from *trusted*
+   rapid input, so the residual is a user holding a key very fast, which
+   is the use case itself.)
+
+**Acceptance criteria.**
+- In real Chromium e2e: a simulated held Right key (keydown at 40 ms
+  intervals with `repeat: true`) advances focus across ≥ 10 consecutive
+  tiles without loss.
+- The synthetic-amplification regression tests (trusted-input rounds)
+  continue to pass unmodified in behavior: `repeat: false` bursts remain
+  suppressed.
+- Written adjudication of the trust analysis lands in the commit message
+  and the skill if it generalizes.
+
+### R2 — Long-press as a first-class gesture
+
+**Problem.** Nothing distinguishes "OK held for 800 ms" from "OK pressed
+thrice." Launchers universally use long-press for context menus (UC4);
+today integrators must reimplement detection per-page against key events
+the extension partially consumes.
+
+**Design.** Extension-level long-press detection with an event surface,
+not a page-level reinvention:
+
+- The extension already owns keydown/keyup lifecycle for activation keys.
+  Add `longPressThresholdMs` (default 600 ms) config; when an activation
+  key is held past threshold, dispatch a cancellable
+  `spatialNavigationLongPress` CustomEvent at the focused element with
+  the original key identity — once per hold, at threshold crossing, with
+  repeat events in between not re-firing it.
+- Directional long-press does *not* emit this event; directional holding
+  is accelerated traversal (R1), and conflating the two would misfire
+  context menus during rail glides.
+- Keyup before threshold = ordinary activation, unchanged. The detection
+  state machine must respect the existing event-lock ownership machinery
+  (one installation, atomic lock) and the hostile-input rules (synthetic
+  keydown/keyup pairs cannot simulate holds — the existing
+  trusted-event gates already cover this; extend the regression tests).
+- Timer hygiene: the long-press timer uses the intrinsic monotonic clock
+  domain — this is exactly the writer/reader coherence class the factory
+  distilled; the implementation must pass a clock-domain review checklist
+  before merge.
+
+**Acceptance criteria.**
+- Unit: threshold-crossing fires exactly once per hold; pre-threshold
+  keyup fires never; rapid short presses never fire it; keyup after
+  threshold does not double-fire.
+- Real-browser e2e: long-press on a fixture tile opens the fixture's
+  context menu; three rapid presses do not.
+- Clock-domain field-centric audit included in the PR description.
+
+### R3 — Rail ergonomics package
+
+**Problem.** Pieces exist (focus groups with `remember`, boundary modes,
+snap-aware scroll alignment via CSS properties) but they have never been
+integrated, validated, or documented as a rail architecture. Marisol
+should get correct rail behavior from markup patterns, not bespoke wiring.
+
+**Design.**
+
+1. **Rail markup contract** — document and validate the canonical
+   pattern: container `data-focus-group="rail-N;boundary=contain;
+   remember=true"`, tiles as focusable members, horizontal-only override
+   via group-level axis hints where supported (investigate: boundary
+   behavior already suppresses exits; vertical escape *within* a rail is
+   desirable — the contract is "contain horizontally, free vertically,"
+   which may need a new boundary mode `contain-axis`).
+2. **Edge behavior verification** — at rail end with `boundary=contain`,
+   focus stays; with wrap, focus wraps to the rail start *without*
+   scrolling the page vertically (scroll-into-view must remain
+   horizontal-only within the rail container — verify `block: 'nearest'`
+   propagation).
+3. **Scroll alignment** — validate the existing CSS snap alignment path
+   against real launcher geometry: partially-visible peek tiles must be
+   reachable without double-press; the scroll must settle predictably so
+   tile N+1 is always the geometric winner of Right.
+4. **Focus memory on return** — vertical re-entry into a rail restores
+   the remembered tile (exists via `enterMode=last`); verify under
+   virtualization where the remembered tile may have been recycled out
+   of the DOM and back — identity must be element-identity, not index
+   memory (document the limitation: full virtualization memory is 4.0
+   territory, see R6 roadmap).
+
+**Acceptance criteria.**
+- Real-browser fixture: three rails × eight tiles, vertical movement
+  preserves per-rail memory, horizontal containment is exact, peek tile
+  reachable in one press from rail start.
+- The rail markup contract lands in `docs/` with a copy-paste example.
+
+### R4 — Playback-overlay focus recovery
+
+**Problem.** Transport overlays appear/disappear on idle timers. The
+extension already recovers when focused elements vanish (`ensureValidFocus`
+machinery) — but the *correct* playback behavior is more specific:
+overlay-show should seize focus onto the primary control; overlay-hide
+should return focus to a defined resting state; and a media-key press
+with hidden overlay should both show it *and* act.
+
+**Design.** Integrator-facing focus orchestration primitives rather than
+extension-internal magic: the launcher controls its overlay lifecycle;
+what the extension must guarantee is (a) deterministic focus recovery
+when the focused control becomes ineligible, (b) correct modal/trap
+behavior while the overlay is visible, (c) documented sequencing so the
+launcher's show/hide code triggers scan convergence without racing the
+mutation debounce. Sprint scope is validation + documentation + fixing
+the gaps the validation exposes — with one deliberate feature: a
+`focusRestingElement` config/selector defining where focus rests when
+nothing else is valid (playback surface root).
+
+**Acceptance criteria.**
+- Real-browser fixture: overlay auto-hide/show cycle driven by a timer;
+  focus never strands on an invisible control; re-show lands on the
+  primary control in one keypress.
+- Documented integrator sequencing in `docs/` (show → scan convergence →
+  focus assertion).
+
+### R5 — Media-launcher reference fixture and e2e suite
+
+**Problem.** The e2e fixtures are feature-oriented, not use-case-oriented.
+The sprint's regression-proof artifact is a realistic launcher fixture.
+
+**Design.** A new `e2e/fixtures/launcher.html`: three virtualized-ish
+rails, a playback detail page with auto-hiding transport overlay, a seek
+bar, a context-menu long-press surface, remote-key simulation helpers.
+The fixture becomes the permanent home of media-launcher e2e and the
+reference integration Marisol copies.
+
+**Acceptance criteria.**
+- All R1–R4 acceptance tests live in this fixture.
+- Fixture does not geometrically perturb the existing behavior fixture
+  (the lesson from the slotted-modal addition — new file, not new
+  sections).
+
+## 5. Versioning roadmap
+
+The sprint's output is additive and backward-compatible. The majors are
+where the architecture consolidates.
+
+### v3.3.0 — "Remote ergonomics" (end of next sprint)
+
+Additive minor. Contents: R1–R5 above. No breaking changes; config keys
+are additive; the messaging protocol is untouched. Release gate: full
+factory gate + Devin Review convergence, per policy.
+
+**Milestones:**
+- M3.3.1 (week 1): R1 + R2 landed with regression proofs.
+- M3.3.2 (week 2): R3 + R4 validation, gaps fixed.
+- M3.3.3 (week 3): R5 fixture complete, review convergence, release.
+
+### v4.0.0 — "Media input architecture" (following quarter)
+
+Breaking major. The theme: input semantics become explicit architecture
+rather than emergent behavior.
+
+**Candidate breaking changes (each requires its own mini-RFC before commit):**
+- **Messaging protocol v2.** New outbound types for playback-relevant
+  events (`focusZoneChange`, `playbackOverlayState`); inbound command
+  surface for host-driven key routing with an explicit key-routing table
+  — which Android keycodes reach the page, which the host intercepts,
+  which the extension consumes. Versioned protocol negotiation replaces
+  probe-and-lock-only host detection.
+- **Config schema v2.** Preset composition instead of single-preset
+  selection (`applyPreset(['tv', 'media-launcher'], overrides)`);
+  removal of legacy spellings (`enter=` in favor of `enterMode=`);
+  deprecated config keys dropped with a documented migration.
+- **Long-press/gesture API generalization** — the sprint's single
+  long-press event becomes a configurable gesture surface (press-and-hold
+  tiers, repeat acceleration curves).
+
+**Milestones:**
+- M4.1: protocol v2 mini-RFC + host integration spec published for review.
+- M4.2: config schema v2 + migration guide.
+- M4.3: implementation complete behind the versioned protocol.
+- M4.4: reference host (flutter-geckoview) integration proven in a real
+  app; review convergence; release.
+
+### v5.0.0 — "Catalog-scale navigation" (subsequent)
+
+Breaking major. The theme: correctness and performance when content
+vastly outnumbers viewport — the unsolved problem of media browsing.
+
+**Directional scope (expected to refine during 4.x operation):**
+- **Virtualization-aware navigation.** Position-identity memory
+  independent of element identity (rails remember *positions*, restoring
+  the correct re-rendered element); predictive candidate handling at
+  virtualization boundaries; integration contracts for the major
+  virtualization libraries.
+- **Catalog-scale performance architecture.** Incremental scoring
+  rather than full re-evaluation; scan partitioning across frames;
+  navigation latency targets at 10k+ tile density with measurement
+  infrastructure in CI.
+- **Input modality unification.** Rotary controllers, touchpad-focus,
+  and remote input unified under one navigation contract (the AAOS use
+  case generalizes).
+
+**Milestones:** to be drafted in the 4.0 post-release retrospective —
+this PRD deliberately does not over-commit a two-major horizon.
+
+## 6. Metrics and success criteria
+
+- **Remote input fidelity:** zero swallowed genuine held-key repeats in
+  the reference fixture at hardware-realistic repeat rates.
+- **Navigation latency:** p95 directional move < 5 ms at 1k focusables
+  (already benchmarked) and < 16 ms (one frame) at catalog density in
+  the 5.0 measurement harness.
+- **Focus correctness:** zero focus-strand events across the playback
+  overlay lifecycle fixture in CI.
+- **Integrator effort:** a launcher implementing rails + playback overlay
+  against the documented contracts requires zero custom navigation code —
+  validated by building exactly such a fixture using only public API.
+
+## 7. Risks and mitigations
+
+| Risk | Mitigation |
+|---|---|
+| `event.repeat` is not faithfully delivered through the GeckoView input pipeline | Verify in both the Chromium harness and the on-device GeckoView lane first (R1 step 3); if absent, the host contract specifies injection flags — do not ship heuristic guesswork |
+| Repeat bypass re-opens amplification costs | Written trust adjudication in R1; the benchmark gate measures scan cost; rate-limiting fallback designed before merge |
+| Long-press conflicts with existing rapid-repeat suppression and event locking | The state machine is designed against the locking machinery explicitly; adversarial review round required before merge |
+| Rail boundary-mode addition (`contain-axis`) complicates group semantics | Mini-RFC inside the sprint PR; if semantics fork grows past one new mode, defer to 4.0 config schema |
+| Virtualization promises leak into sprint scope | Sprint validates memory under *re-creation* only; true position-identity memory is explicitly 5.0 |
+| Automotive input heterogeneity | AAOS lane is validation-only in this roadmap; unification is a 5.0 theme, not a promise |
+
+## 8. Open questions for the owner
+
+1. **Host keycode inventory.** Which Android keycodes do the target hosts
+   actually receive today? The media-key surface depends on what the
+   input pipeline delivers — needs a host-side audit before 4.0 M4.1.
+2. **Reference launcher.** Is there an existing internal launcher app to
+   integrate against for 4.0 M4.4, or is the fixture the reference?
+3. **AAOS priority.** How soon does the automotive passenger-display use
+   case need to be real? It is positioned as 5.0-era here; pull forward
+   if it is revenue-adjacent.
+4. **Breaking-change appetite.** v4.0 as drafted breaks config schema and
+   messaging protocol in the same release — split into two majors if
+   integrator migration cost is a concern.
+5. **Hardware access.** Is a physical Android TV / remote rig available
+   for manual validation, or is Chromium-simulated input the validation
+   ceiling for now?
+
+## 9. Process notes
+
+- Every feature ships through the factory gate: Devin Review convergence
+  (reviewer of record), mutation-proven regression tests, real-browser
+  e2e, exit-code-authoritative full gate. No exceptions for "UX-only"
+  features — the flat-tree coherence arc demonstrated that UX paths are
+  where coherence defects live.
+- The clock-domain checklist (field-centric writer audit, zero-init
+  polarity, capture realm) applies to R2 by design and any future
+  timer-bearing feature.
+- This PRD itself was drafted against the merged post-hardening baseline
+  (`2619770`); version references and state descriptions are accurate as
+  of 2026-12-19.
