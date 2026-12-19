@@ -286,7 +286,7 @@ describe('GeckoViewMessagingAdapter', () => {
         // BOTH methods exposed, the adapter must not even attempt the direct
         // transport by default.
         let directAttempts = 0;
-        let relayed: unknown[] = [];
+        const relayed: unknown[] = [];
         await withMockBrowser(
             {
                 sendNativeMessage: async () => {
@@ -320,7 +320,7 @@ describe('GeckoViewMessagingAdapter', () => {
         // Opted-into-direct deployments still recover when the session
         // transport definitively fails — rejection must not retry the same
         // broken transport forever.
-        let relayed: unknown[] = [];
+        const relayed: unknown[] = [];
         await withMockBrowser(
             {
                 sendNativeMessage: async () => {

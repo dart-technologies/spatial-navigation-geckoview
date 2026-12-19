@@ -2200,7 +2200,7 @@ var SpatialNavigation = (function (exports) {
         catch {
             return null; // unreadable hop — fail closed for containment consumers
         }
-        let parent = null;
+        let parent;
         const parentGet = intrinsicParentElementGet();
         try {
             parent =
@@ -5646,7 +5646,7 @@ body *:focus, body *:focus-visible {
         }
     }
     function getAccessibleDescriptionInner(el, config) {
-        let tagName = '';
+        let tagName;
         try {
             tagName = typeof el?.tagName === 'string' ? el.tagName : '';
         }
@@ -5730,7 +5730,7 @@ body *:focus, body *:focus-visible {
         // Entry read inside a guard (R17-07): document.activeElement is itself an
         // overridable accessor — a throwing document degrades to no-active-element
         // rather than escaping every keydown/refresh caller.
-        let active = null;
+        let active;
         try {
             // Intrinsic-first (R23-01): this read is the ROOT nomination of the
             // activation-target chain — an own document.activeElement getter can
@@ -5756,7 +5756,7 @@ body *:focus, body *:focus-visible {
             // contained in that shadow tree; any unverifiable or foreign step
             // stops at the last verified host rather than accepting the
             // nomination. Per-step isolation from R16-01 is subsumed.
-            let shadow = null;
+            let shadow;
             const shadowGet = intrinsicShadowRootGet();
             try {
                 shadow =
@@ -5769,7 +5769,7 @@ body *:focus, body *:focus-visible {
             }
             if (!shadow)
                 break;
-            let shadowActive = null;
+            let shadowActive;
             const activeGet = intrinsicShadowActiveGet();
             try {
                 shadowActive =
@@ -5787,7 +5787,7 @@ body *:focus, body *:focus-visible {
             // would let the attacker verify their own forgery. Unverifiable
             // containment fails closed — the descent stops at the last verified
             // host rather than accepting the nomination.
-            let member = false;
+            let member;
             const containsFn = intrinsicNodeContains();
             try {
                 member =
@@ -5820,7 +5820,7 @@ body *:focus, body *:focus-visible {
         // (position hints, preview data-target writes, instrumentation). A
         // throwing accessor degrades that piece of the description, not the
         // caller. Non-string malicious returns are type-checked the same way.
-        let tagName = '';
+        let tagName;
         try {
             tagName = typeof el?.tagName === 'string' ? el.tagName : '';
         }
@@ -5833,7 +5833,7 @@ body *:focus, body *:focus-visible {
         // ids/classes are attacker-controlled and this descriptor is copied into
         // logs, position hints, and test instrumentation. Bound them so a huge
         // attribute cannot amplify routine navigation into large string copies.
-        let rawId = '';
+        let rawId;
         try {
             rawId = typeof el.id === 'string' ? el.id : '';
         }
@@ -5845,7 +5845,7 @@ body *:focus, body *:focus-visible {
         // Slice before trim — the focus-recovery scan evaluates this once per
         // entry, so an unbounded whitespace-heavy class multiplied a full-string
         // trim by the candidate count (measured ~3.6ms per element pre-fix).
-        let rawClassName = '';
+        let rawClassName;
         try {
             rawClassName = typeof el.className === 'string' ? el.className : '';
         }
@@ -5863,7 +5863,7 @@ body *:focus, body *:focus-visible {
                         .map((cls) => cls.substring(0, 32))
                         .join('.');
         }
-        let boundedText = '';
+        let boundedText;
         try {
             boundedText = getBoundedTextContent(el, 256, 256).trim();
         }
@@ -6254,13 +6254,19 @@ body *:focus, body *:focus-visible {
         // engine provably supports :disabled an unverifiable element read fails
         // closed (ineligible); the IDL fallback remains only for engines without
         // the pseudo at all.
-        let actuallyDisabled = !!el.disabled;
+        const idlDisabled = !!el.disabled;
+        let actuallyDisabled;
         if (probePseudoSupport(document, ':disabled') === true) {
             const intrinsicDisabled = intrinsicMatches(el, ':disabled');
             if (intrinsicDisabled === null) {
                 return null; // unverifiable eligibility — fail closed
             }
-            actuallyDisabled = intrinsicDisabled;
+            // Belt-and-suspenders composition: the IDL read can ADD blocking (a
+            // genuinely-disabled control stays ineligible even if classification
+            // is interfered with) and can never REMOVE it — in a genuine engine
+            // :disabled is a superset of the IDL state, so this composition is
+            // identical for untampered pages and stricter under tampering.
+            actuallyDisabled = idlDisabled || intrinsicDisabled;
         }
         else {
             // R25-02: an inconclusive probe is fail-closed ineligible, not a
@@ -6489,7 +6495,7 @@ body *:focus, body *:focus-visible {
             // getAttribute is attacker-overridable per element (R15-03): a throwing
             // container is skipped — its members degrade to ungrouped rather than
             // aborting the refresh mid-scan.
-            let attr = null;
+            let attr;
             try {
                 attr = groupContainer.getAttribute('data-focus-group');
             }
@@ -6580,7 +6586,7 @@ body *:focus, body *:focus-visible {
             // attacker-overridable properties (disabled, getAttribute, ancestor
             // traversal) — one throwing element must not abort the batch midway
             // through state reassignment, desynchronizing groups and candidates.
-            let entry = null;
+            let entry;
             try {
                 entry = buildEligibleFocusableEntry(el, state, scanModalDialog);
             }
@@ -6772,7 +6778,7 @@ body *:focus, body *:focus-visible {
             // is attacker-overridable — a throwing read or non-string malicious
             // return must degrade this insertion to ungrouped, not escape the
             // incremental path.
-            let attr = null;
+            let attr;
             try {
                 attr = groupContainer.getAttribute('data-focus-group');
             }
@@ -8531,7 +8537,7 @@ body *:focus, body *:focus-visible {
         const htmlEl = element;
         // Read inside the guard (R17-03): tagName is attacker-overridable and this
         // sat before the try, letting a throwing focus target escape applyFocus.
-        let tagName = '';
+        let tagName;
         try {
             tagName = typeof htmlEl.tagName === 'string' ? htmlEl.tagName.toLowerCase() : '';
             // Handle IFrames separately
@@ -8673,7 +8679,7 @@ body *:focus, body *:focus-visible {
         // outer hit for the real frame-like one. Prefer the captured intrinsic;
         // a throwing hit-test is unverifiable — outer null with fullyResolved
         // FALSE, since "no hit" and "unverifiable hit" must not share a verdict.
-        let outer = null;
+        let outer;
         let entryUnverifiable = false;
         const docHitTest = intrinsicDocumentHitTest();
         try {
@@ -8704,7 +8710,7 @@ body *:focus, body *:focus-visible {
             // a throwing/fake shadow hit-test) silently broke the loop with
             // fullyResolved still true, and the compositor physically delivered
             // the trusted event into an uninspected shadow-hosted iframe.
-            let shadow = null;
+            let shadow;
             const intrinsicShadowGet = intrinsicShadowRootGet();
             if (typeof intrinsicShadowGet === 'function') {
                 try {
@@ -8757,7 +8763,7 @@ body *:focus, body *:focus-visible {
             // unverifiable, fail closed. Intrinsic contains (R23-03): wherever the
             // hit-test itself fell back to an own read, an own contains=()=>true
             // would be the attacker verifying their own forgery.
-            let innerIsComposedMember = false;
+            let innerIsComposedMember;
             const containsFn = intrinsicNodeContains();
             try {
                 innerIsComposedMember =
@@ -8940,7 +8946,7 @@ body *:focus, body *:focus-visible {
             return false;
         // Guarded per R18-04: classification reads on page-owned elements degrade
         // to non-matching rather than escaping the close path.
-        let tag = '';
+        let tag;
         try {
             tag = typeof el.tagName === 'string' ? el.tagName.toLowerCase() : '';
         }
@@ -8969,7 +8975,7 @@ body *:focus, body *:focus-visible {
                 return null;
             // Optional chaining does not contain a throwing own getter or a
             // non-string return (R18-04) — degrade this node to non-matching.
-            let tagName = '';
+            let tagName;
             try {
                 tagName = typeof current.tagName === 'string' ? current.tagName.toLowerCase() : '';
             }
@@ -9026,7 +9032,7 @@ body *:focus, body *:focus-visible {
         // Sibling/child structural reads are attacker-overridable (R20-05) —
         // a throwing read degrades to no-associated-submenu rather than escaping
         // the activation path.
-        let nextSibling = null;
+        let nextSibling;
         try {
             nextSibling = toggle.nextElementSibling;
         }
@@ -9036,7 +9042,7 @@ body *:focus, body *:focus-visible {
         if (nextSibling) {
             // nodeType sits inside its own guard too (R22-05) — a throwing own
             // getter on the sibling escaped even the guarded sibling read.
-            let isElementSibling = false;
+            let isElementSibling;
             try {
                 isElementSibling = nextSibling.nodeType === 1;
             }
@@ -9052,7 +9058,7 @@ body *:focus, body *:focus-visible {
         // still allowed ~512 x 1000 node visits per detection (x3 detections per
         // keypress) — a main-thread stall on low-power TV hardware. The children
         // cap is also lowered; real menu containers have a handful of children.
-        let container = null;
+        let container;
         try {
             container = toggle.closest?.('.folder-parent, li, nav, header, [role="menuitem"]');
         }
@@ -9113,7 +9119,7 @@ body *:focus, body *:focus-visible {
             // very regions it must avoid. Unverifiable containment fails toward
             // exclusion (the point is skipped), never toward clicking blind.
             const contains = intrinsicNodeContains();
-            let within = null;
+            let within;
             try {
                 within =
                     typeof contains === 'function'
@@ -9143,7 +9149,7 @@ body *:focus, body *:focus-visible {
         const MAX_ANCESTORS = 32;
         let current = el;
         for (let depth = 0; current && depth < MAX_ANCESTORS; depth++) {
-            let interactive = null;
+            let interactive;
             try {
                 interactive = intrinsicMatches(current, INTERACTIVE_DESCENDANT_SELECTOR);
             }
@@ -9213,7 +9219,7 @@ body *:focus, body *:focus-visible {
             // Fail-soft hit-tests (R21-04): a throwing elementFromPoint degrades
             // the point to a null hit (non-interactive, excludable) rather than
             // escaping the activation path.
-            let hit = null;
+            let hit;
             try {
                 // Intrinsic hit-test (R24-03): the fallback's target acquisition —
                 // an own elementFromPoint steers the synthetic click at
@@ -9239,7 +9245,7 @@ body *:focus, body *:focus-visible {
         if (fallback)
             return fallback;
         const center = clampToViewport(toggleRect.left + toggleRect.width / 2, toggleRect.top + toggleRect.height / 2);
-        let centerHit = null;
+        let centerHit;
         try {
             const hitTest = intrinsicDocumentHitTest();
             centerHit =
@@ -9297,8 +9303,8 @@ body *:focus, body *:focus-visible {
         // closest degrades to the action element itself as container rather than
         // escaping the whole Enter/Space activation — including the untrusted
         // JS-click fallback the escalation exists to preserve.
-        let parent = null;
-        let closestFolder = null;
+        let parent;
+        let closestFolder;
         try {
             parent = actionElement.parentElement;
         }
@@ -9765,7 +9771,7 @@ body *:focus, body *:focus-visible {
             // enabled escalation) and a lying matches hides interactive
             // descendants — either reopens the redirection this scan exists to
             // prevent. Unverifiable reads disqualify (fail closed).
-            let tagName = '';
+            let tagName;
             const tagGet = intrinsicTagNameGet();
             try {
                 const raw = typeof tagGet === 'function' ? tagGet.call(el) : el.tagName;
@@ -9804,7 +9810,7 @@ body *:focus, body *:focus-visible {
         const activeElement = getActiveElement();
         if (!activeElement)
             return;
-        let tagName = '';
+        let tagName;
         try {
             tagName = typeof activeElement.tagName === 'string' ? activeElement.tagName.toLowerCase() : '';
         }
@@ -9873,7 +9879,7 @@ body *:focus, body *:focus-visible {
         catch {
             // ignore
         }
-        let actionTag = '';
+        let actionTag;
         try {
             // Guarded per R18-03: the escalated action element is as attacker-
             // controlled as the active element — an unreadable tag degrades to
@@ -9901,7 +9907,7 @@ body *:focus, body *:focus-visible {
             // Call-site containment (R22-05): a close-path failure must not kill
             // the whole activation — the untrusted JS-click fallback is the
             // ordinary outcome for elements without an open menu.
-            let didClose = false;
+            let didClose;
             try {
                 didClose = tryCloseOpenMenuToggle({
                     actionElement,
@@ -9932,7 +9938,7 @@ body *:focus, body *:focus-visible {
         // Routed through the intrinsic hit-test (R21-01): an own fake
         // elementFromPoint on document could substitute a benign in-target hit for
         // the real occluding/frame one at the very entry of the proof.
-        let initialHitRaw = null;
+        let initialHitRaw;
         const docHitTest = intrinsicDocumentHitTest();
         try {
             initialHitRaw =

@@ -550,7 +550,7 @@ export function getAccessibleDescription(el: HTMLElement, config: Partial<Spatia
 }
 
 function getAccessibleDescriptionInner(el: HTMLElement, config: Partial<SpatialNavConfig>): string {
-    let tagName = '';
+    let tagName: string;
     try {
         tagName = typeof el?.tagName === 'string' ? el.tagName : '';
     } catch {
@@ -639,7 +639,7 @@ export function getActiveElement(): Element | null {
     // Entry read inside a guard (R17-07): document.activeElement is itself an
     // overridable accessor — a throwing document degrades to no-active-element
     // rather than escaping every keydown/refresh caller.
-    let active: Element | null = null;
+    let active: Element | null;
     try {
         // Intrinsic-first (R23-01): this read is the ROOT nomination of the
         // activation-target chain — an own document.activeElement getter can
@@ -665,7 +665,7 @@ export function getActiveElement(): Element | null {
         // contained in that shadow tree; any unverifiable or foreign step
         // stops at the last verified host rather than accepting the
         // nomination. Per-step isolation from R16-01 is subsumed.
-        let shadow: ShadowRoot | null = null;
+        let shadow: ShadowRoot | null;
         const shadowGet = intrinsicShadowRootGet();
         try {
             shadow =
@@ -676,7 +676,7 @@ export function getActiveElement(): Element | null {
             break;
         }
         if (!shadow) break;
-        let shadowActive: Element | null = null;
+        let shadowActive: Element | null;
         const activeGet = intrinsicShadowActiveGet();
         try {
             shadowActive =
@@ -692,7 +692,7 @@ export function getActiveElement(): Element | null {
         // would let the attacker verify their own forgery. Unverifiable
         // containment fails closed — the descent stops at the last verified
         // host rather than accepting the nomination.
-        let member = false;
+        let member: boolean;
         const containsFn = intrinsicNodeContains();
         try {
             member =
@@ -725,7 +725,7 @@ export function describeElement(el: Element | null): string {
     // (position hints, preview data-target writes, instrumentation). A
     // throwing accessor degrades that piece of the description, not the
     // caller. Non-string malicious returns are type-checked the same way.
-    let tagName = '';
+    let tagName: string;
     try {
         tagName = typeof el?.tagName === 'string' ? el.tagName : '';
     } catch {
@@ -737,7 +737,7 @@ export function describeElement(el: Element | null): string {
     // ids/classes are attacker-controlled and this descriptor is copied into
     // logs, position hints, and test instrumentation. Bound them so a huge
     // attribute cannot amplify routine navigation into large string copies.
-    let rawId = '';
+    let rawId: string;
     try {
         rawId = typeof el.id === 'string' ? el.id : '';
     } catch {
@@ -748,7 +748,7 @@ export function describeElement(el: Element | null): string {
     // Slice before trim — the focus-recovery scan evaluates this once per
     // entry, so an unbounded whitespace-heavy class multiplied a full-string
     // trim by the candidate count (measured ~3.6ms per element pre-fix).
-    let rawClassName = '';
+    let rawClassName: string;
     try {
         rawClassName = typeof el.className === 'string' ? el.className : '';
     } catch {
@@ -765,7 +765,7 @@ export function describeElement(el: Element | null): string {
                 .map((cls) => cls.substring(0, 32))
                 .join('.');
     }
-    let boundedText = '';
+    let boundedText: string;
     try {
         boundedText = getBoundedTextContent(el, 256, 256).trim();
     } catch {
@@ -1160,13 +1160,19 @@ function buildEligibleFocusableEntry(
     // engine provably supports :disabled an unverifiable element read fails
     // closed (ineligible); the IDL fallback remains only for engines without
     // the pseudo at all.
-    let actuallyDisabled = !!(el as HTMLButtonElement).disabled;
+    const idlDisabled = !!(el as HTMLButtonElement).disabled;
+    let actuallyDisabled: boolean;
     if (probePseudoSupport(document, ':disabled') === true) {
         const intrinsicDisabled = intrinsicMatches(el, ':disabled');
         if (intrinsicDisabled === null) {
             return null; // unverifiable eligibility — fail closed
         }
-        actuallyDisabled = intrinsicDisabled;
+        // Belt-and-suspenders composition: the IDL read can ADD blocking (a
+        // genuinely-disabled control stays ineligible even if classification
+        // is interfered with) and can never REMOVE it — in a genuine engine
+        // :disabled is a superset of the IDL state, so this composition is
+        // identical for untampered pages and stricter under tampering.
+        actuallyDisabled = idlDisabled || intrinsicDisabled;
     } else {
         // R25-02: an inconclusive probe is fail-closed ineligible, not a
         // fallback to own matches — the probe receiver is intrinsically
@@ -1415,7 +1421,7 @@ export function refreshFocusables(state: SpatialNavState): void {
         // getAttribute is attacker-overridable per element (R15-03): a throwing
         // container is skipped — its members degrade to ungrouped rather than
         // aborting the refresh mid-scan.
-        let attr: string | null = null;
+        let attr: string | null;
         try {
             attr = groupContainer.getAttribute('data-focus-group');
         } catch {
@@ -1513,7 +1519,7 @@ export function refreshFocusables(state: SpatialNavState): void {
         // attacker-overridable properties (disabled, getAttribute, ancestor
         // traversal) — one throwing element must not abort the batch midway
         // through state reassignment, desynchronizing groups and candidates.
-        let entry: FocusableEntry | null = null;
+        let entry: FocusableEntry | null;
         try {
             entry = buildEligibleFocusableEntry(el, state, scanModalDialog);
         } catch {
@@ -1742,7 +1748,7 @@ export function insertEntry(el: Element, state: SpatialNavState, modalDialog?: E
         // is attacker-overridable — a throwing read or non-string malicious
         // return must degrade this insertion to ungrouped, not escape the
         // incremental path.
-        let attr: string | null = null;
+        let attr: string | null;
         try {
             attr = groupContainer.getAttribute('data-focus-group');
         } catch {

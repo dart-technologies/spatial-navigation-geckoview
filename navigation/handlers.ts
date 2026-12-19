@@ -393,7 +393,7 @@ function isSafeToggleEscalation(toggle: Element, focused: Element): boolean {
         // enabled escalation) and a lying matches hides interactive
         // descendants — either reopens the redirection this scan exists to
         // prevent. Unverifiable reads disqualify (fail closed).
-        let tagName = '';
+        let tagName: string;
         const tagGet = intrinsicTagNameGet();
         try {
             const raw =
@@ -432,7 +432,7 @@ function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handl
     const activeElement = getActiveElement();
     if (!activeElement) return;
 
-    let tagName = '';
+    let tagName: string;
     try {
         tagName = typeof activeElement.tagName === 'string' ? activeElement.tagName.toLowerCase() : '';
     } catch {
@@ -505,7 +505,7 @@ function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handl
         // ignore
     }
 
-    let actionTag = '';
+    let actionTag: string;
     try {
         // Guarded per R18-03: the escalated action element is as attacker-
         // controlled as the active element — an unreadable tag degrades to
@@ -536,7 +536,7 @@ function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handl
         // Call-site containment (R22-05): a close-path failure must not kill
         // the whole activation — the untrusted JS-click fallback is the
         // ordinary outcome for elements without an open menu.
-        let didClose = false;
+        let didClose: boolean;
         try {
             didClose = tryCloseOpenMenuToggle({
                 actionElement,
@@ -571,7 +571,7 @@ function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handl
     // Routed through the intrinsic hit-test (R21-01): an own fake
     // elementFromPoint on document could substitute a benign in-target hit for
     // the real occluding/frame one at the very entry of the proof.
-    let initialHitRaw: Element | null = null;
+    let initialHitRaw: Element | null;
     const docHitTest = intrinsicDocumentHitTest();
     try {
         initialHitRaw =

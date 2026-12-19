@@ -98,7 +98,7 @@ function looksLikeSubmenu(el: HTMLElement, budget: { nodes: number }): boolean {
     if (budget.nodes <= 0) return false;
     // Guarded per R18-04: classification reads on page-owned elements degrade
     // to non-matching rather than escaping the close path.
-    let tag = '';
+    let tag: string;
     try {
         tag = typeof el.tagName === 'string' ? el.tagName.toLowerCase() : '';
     } catch {
@@ -131,7 +131,7 @@ function findNavigationRoot(start: Element, budget: { nodes: number }): Element 
         if (budget.nodes <= 0) return null;
         // Optional chaining does not contain a throwing own getter or a
         // non-string return (R18-04) — degrade this node to non-matching.
-        let tagName = '';
+        let tagName: string;
         try {
             tagName = typeof current.tagName === 'string' ? current.tagName.toLowerCase() : '';
         } catch {
@@ -192,7 +192,7 @@ function findAssociatedSubmenu(
     // Sibling/child structural reads are attacker-overridable (R20-05) —
     // a throwing read degrades to no-associated-submenu rather than escaping
     // the activation path.
-    let nextSibling: Element | null = null;
+    let nextSibling: Element | null;
     try {
         nextSibling = (toggle as HTMLElement).nextElementSibling;
     } catch {
@@ -201,7 +201,7 @@ function findAssociatedSubmenu(
     if (nextSibling) {
         // nodeType sits inside its own guard too (R22-05) — a throwing own
         // getter on the sibling escaped even the guarded sibling read.
-        let isElementSibling = false;
+        let isElementSibling: boolean;
         try {
             isElementSibling = nextSibling.nodeType === 1;
         } catch {
@@ -217,7 +217,7 @@ function findAssociatedSubmenu(
     // still allowed ~512 x 1000 node visits per detection (x3 detections per
     // keypress) — a main-thread stall on low-power TV hardware. The children
     // cap is also lowered; real menu containers have a handful of children.
-    let container: HTMLElement | null = null;
+    let container: HTMLElement | null;
     try {
         container = (toggle as HTMLElement).closest?.(
             '.folder-parent, li, nav, header, [role="menuitem"]'
@@ -282,7 +282,7 @@ function isWithinAny(hit: Element | null, roots: Array<Element | null | undefine
         // very regions it must avoid. Unverifiable containment fails toward
         // exclusion (the point is skipped), never toward clicking blind.
         const contains = intrinsicNodeContains();
-        let within: boolean | null = null;
+        let within: boolean | null;
         try {
             within =
                 typeof contains === 'function'
@@ -309,7 +309,7 @@ function looksInteractive(el: Element | null): boolean {
     const MAX_ANCESTORS = 32;
     let current: Element | null = el;
     for (let depth = 0; current && depth < MAX_ANCESTORS; depth++) {
-        let interactive: boolean | null = null;
+        let interactive: boolean | null;
         try {
             interactive = intrinsicMatches(current, INTERACTIVE_DESCENDANT_SELECTOR);
         } catch {
@@ -385,7 +385,7 @@ function pickOutsidePoint(options: {
         // Fail-soft hit-tests (R21-04): a throwing elementFromPoint degrades
         // the point to a null hit (non-interactive, excludable) rather than
         // escaping the activation path.
-        let hit: Element | null = null;
+        let hit: Element | null;
         try {
             // Intrinsic hit-test (R24-03): the fallback's target acquisition —
             // an own elementFromPoint steers the synthetic click at
@@ -413,7 +413,7 @@ function pickOutsidePoint(options: {
         toggleRect.left + toggleRect.width / 2,
         toggleRect.top + toggleRect.height / 2
     );
-    let centerHit: Element | null = null;
+    let centerHit: Element | null;
     try {
         const hitTest = intrinsicDocumentHitTest();
         centerHit =
@@ -481,8 +481,8 @@ export function tryCloseOpenMenuToggle(options: {
     // closest degrades to the action element itself as container rather than
     // escaping the whole Enter/Space activation — including the untrusted
     // JS-click fallback the escalation exists to preserve.
-    let parent: HTMLElement | null = null;
-    let closestFolder: HTMLElement | null = null;
+    let parent: HTMLElement | null;
+    let closestFolder: HTMLElement | null;
     try {
         parent = (actionElement as HTMLElement).parentElement;
     } catch {

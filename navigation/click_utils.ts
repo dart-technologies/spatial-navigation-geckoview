@@ -102,7 +102,7 @@ export function resolveComposedHit(x: number, y: number): ComposedHitResolution 
     // outer hit for the real frame-like one. Prefer the captured intrinsic;
     // a throwing hit-test is unverifiable — outer null with fullyResolved
     // FALSE, since "no hit" and "unverifiable hit" must not share a verdict.
-    let outer: Element | null = null;
+    let outer: Element | null;
     let entryUnverifiable = false;
     const docHitTest = intrinsicDocumentHitTest();
     try {
@@ -131,7 +131,7 @@ export function resolveComposedHit(x: number, y: number): ComposedHitResolution 
         // a throwing/fake shadow hit-test) silently broke the loop with
         // fullyResolved still true, and the compositor physically delivered
         // the trusted event into an uninspected shadow-hosted iframe.
-        let shadow: ShadowRoot | null = null;
+        let shadow: ShadowRoot | null;
         const intrinsicShadowGet = intrinsicShadowRootGet();
         if (typeof intrinsicShadowGet === 'function') {
             try {
@@ -178,7 +178,7 @@ export function resolveComposedHit(x: number, y: number): ComposedHitResolution 
         // unverifiable, fail closed. Intrinsic contains (R23-03): wherever the
         // hit-test itself fell back to an own read, an own contains=()=>true
         // would be the attacker verifying their own forgery.
-        let innerIsComposedMember = false;
+        let innerIsComposedMember: boolean;
         const containsFn = intrinsicNodeContains();
         try {
             innerIsComposedMember =

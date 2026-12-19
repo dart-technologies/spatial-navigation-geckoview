@@ -2878,7 +2878,7 @@ describe('round-24 remediations', () => {
             get: () => victim,
             configurable: true,
         });
-        let result: Element | null = null;
+        let result: Element | null;
         try {
             result = getActiveElement();
         } finally {
@@ -3227,7 +3227,7 @@ describe('round-25 remediations', () => {
             },
             configurable: true,
         });
-        let result: Element | null = null;
+        let result: Element | null;
         try {
             result = findOpenModalDialog(document);
         } finally {
@@ -3695,7 +3695,7 @@ describe('round-25 remediations', () => {
             createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
         );
         const state = createTestState([el]);
-        let fakeNow = 50_000;
+        const fakeNow = 50_000;
         (globalThis as unknown as { __spatialTestNowHook?: () => number }).__spatialTestNowHook = () =>
             fakeNow;
         try {
@@ -3722,7 +3722,7 @@ describe('round-25 remediations', () => {
         const state = createTestState([el, below]);
         setActiveElement(el);
         state.currentIndex = 0;
-        let fakeNow = 70_000;
+        const fakeNow = 70_000;
         (globalThis as unknown as { __spatialTestNowHook?: () => number }).__spatialTestNowHook = () =>
             fakeNow;
         try {
@@ -3831,7 +3831,7 @@ describe('round-25 remediations', () => {
         state.previewLayer = attachElement(createElement({ tagName: 'div' }));
         state.currentIndex = 0;
         setActiveElement(target);
-        let fakeNow = 100; // 100ms after time origin — inside every interval
+        const fakeNow = 100; // 100ms after time origin — inside every interval
         (globalThis as unknown as { __spatialTestNowHook?: () => number }).__spatialTestNowHook = () =>
             fakeNow;
         try {
@@ -3846,18 +3846,21 @@ describe('round-25 remediations', () => {
         }
     });
 
-    test('R30-02: a throwing own performance.now cannot kill the scan path', async () => {
+    test('R30-02: a throwing clock cannot kill the scan path', async () => {
+        // NON-VACUITY NOTE: the attack must reach through the capture — an
+        // own window.performance.now patch is bypassed by the prototype-captured
+        // intrinsic read (verified empirically: own patches never reach
+        // intrinsicNow) AND poisons happy-dom's internal async machinery, which
+        // reads the instance clock — leaking post-teardown unhandled rejections
+        // that fail CI on slower runners. The harness time hook is the only
+        // control surface the capture actually resolves.
         const el = attachElement(
             createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
         );
         const state = createTestState([el]);
-        const original = Object.getOwnPropertyDescriptor(window.performance, 'now');
-        Object.defineProperty(window.performance, 'now', {
-            value: () => {
-                throw new Error('hostile clock');
-            },
-            configurable: true,
-        });
+        (globalThis as unknown as { __spatialTestNowHook?: () => number }).__spatialTestNowHook = () => {
+            throw new Error('hostile clock');
+        };
         try {
             const { refreshFocusables } = await import('../utils/dom');
             assert.doesNotThrow(
@@ -3866,8 +3869,7 @@ describe('round-25 remediations', () => {
             );
             assert.ok(state.focusableElements.includes(el), 'the scan must still complete its work');
         } finally {
-            if (original) Object.defineProperty(window.performance, 'now', original);
-            else delete (window.performance as unknown as { now?: unknown }).now;
+            delete (globalThis as unknown as { __spatialTestNowHook?: unknown }).__spatialTestNowHook;
         }
     });
 

@@ -288,7 +288,7 @@ export function getShadowAwareParent(element: Element): Element | null {
     } catch {
         return null; // unreadable hop — fail closed for containment consumers
     }
-    let parent: Element | null = null;
+    let parent: Element | null;
     const parentGet = intrinsicParentElementGet();
     try {
         parent =
