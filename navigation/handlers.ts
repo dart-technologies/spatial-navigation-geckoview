@@ -153,17 +153,26 @@ export function handleKeyDown(event: KeyboardEvent, state: SpatialNavState): voi
         setTimeout(clearLock, 0);
     }
 
-    // 3. Track keydown stats for the debug API.
-    const debugNow = Date.now();
+    // 3. Track keydown stats for the debug API. The window globals are
+    // debug-display surface only — the page can write them, so no security
+    // decision may read them back (R29-03).
     window.__SPATIAL_NAV_KEYDOWN_COUNT__ = (window.__SPATIAL_NAV_KEYDOWN_COUNT__ || 0) + 1;
     const callCount = window.__SPATIAL_NAV_KEYDOWN_COUNT__;
-    const lastTime = window.__SPATIAL_NAV_LAST_KEY_TIME__ || 0;
-    const lastKey = window.__SPATIAL_NAV_LAST_KEY__ || '';
-    const timeSinceLast = debugNow - lastTime;
+
+    // R29-03: the repeat-suppression decision runs on the intrinsic clock
+    // with state-scoped prior-key state. The previous implementation read a
+    // page-redefinable wall clock through page-writable window globals — a
+    // forward-jumping Date.now (or a page-written last-key time) made every
+    // interval dwarf the threshold, so the synthetic-duplicate suppression
+    // layer never engaged. Null clock: treat as a repeat — the conservative
+    // direction for a duplicate-suppression heuristic in an embedding with
+    // no honest clock at all.
+    const repeatNow = intrinsicNow();
+    const timeSinceLast = repeatNow !== null ? repeatNow - state.lastRepeatKeyTime : 0;
 
     debugLog(log, `keydown #${callCount} key="${event.key}" handler=${myHandlerId} since=${timeSinceLast}ms`);
 
-    window.__SPATIAL_NAV_LAST_KEY_TIME__ = debugNow;
+    window.__SPATIAL_NAV_LAST_KEY_TIME__ = repeatNow ?? 0;
     window.__SPATIAL_NAV_LAST_KEY__ = event.key;
 
     // 4. Drop rapid same-key repeats — likely synthetic-event duplicates.
@@ -174,9 +183,8 @@ export function handleKeyDown(event: KeyboardEvent, state: SpatialNavState): voi
         directionByKey[event.key] !== undefined || event.key === 'Enter' || event.key === ' ';
     if (
         isNavigationOrActivationKey &&
-        event.key === lastKey &&
-        timeSinceLast < RAPID_REPEAT_THRESHOLD_MS &&
-        timeSinceLast > 0
+        event.key === state.lastRepeatKey &&
+        (repeatNow === null || (timeSinceLast < RAPID_REPEAT_THRESHOLD_MS && timeSinceLast > 0))
     ) {
         debugLog(log, `rapid repeat blocked: "${event.key}" within ${timeSinceLast}ms`);
         event.preventDefault();
@@ -184,6 +192,13 @@ export function handleKeyDown(event: KeyboardEvent, state: SpatialNavState): voi
         event.stopImmediatePropagation();
         return;
     }
+    // The key itself is recorded even when the clock is null — otherwise the
+    // null-clock drop policy above could never engage (nothing would ever
+    // compare equal). Only the timestamp is gated on an honest reading.
+    if (repeatNow !== null) {
+        state.lastRepeatKeyTime = repeatNow;
+    }
+    state.lastRepeatKey = event.key;
 
     // 5. ENTER and SPACE — activate the focused element. Editable elements are
     // deliberately left alone so typing a space/newline still reaches page and
@@ -221,13 +236,14 @@ export function handleKeyDown(event: KeyboardEvent, state: SpatialNavState): voi
     const lastRefresh = state.lastRefreshTime || 0;
     if (state.dirty || (now !== null && now - lastRefresh > REFRESH_THROTTLE_MS)) {
         refreshFocusables(state);
-        state.lastRefreshTime = now ?? 0;
+        if (now !== null) state.lastRefreshTime = now;
         state.dirty = false;
     }
 
     if (state.focusables.length === 0) {
         refreshFocusables(state);
-        state.lastRefreshTime = intrinsicNow() ?? 0;
+        const forcedNow = intrinsicNow();
+        if (forcedNow !== null) state.lastRefreshTime = forcedNow;
 
         if (state.focusables.length === 0) {
             debugLog(log, 'no focusable elements found');
@@ -278,7 +294,9 @@ export function handleKeyDown(event: KeyboardEvent, state: SpatialNavState): voi
     if (!moved) {
         debugLog(log, 'movement failed — retrying with forced refresh');
         refreshFocusables(state);
-        state.lastRefreshTime = Date.now();
+        // refreshFocusables already stamped the scan in the intrinsic domain;
+        // no second stamp here — a re-write in the wrong clock domain was the
+        // R29-01 mixed-domain defect.
 
         // Retry attempt — this one DOES notify on boundary, so the
         // single user keypress produces at most one focusExit.

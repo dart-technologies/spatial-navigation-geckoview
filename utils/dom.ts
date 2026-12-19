@@ -1568,7 +1568,14 @@ export function refreshFocusables(state: SpatialNavState): void {
     // Timestamp every completed scan, not only caller-triggered recovery scans.
     // Keydown/focus throttling otherwise cannot see mutation-driven refreshes
     // and may immediately duplicate the same expensive DOM walk.
-    state.lastRefreshTime = Date.now();
+    // R29-01: the stamp must live in the same clock domain as every reader —
+    // the intrinsic monotonic clock. An epoch write against monotonic reads
+    // yields permanently negative intervals, freezing the recovery throttles
+    // after the first ordinary scan. Null clock: keep the previous stamp —
+    // the scan cost was paid, but no honest time exists to record it; the
+    // prior stamp is the most conservative available approximation.
+    const scanStamp = intrinsicNow();
+    if (scanStamp !== null) state.lastRefreshTime = scanStamp;
     state.currentIndex = state.focusableElements.indexOf(getActiveElement() as HTMLElement);
 
     syncIntersectionObserver(state);

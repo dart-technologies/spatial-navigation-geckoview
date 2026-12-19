@@ -93,8 +93,15 @@ export function scheduleOverlayUpdate(target: HTMLElement, state: SpatialNavStat
         // Promoted to log.warn so prod traces show when scheduleOverlayUpdate
         // is gated (this is THE smoking-gun signal for "ring should be
         // visible but isn`t" reports).
-        const now = Date.now();
-        if (now - (suppressedWarningAt.get(state) || 0) >= SUPPRESSED_WARNING_MIN_INTERVAL_MS) {
+        // R29-04: same intrinsic-clock migration as warnThrottled — null
+        // stays throttled rather than risking per-event console writes.
+        const now = intrinsicNow();
+        const lastSuppressedWarn = suppressedWarningAt.get(state);
+        if (
+            now !== null &&
+            (lastSuppressedWarn === undefined ||
+                now - lastSuppressedWarn >= SUPPRESSED_WARNING_MIN_INTERVAL_MS)
+        ) {
             suppressedWarningAt.set(state, now);
             log.warn(`scheduleOverlayUpdate: SKIPPED — overlaySuppressed=true target=${safeTagName(target)}`);
         }
@@ -214,8 +221,12 @@ function safeActiveTag(): string {
 }
 
 export function suppressOverlay(state: SpatialNavState, reason: string): void {
-    const now = Date.now();
-    if (now - (suppressedWarningAt.get(state) || 0) >= SUPPRESSED_WARNING_MIN_INTERVAL_MS) {
+    const now = intrinsicNow();
+    const lastSuppressedWarn = suppressedWarningAt.get(state);
+    if (
+        now !== null &&
+        (lastSuppressedWarn === undefined || now - lastSuppressedWarn >= SUPPRESSED_WARNING_MIN_INTERVAL_MS)
+    ) {
         suppressedWarningAt.set(state, now);
         log.warn(`suppressOverlay(reason=${reason}) scrollY=${window.scrollY} active=${safeActiveTag()}`);
     }

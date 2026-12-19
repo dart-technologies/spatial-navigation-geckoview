@@ -502,7 +502,12 @@ export function moveInDirection(
         toIndex: target.index,
         direction: direction.name,
         passIndex: typeof target.passIndex === 'number' ? target.passIndex : 0,
-        timestamp: Date.now(),
+        // R29-02: intrinsic clock — isNavigationDrivenFocus measures age in
+        // the monotonic domain; an epoch stamp reads as permanently fresh,
+        // bypassing the expensive-preview interval for the target forever.
+        // Null clock stamps 0, which reads as maximally stale — the safe
+        // direction for a freshness proof.
+        timestamp: intrinsicNow() ?? 0,
     };
 
     // log.info (stripped from prod bundle) so debug builds show which

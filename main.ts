@@ -735,8 +735,14 @@ export function initSpatialNavigation(): void {
             isCurrentInstall(installedHandlerId);
             return;
         }
-        const now = Date.now();
-        if (now - lastPageshowTime < PAGESHOW_DEBOUNCE_MS) {
+        // R29-05: the re-initialisation debounce bounds a full scan path, so
+        // it runs on the intrinsic clock like every other interval gate —
+        // a forward-jumping wall clock otherwise coalesces nothing. Null
+        // clock: treat as debounced — re-initialisation is a recovery
+        // mechanism, and skipping it in a clockless embedding is the
+        // conservative direction consistent with the bridge throttles above.
+        const now = intrinsicNow();
+        if (now === null || now - lastPageshowTime < PAGESHOW_DEBOUNCE_MS) {
             debugLog(log, 'pageshow debounced');
             return;
         }

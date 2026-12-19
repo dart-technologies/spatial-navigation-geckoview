@@ -144,6 +144,14 @@ export interface SpatialNavState {
     scanModalDialog: Element | null;
     focusGroups: Record<string, FocusGroup>;
     lastRefreshTime: number;
+    /**
+     * Rapid-repeat suppression state (R29-03). State scope, not the
+     * page-writable window object: the suppression decision may not depend on
+     * anything the page can write. Each installation sees the same global key
+     * stream, so per-installation tracking preserves the original semantics.
+     */
+    lastRepeatKeyTime: number;
+    lastRepeatKey: string;
     focusableCount: number;
 
     // Preview/animation state
@@ -280,6 +288,8 @@ export function getState(config: SpatialNavConfig): SpatialNavState {
     // every keypress. A prototype-less map makes such keys resolve to undefined.
     state.focusGroups = state.focusGroups || Object.create(null);
     state.lastRefreshTime = state.lastRefreshTime || 0;
+    state.lastRepeatKeyTime = state.lastRepeatKeyTime || 0;
+    state.lastRepeatKey = state.lastRepeatKey || '';
     state.focusableCount = state.focusableCount || 0;
 
     // Preview/animation state

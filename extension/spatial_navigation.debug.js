@@ -2,6 +2,89 @@ var SpatialNavigation = (function (exports) {
     'use strict';
 
     /**
+     * Intrinsic monotonic clock (split from intrinsic.ts).
+     *
+     * This module is deliberately standalone and tiny: warnThrottled lives in
+     * logger.ts, which peripheral bundles (extension background, messaging)
+     * include — importing the full capture module would drag the DOM capture
+     * machinery into bundles that never walk the DOM, because the eager
+     * module-load captures defeat tree-shaking. The clock capture stands alone
+     * so those bundles pay only for what they use.
+     *
+     * Capture is keyed on the window instance existing: in browsers
+     * window.performance.constructor IS the realm's Performance (same object as
+     * the global), while in Node-based test harnesses a global Performance
+     * constructor exists at module-eval time that belongs to NODE's realm, not
+     * the harness window's — capturing it would latch the wrong clock
+     * implementation permanently. The lazy resolver reads the performance
+     * instance's own constructor, correct in both environments.
+     */
+    const captureMethodAtLoad$1 = (ctor, key) => {
+        if (typeof ctor !== 'function')
+            return undefined;
+        try {
+            const v = ctor.prototype[key];
+            return typeof v === 'function' ? v : undefined;
+        }
+        catch {
+            return undefined;
+        }
+    };
+    const moduleLoadPerformanceNow = typeof window !== 'undefined' && typeof Performance !== 'undefined'
+        ? captureMethodAtLoad$1(Performance, 'now')
+        : undefined;
+    let lazyPerformanceNow = null;
+    /**
+     * Intrinsic Performance.now (R27-02) — TTL bookkeeping for security-relevant
+     * caches must not consult a page-redefinable clock. Returns a finite
+     * monotonic timestamp, or null when the intrinsic method is missing or its
+     * reading is non-finite — callers treat null as expired-but-bounded.
+     */
+    function intrinsicNow() {
+        const fn = moduleLoadPerformanceNow ?? lazyPerformanceNowResolve();
+        if (typeof fn !== 'function') {
+            // R28-05: no capture — return null rather than reading the direct
+            // clock. A page-installed own performance.now would otherwise
+            // recreate exactly the clock-control problem this function exists to
+            // close; security TTL callers keep cached verdicts in place on null,
+            // which is strictly safer than trusting a replaceable clock. Non-DOM
+            // embeddings that genuinely lack performance capture must shim the
+            // Performance constructor, not rely on a fallible fallback.
+            return null;
+        }
+        try {
+            const v = fn.call(performance);
+            if (typeof v === 'number' && Number.isFinite(v) && v >= 0)
+                return v;
+        }
+        catch {
+            // fall through to null
+        }
+        return null;
+    }
+    function lazyPerformanceNowResolve() {
+        if (lazyPerformanceNow == null) {
+            let captured;
+            try {
+                if (typeof performance !== 'undefined') {
+                    const ctor = performance.constructor;
+                    if (typeof ctor === 'function') {
+                        captured = captureMethodAtLoad$1(ctor, 'now');
+                    }
+                }
+            }
+            catch {
+                captured = undefined;
+            }
+            if (!captured && typeof window !== 'undefined' && typeof Performance !== 'undefined') {
+                captured = captureMethodAtLoad$1(Performance, 'now');
+            }
+            lazyPerformanceNow = captured ?? null;
+        }
+        return lazyPerformanceNow ?? undefined;
+    }
+
+    /**
      * Tree-shakeable Logging System for Spatial Navigation
      *
      * Provides structured logging with:
@@ -171,9 +254,19 @@ var SpatialNavigation = (function (exports) {
      * fixed literals chosen by the caller, never page-controlled values.
      */
     function warnThrottled(log, key, minIntervalMs, message, data) {
-        const now = Date.now();
-        const last = throttledWarningAt.get(key) || 0;
-        if (now - last < minIntervalMs)
+        // R29-04: warning throttles are security-relevant interval arithmetic —
+        // they exist specifically to stop a hostile page turning diagnostics into
+        // console-I/O flooding, so they cannot run on the page-redefinable wall
+        // clock. Null clock: stay throttled (suppress), consistent with the
+        // round-28/29 null policy.
+        const now = intrinsicNow();
+        if (now === null)
+            return;
+        // Monotonic clocks start near zero at time origin, so a missing entry
+        // must mean never-warned — reading it as warns-at-zero would suppress
+        // every first warning issued in the first seconds of process time.
+        const last = throttledWarningAt.get(key);
+        if (last !== undefined && now - last < minIntervalMs)
             return;
         throttledWarningAt.set(key, now);
         log.warn(message, data);
@@ -1003,6 +1096,8 @@ var SpatialNavigation = (function (exports) {
         // every keypress. A prototype-less map makes such keys resolve to undefined.
         state.focusGroups = state.focusGroups || Object.create(null);
         state.lastRefreshTime = state.lastRefreshTime || 0;
+        state.lastRepeatKeyTime = state.lastRepeatKeyTime || 0;
+        state.lastRepeatKey = state.lastRepeatKey || '';
         state.focusableCount = state.focusableCount || 0;
         // Preview/animation state
         state.previewEnabled = state.previewEnabled !== undefined ? !!state.previewEnabled : true;
@@ -1250,16 +1345,6 @@ var SpatialNavigation = (function (exports) {
     const moduleLoadInnerWidthCapture = captureWindowAccessor('innerWidth');
     const moduleLoadInnerHeightCapture = captureWindowAccessor('innerHeight');
     const moduleLoadGcsCapture = captureWindowMethod('getComputedStyle');
-    // Capture is keyed on the window instance existing: in browsers
-    // window.performance.constructor IS the realm's Performance (same object as
-    // the global), while in Node-based test harnesses a global Performance
-    // constructor exists at module-eval time that belongs to NODE's realm, not
-    // the harness window's — capturing it would latch the wrong clock
-    // implementation permanently. The lazy resolver reads the performance
-    // instance's own constructor, correct in both environments.
-    const moduleLoadPerformanceNow = typeof window !== 'undefined' && typeof Performance !== 'undefined'
-        ? captureMethodAtLoad(Performance, 'now')
-        : undefined;
     const moduleLoadGetPropertyValue = typeof CSSStyleDeclaration !== 'undefined'
         ? captureMethodAtLoad(CSSStyleDeclaration, 'getPropertyValue')
         : undefined;
@@ -1820,56 +1905,6 @@ var SpatialNavigation = (function (exports) {
                     : null;
         }
         return lazyGetPropertyValue ?? undefined;
-    }
-    let lazyPerformanceNow = null;
-    /**
-     * Intrinsic Performance.now (R27-02) — TTL bookkeeping for security-relevant
-     * caches must not consult a page-redefinable clock. Returns a finite
-     * monotonic timestamp, or null when the intrinsic method is missing or its
-     * reading is non-finite — callers treat null as expired-but-bounded.
-     */
-    function intrinsicNow() {
-        const fn = moduleLoadPerformanceNow ?? lazyPerformanceNowResolve();
-        if (typeof fn !== 'function') {
-            // R28-05: no capture — return null rather than reading the direct
-            // clock. A page-installed own performance.now would otherwise
-            // recreate exactly the clock-control problem this function exists to
-            // close; security TTL callers keep cached verdicts in place on null,
-            // which is strictly safer than trusting a replaceable clock. Non-DOM
-            // embeddings that genuinely lack performance capture must shim the
-            // Performance constructor, not rely on a fallible fallback.
-            return null;
-        }
-        try {
-            const v = fn.call(performance);
-            if (typeof v === 'number' && Number.isFinite(v) && v >= 0)
-                return v;
-        }
-        catch {
-            // fall through to null
-        }
-        return null;
-    }
-    function lazyPerformanceNowResolve() {
-        if (lazyPerformanceNow == null) {
-            let captured;
-            try {
-                if (typeof performance !== 'undefined') {
-                    const ctor = performance.constructor;
-                    if (typeof ctor === 'function') {
-                        captured = captureMethodAtLoad(ctor, 'now');
-                    }
-                }
-            }
-            catch {
-                captured = undefined;
-            }
-            if (!captured && typeof window !== 'undefined' && typeof Performance !== 'undefined') {
-                captured = captureMethodAtLoad(Performance, 'now');
-            }
-            lazyPerformanceNow = captured ?? null;
-        }
-        return lazyPerformanceNow ?? undefined;
     }
 
     /**
@@ -6554,7 +6589,15 @@ body *:focus, body *:focus-visible {
         // Timestamp every completed scan, not only caller-triggered recovery scans.
         // Keydown/focus throttling otherwise cannot see mutation-driven refreshes
         // and may immediately duplicate the same expensive DOM walk.
-        state.lastRefreshTime = Date.now();
+        // R29-01: the stamp must live in the same clock domain as every reader —
+        // the intrinsic monotonic clock. An epoch write against monotonic reads
+        // yields permanently negative intervals, freezing the recovery throttles
+        // after the first ordinary scan. Null clock: keep the previous stamp —
+        // the scan cost was paid, but no honest time exists to record it; the
+        // prior stamp is the most conservative available approximation.
+        const scanStamp = intrinsicNow();
+        if (scanStamp !== null)
+            state.lastRefreshTime = scanStamp;
         state.currentIndex = state.focusableElements.indexOf(getActiveElement());
         syncIntersectionObserver(state);
         // Update lastFocused for active group
@@ -6911,8 +6954,13 @@ body *:focus, body *:focus-visible {
             // Promoted to log.warn so prod traces show when scheduleOverlayUpdate
             // is gated (this is THE smoking-gun signal for "ring should be
             // visible but isn`t" reports).
-            const now = Date.now();
-            if (now - (suppressedWarningAt.get(state) || 0) >= SUPPRESSED_WARNING_MIN_INTERVAL_MS) {
+            // R29-04: same intrinsic-clock migration as warnThrottled — null
+            // stays throttled rather than risking per-event console writes.
+            const now = intrinsicNow();
+            const lastSuppressedWarn = suppressedWarningAt.get(state);
+            if (now !== null &&
+                (lastSuppressedWarn === undefined ||
+                    now - lastSuppressedWarn >= SUPPRESSED_WARNING_MIN_INTERVAL_MS)) {
                 suppressedWarningAt.set(state, now);
                 log$b.warn(`scheduleOverlayUpdate: SKIPPED — overlaySuppressed=true target=${safeTagName(target)}`);
             }
@@ -7007,8 +7055,10 @@ body *:focus, body *:focus-visible {
         }
     }
     function suppressOverlay(state, reason) {
-        const now = Date.now();
-        if (now - (suppressedWarningAt.get(state) || 0) >= SUPPRESSED_WARNING_MIN_INTERVAL_MS) {
+        const now = intrinsicNow();
+        const lastSuppressedWarn = suppressedWarningAt.get(state);
+        if (now !== null &&
+            (lastSuppressedWarn === undefined || now - lastSuppressedWarn >= SUPPRESSED_WARNING_MIN_INTERVAL_MS)) {
             suppressedWarningAt.set(state, now);
             log$b.warn(`suppressOverlay(reason=${reason}) scrollY=${window.scrollY} active=${safeActiveTag()}`);
         }
@@ -8198,7 +8248,12 @@ body *:focus, body *:focus-visible {
             toIndex: target.index,
             direction: direction.name,
             passIndex: typeof target.passIndex === 'number' ? target.passIndex : 0,
-            timestamp: Date.now(),
+            // R29-02: intrinsic clock — isNavigationDrivenFocus measures age in
+            // the monotonic domain; an epoch stamp reads as permanently fresh,
+            // bypassing the expensive-preview interval for the target forever.
+            // Null clock stamps 0, which reads as maximally stale — the safe
+            // direction for a freshness proof.
+            timestamp: intrinsicNow() ?? 0,
         };
         // log.info (stripped from prod bundle) so debug builds show which
         // element wins the directional scoring without flooding prod
@@ -9429,15 +9484,23 @@ body *:focus, body *:focus-visible {
         else {
             setTimeout(clearLock, 0);
         }
-        // 3. Track keydown stats for the debug API.
-        const debugNow = Date.now();
+        // 3. Track keydown stats for the debug API. The window globals are
+        // debug-display surface only — the page can write them, so no security
+        // decision may read them back (R29-03).
         window.__SPATIAL_NAV_KEYDOWN_COUNT__ = (window.__SPATIAL_NAV_KEYDOWN_COUNT__ || 0) + 1;
         const callCount = window.__SPATIAL_NAV_KEYDOWN_COUNT__;
-        const lastTime = window.__SPATIAL_NAV_LAST_KEY_TIME__ || 0;
-        const lastKey = window.__SPATIAL_NAV_LAST_KEY__ || '';
-        const timeSinceLast = debugNow - lastTime;
+        // R29-03: the repeat-suppression decision runs on the intrinsic clock
+        // with state-scoped prior-key state. The previous implementation read a
+        // page-redefinable wall clock through page-writable window globals — a
+        // forward-jumping Date.now (or a page-written last-key time) made every
+        // interval dwarf the threshold, so the synthetic-duplicate suppression
+        // layer never engaged. Null clock: treat as a repeat — the conservative
+        // direction for a duplicate-suppression heuristic in an embedding with
+        // no honest clock at all.
+        const repeatNow = intrinsicNow();
+        const timeSinceLast = repeatNow !== null ? repeatNow - state.lastRepeatKeyTime : 0;
         debugLog(log$6, `keydown #${callCount} key="${event.key}" handler=${myHandlerId} since=${timeSinceLast}ms`);
-        window.__SPATIAL_NAV_LAST_KEY_TIME__ = debugNow;
+        window.__SPATIAL_NAV_LAST_KEY_TIME__ = repeatNow ?? 0;
         window.__SPATIAL_NAV_LAST_KEY__ = event.key;
         // 4. Drop rapid same-key repeats — likely synthetic-event duplicates.
         // Scope the filter to keys this handler can consume. Applying it to typing
@@ -9445,15 +9508,21 @@ body *:focus, body *:focus-visible {
         // a text field; ordinary typing must always continue to the page.
         const isNavigationOrActivationKey = directionByKey[event.key] !== undefined || event.key === 'Enter' || event.key === ' ';
         if (isNavigationOrActivationKey &&
-            event.key === lastKey &&
-            timeSinceLast < RAPID_REPEAT_THRESHOLD_MS &&
-            timeSinceLast > 0) {
+            event.key === state.lastRepeatKey &&
+            (repeatNow === null || (timeSinceLast < RAPID_REPEAT_THRESHOLD_MS && timeSinceLast > 0))) {
             debugLog(log$6, `rapid repeat blocked: "${event.key}" within ${timeSinceLast}ms`);
             event.preventDefault();
             event.stopPropagation();
             event.stopImmediatePropagation();
             return;
         }
+        // The key itself is recorded even when the clock is null — otherwise the
+        // null-clock drop policy above could never engage (nothing would ever
+        // compare equal). Only the timestamp is gated on an honest reading.
+        if (repeatNow !== null) {
+            state.lastRepeatKeyTime = repeatNow;
+        }
+        state.lastRepeatKey = event.key;
         // 5. ENTER and SPACE — activate the focused element. Editable elements are
         // deliberately left alone so typing a space/newline still reaches page and
         // browser handlers.
@@ -9487,12 +9556,15 @@ body *:focus, body *:focus-visible {
         const lastRefresh = state.lastRefreshTime || 0;
         if (state.dirty || (now !== null && now - lastRefresh > REFRESH_THROTTLE_MS)) {
             refreshFocusables(state);
-            state.lastRefreshTime = now ?? 0;
+            if (now !== null)
+                state.lastRefreshTime = now;
             state.dirty = false;
         }
         if (state.focusables.length === 0) {
             refreshFocusables(state);
-            state.lastRefreshTime = intrinsicNow() ?? 0;
+            const forcedNow = intrinsicNow();
+            if (forcedNow !== null)
+                state.lastRefreshTime = forcedNow;
             if (state.focusables.length === 0) {
                 debugLog(log$6, 'no focusable elements found');
                 // Block default to keep focus from escaping to the address bar.
@@ -9536,7 +9608,9 @@ body *:focus, body *:focus-visible {
         if (!moved) {
             debugLog(log$6, 'movement failed — retrying with forced refresh');
             refreshFocusables(state);
-            state.lastRefreshTime = Date.now();
+            // refreshFocusables already stamped the scan in the intrinsic domain;
+            // no second stamp here — a re-write in the wrong clock domain was the
+            // R29-01 mixed-domain defect.
             // Retry attempt — this one DOES notify on boundary, so the
             // single user keypress produces at most one focusExit.
             const retryMoved = moveInDirection(direction, event, state, { notifyOnBoundary: true });
@@ -12045,8 +12119,14 @@ body *:focus, body *:focus-visible {
                 isCurrentInstall(installedHandlerId);
                 return;
             }
-            const now = Date.now();
-            if (now - lastPageshowTime < PAGESHOW_DEBOUNCE_MS) {
+            // R29-05: the re-initialisation debounce bounds a full scan path, so
+            // it runs on the intrinsic clock like every other interval gate —
+            // a forward-jumping wall clock otherwise coalesces nothing. Null
+            // clock: treat as debounced — re-initialisation is a recovery
+            // mechanism, and skipping it in a clockless embedding is the
+            // conservative direction consistent with the bridge throttles above.
+            const now = intrinsicNow();
+            if (now === null || now - lastPageshowTime < PAGESHOW_DEBOUNCE_MS) {
                 debugLog(log, 'pageshow debounced');
                 return;
             }

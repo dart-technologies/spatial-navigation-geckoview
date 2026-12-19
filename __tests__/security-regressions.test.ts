@@ -3548,7 +3548,9 @@ describe('round-25 remediations', () => {
             'probe TTL freshness must derive from the intrinsic time source'
         );
         // The intrinsic resolver itself must reject non-finite readings.
-        const intrSrc = readFileSync(new URL('../utils/intrinsic.ts', import.meta.url), 'utf8');
+        // (Implementation lives in intrinsic-clock.ts since the round-30
+        // module split that keeps peripheral bundles slim.)
+        const intrSrc = readFileSync(new URL('../utils/intrinsic-clock.ts', import.meta.url), 'utf8');
         const nowIdx = intrSrc.indexOf('export function intrinsicNow');
         assert.ok(
             intrSrc.slice(nowIdx, nowIdx + 1200).includes('Number.isFinite'),
@@ -3623,12 +3625,135 @@ describe('round-25 remediations', () => {
 
     test('R28-05: intrinsicNow returns null rather than any direct-clock fallback', async () => {
         const { readFileSync } = await import('node:fs');
-        const src = readFileSync(new URL('../utils/intrinsic.ts', import.meta.url), 'utf8');
+        const src = readFileSync(new URL('../utils/intrinsic-clock.ts', import.meta.url), 'utf8');
         const fnIdx = src.indexOf('export function intrinsicNow');
         const body = src.slice(fnIdx, fnIdx + 1400);
         assert.ok(
             !/performance\.now\(\)/.test(body.replace(/fn\.call\(performance\)/, '')),
             'no direct performance.now() fallback may remain in intrinsicNow — uncaptured means null'
         );
+    });
+
+    test('R29-01: refreshFocusables stamps the scan in the intrinsic monotonic domain', async () => {
+        // The round-29 defect was writers left in the epoch domain while every
+        // reader migrated to monotonic: epoch stamps read as permanently
+        // negative ages, freezing recovery throttles after any ordinary scan.
+        // Direct writer-domain proof: with the harness clock controlled, the
+        // stamp must land near the monotonic reading, not near epoch time.
+        const el = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const state = createTestState([el]);
+        let fakeNow = 50_000;
+        (globalThis as unknown as { __spatialTestNowHook?: () => number }).__spatialTestNowHook = () =>
+            fakeNow;
+        try {
+            const { refreshFocusables } = await import('../utils/dom');
+            refreshFocusables(state);
+            const stamp = state.lastRefreshTime;
+            assert.ok(
+                Math.abs(stamp - fakeNow) < 1000,
+                `scan stamp ${stamp} must be in the monotonic domain near ${fakeNow} — an epoch-scale value (~1.7e12) is the mixed-domain defect`
+            );
+            assert.ok(stamp < 1e9, 'monotonic stamps are small; epoch stamps are ~1.7e12');
+        } finally {
+            delete (globalThis as unknown as { __spatialTestNowHook?: unknown }).__spatialTestNowHook;
+        }
+    });
+
+    test('R29-02: moveInDirection stamps lastMove in the monotonic domain', async () => {
+        const el = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { x: 0, y: 0, width: 80, height: 30 } })
+        );
+        const below = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { x: 0, y: 100, width: 80, height: 30 } })
+        );
+        const state = createTestState([el, below]);
+        setActiveElement(el);
+        state.currentIndex = 0;
+        let fakeNow = 70_000;
+        (globalThis as unknown as { __spatialTestNowHook?: () => number }).__spatialTestNowHook = () =>
+            fakeNow;
+        try {
+            const { moveInDirection } = await import('../navigation/movement');
+            const { directionByName } = await import('../core/config');
+            moveInDirection(directionByName.down, null, state);
+            const stamp = state.lastMove?.timestamp ?? -1;
+            assert.ok(
+                Math.abs(stamp - fakeNow) < 1000,
+                `lastMove timestamp ${stamp} must be monotonic near ${fakeNow} — an epoch stamp reads as permanently fresh, bypassing the expensive-preview interval for the target forever`
+            );
+        } finally {
+            delete (globalThis as unknown as { __spatialTestNowHook?: unknown }).__spatialTestNowHook;
+        }
+    });
+
+    test('R29-03: rapid-repeat suppression holds on the intrinsic clock under wall-clock attack', async () => {
+        // Two genuine same-key presses 30ms apart in monotonic time must be
+        // suppressed as a rapid repeat even while the page-redefined wall
+        // clock insists minutes elapsed between them. Pre-migration the
+        // forward-jumping clock made every interval dwarf the threshold and
+        // the suppression layer never engaged.
+        const el = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const state = createTestState([el]);
+        attachHandlers(state);
+        setActiveElement(el);
+        let fakeNow = 100_000;
+        (globalThis as unknown as { __spatialTestNowHook?: () => number }).__spatialTestNowHook = () =>
+            fakeNow;
+        const realDateNow = Date.now;
+        // Deterministic attack shape: every wall-clock read jumps an hour
+        // forward, so any wall-clock interval dwarfs the 50ms threshold and
+        // pre-migration the suppression never engages.
+        let wallNow = 1_700_000_000_000;
+        Date.now = () => (wallNow += 3_600_000);
+        try {
+            const { handleKeyDown } = await import('../navigation/handlers');
+            handleKeyDown(createKeyboardEvent({ key: 'ArrowDown' }), state);
+            fakeNow += 30; // inside the 50ms rapid-repeat window
+            const second = createKeyboardEvent({ key: 'ArrowDown' });
+            handleKeyDown(second, state);
+            assert.ok(
+                (second as unknown as { preventDefaultCalled?: boolean }).preventDefaultCalled,
+                'a second same-key press 30ms later in genuine time must be suppressed even when the wall clock lies forward'
+            );
+        } finally {
+            Date.now = realDateNow;
+            delete (globalThis as unknown as { __spatialTestNowHook?: unknown }).__spatialTestNowHook;
+        }
+    });
+
+    test('R29-04/05: no security-relevant interval arithmetic remains on Date.now', async () => {
+        const { readFileSync } = await import('node:fs');
+        // Sweep invariant — every remaining Date.now in production source
+        // must be one of the adjudicated non-interval uses: host-facing
+        // wall-clock payloads, uniqueness IDs, or test instrumentation
+        // display values never consumed by freshness math.
+        const files = [
+            'utils/dom.ts',
+            'utils/focus-helpers.ts',
+            'utils/logger.ts',
+            'navigation/movement.ts',
+            'navigation/handlers.ts',
+            'main.ts',
+        ];
+        for (const f of files) {
+            const src = readFileSync(new URL('../' + f, import.meta.url), 'utf8');
+            const lines = src.split('\n');
+            lines.forEach((line, i) => {
+                if (!line.includes('Date.now')) return;
+                const isComment = line.trim().startsWith('//');
+                const isAdjudicated =
+                    line.includes('instrumentation.lastUpdate') ||
+                    line.includes('handlerId') ||
+                    line.includes('timestamp: Date.now()') ||
+                    (f === 'main.ts' && line.includes('timestamp'));
+                if (!isComment && !isAdjudicated) {
+                    assert.fail(`${f}:${i + 1} has a non-adjudicated Date.now: ${line.trim()}`);
+                }
+            });
+        }
     });
 });

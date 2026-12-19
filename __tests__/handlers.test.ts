@@ -397,18 +397,20 @@ describe('handleKeyDown: defensive guards', () => {
         setRootAttr('data-spatnav-handler-id', '1');
         const capture = installBrowserBridge();
 
-        handleKeyDown(
-            createKeyboardEvent({ key: 'Enter', timeStamp: 100 }),
-            createTestState([el], { handlerId: 1 })
-        );
-        // Wait one tick so Date.now() advances at least 1ms (production guard
+        // R29-03 harness migration: suppression state is per-installation
+        // (state-scoped), matching production — one state object across the
+        // pair of presses. The window-global era let this test cheat with
+        // two disconnected states.
+        const state = createTestState([el], { handlerId: 1 });
+        handleKeyDown(createKeyboardEvent({ key: 'Enter', timeStamp: 100 }), state);
+        // Wait one tick so the intrinsic clock advances at least 1ms (production guard
         // requires `timeSinceLast > 0`, otherwise it's likely the same dispatched event).
         await new Promise((resolve) => setTimeout(resolve, 2));
         await Promise.resolve();
 
         // Second Enter within 50ms (same lastKey) is treated as a duplicate.
         const event2 = createKeyboardEvent({ key: 'Enter', timeStamp: 100 });
-        handleKeyDown(event2, createTestState([el], { handlerId: 1 }));
+        handleKeyDown(event2, state);
 
         assert.equal(capture.count, 1, 'second rapid Enter should be dropped');
         assert.equal(event2.preventDefaultCalled, true);

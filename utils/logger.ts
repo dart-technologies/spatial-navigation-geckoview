@@ -35,6 +35,8 @@
  * In production builds this is `false`, allowing Terser to eliminate
  * debug-only code via dead-code elimination.
  */
+import { intrinsicNow } from './intrinsic-clock';
+
 export const DEBUG: boolean = process.env.NODE_ENV !== 'production';
 
 /**
@@ -213,9 +215,18 @@ export function warnThrottled(
     message: string,
     data?: unknown
 ): void {
-    const now = Date.now();
-    const last = throttledWarningAt.get(key) || 0;
-    if (now - last < minIntervalMs) return;
+    // R29-04: warning throttles are security-relevant interval arithmetic —
+    // they exist specifically to stop a hostile page turning diagnostics into
+    // console-I/O flooding, so they cannot run on the page-redefinable wall
+    // clock. Null clock: stay throttled (suppress), consistent with the
+    // round-28/29 null policy.
+    const now = intrinsicNow();
+    if (now === null) return;
+    // Monotonic clocks start near zero at time origin, so a missing entry
+    // must mean never-warned — reading it as warns-at-zero would suppress
+    // every first warning issued in the first seconds of process time.
+    const last = throttledWarningAt.get(key);
+    if (last !== undefined && now - last < minIntervalMs) return;
     throttledWarningAt.set(key, now);
     log.warn(message, data);
 }
