@@ -174,6 +174,12 @@ export function setupDomEnv(options: DomEnvOptions = {}): DomEnv {
     (g as { CSSStyleDeclaration?: unknown }).CSSStyleDeclaration = (
         window as unknown as { CSSStyleDeclaration?: unknown }
     ).CSSStyleDeclaration;
+    // Performance constructor for the intrinsicNow capture (R27-02): happy-dom
+    // does not expose it as a window property, but the performance instance's
+    // constructor carries the genuine prototype method.
+    (g as { Performance?: unknown }).Performance = (
+        window.performance as unknown as { constructor?: unknown }
+    ).constructor;
     // Platform-faithfulness bridge: real browsers expose activeElement as an
     // accessor on Document.prototype; happy-dom implements it deeper in the
     // instance chain. Copy the genuine accessor onto the prototype so the

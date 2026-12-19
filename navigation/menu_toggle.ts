@@ -60,6 +60,11 @@ function isElementVisible(el: HTMLElement | null): boolean {
         const display = intrinsicStyleProperty(style, 'display');
         const visibility = intrinsicStyleProperty(style, 'visibility');
         const opacity = intrinsicStyleProperty(style, 'opacity');
+        // R27-03: unverifiable display/visibility reads (null) must not let
+        // the geometry fallback alone prove open state — a visibility:hidden
+        // submenu has a non-zero rect. Null fails toward not-visible; the
+        // geometry-only fallback remains only for the style === null case.
+        if (display === null || visibility === null) return false;
         if (display === 'none' || visibility === 'hidden' || visibility === 'collapse') return false;
         if (opacity !== null && opacity.length > 0 && parseFloat(opacity) <= 0) return false;
     }

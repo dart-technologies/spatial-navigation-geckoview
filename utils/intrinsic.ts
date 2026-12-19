@@ -48,6 +48,7 @@ type InnerHeightGet = (this: Window) => number;
 type GetComputedStyleFn = (this: Window, el: Element, pseudo?: string | null) => CSSStyleDeclaration;
 type CreateElementFn = (this: Document, tag: string) => Element;
 type GetPropertyValueFn = (this: CSSStyleDeclaration, property: string) => string;
+type PerformanceNowFn = (this: Performance) => number;
 
 const moduleLoadTagNameGet: TagNameGet | undefined =
     typeof Element !== 'undefined' ? captureAtLoad<TagNameGet>(Element, 'tagName') : undefined;
@@ -125,15 +126,20 @@ const moduleLoadHasAttribute: HasAttributeFn | undefined =
 // is the genuine platform implementation in every real deployment.
 interface WindowCapture<T> {
     fn: T;
-    // R26-02: resolution provenance is part of the security property. A
-    // prototype-sourced capture is genuine platform implementation immune to
-    // instance-level tampering — even tampering that predates the bundle,
-    // because own shadowing cannot alter the prototype. An own-sourced
-    // capture is genuine ONLY if the bundle evaluated before any hostile
-    // script: in Chromium-layout engines (which expose these as own instance
-    // properties) a pre-bundle hostile script can pre-install a lying own
-    // getter that the capture then latches as 'intrinsic'. Security-gate
-    // consumers must treat own-sourced captures as unverifiable.
+    // R26-02/R27-01: resolution provenance. A prototype-sourced capture
+    // defeats own-instance SHADOWING — the page cannot reach the prototype
+    // getter by defining instance properties, in either engine family, and
+    // in Chromium-layout engines (where no native prototype accessor exists)
+    // the absence of a prototype capture fails the trusted gate closed.
+    // Provenance does NOT defeat pre-bundle prototype REDEFINITION: the
+    // WebIDL accessors are configurable, and a hostile script that executes
+    // before the bundle could replace even the genuine prototype getter.
+    // That precondition defeats every module-load capture in this file
+    // identically and is the stated residual of the entire capture model —
+    // the architecture assumes evaluation-before-tampering, which holds for
+    // the GeckoView content-script deployment and is documented in
+    // SECURITY.md. The provenance flag therefore means exactly one thing:
+    // immune to instance-level shadowing, not to pre-bundle injection.
     prototypeSourced: boolean;
 }
 const captureWindowAccessor = <T>(key: string): WindowCapture<T> | undefined => {
@@ -177,6 +183,10 @@ const moduleLoadInnerHeightCapture: WindowCapture<InnerHeightGet> | undefined =
     captureWindowAccessor<InnerHeightGet>('innerHeight');
 const moduleLoadGcsCapture: WindowCapture<GetComputedStyleFn> | undefined =
     captureWindowMethod<GetComputedStyleFn>('getComputedStyle');
+const moduleLoadPerformanceNow: PerformanceNowFn | undefined =
+    typeof Performance !== 'undefined'
+        ? captureMethodAtLoad<PerformanceNowFn>(Performance, 'now')
+        : undefined;
 const moduleLoadGetPropertyValue: GetPropertyValueFn | undefined =
     typeof CSSStyleDeclaration !== 'undefined'
         ? captureMethodAtLoad<GetPropertyValueFn>(CSSStyleDeclaration, 'getPropertyValue')
@@ -731,4 +741,42 @@ function lazyGetPropertyValueResolve(): GetPropertyValueFn | undefined {
                 : null;
     }
     return lazyGetPropertyValue ?? undefined;
+}
+
+let lazyPerformanceNow: PerformanceNowFn | null | undefined = null;
+/**
+ * Intrinsic Performance.now (R27-02) — TTL bookkeeping for security-relevant
+ * caches must not consult a page-redefinable clock. Returns a finite
+ * monotonic timestamp, or null when the intrinsic method is missing or its
+ * reading is non-finite — callers treat null as expired-but-bounded.
+ */
+export function intrinsicNow(): number | null {
+    const fn = moduleLoadPerformanceNow ?? lazyPerformanceNowResolve();
+    if (typeof fn === 'function') {
+        try {
+            const v = fn.call(performance);
+            if (typeof v === 'number' && Number.isFinite(v) && v >= 0) return v;
+        } catch {
+            // fall through to null
+        }
+        return null;
+    }
+    // No capture (non-DOM embeddings): the direct read is the only signal —
+    // accept finite values, reject everything else.
+    try {
+        const v = performance.now();
+        if (typeof v === 'number' && Number.isFinite(v) && v >= 0) return v;
+    } catch {
+        // fall through
+    }
+    return null;
+}
+function lazyPerformanceNowResolve(): PerformanceNowFn | undefined {
+    if (lazyPerformanceNow == null) {
+        lazyPerformanceNow =
+            typeof Performance !== 'undefined'
+                ? (captureMethodAtLoad<PerformanceNowFn>(Performance, 'now') ?? null)
+                : null;
+    }
+    return lazyPerformanceNow ?? undefined;
 }

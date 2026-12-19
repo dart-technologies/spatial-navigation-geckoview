@@ -1250,6 +1250,9 @@ var SpatialNavigation = (function (exports) {
     const moduleLoadInnerWidthCapture = captureWindowAccessor('innerWidth');
     const moduleLoadInnerHeightCapture = captureWindowAccessor('innerHeight');
     const moduleLoadGcsCapture = captureWindowMethod('getComputedStyle');
+    const moduleLoadPerformanceNow = typeof Performance !== 'undefined'
+        ? captureMethodAtLoad(Performance, 'now')
+        : undefined;
     const moduleLoadGetPropertyValue = typeof CSSStyleDeclaration !== 'undefined'
         ? captureMethodAtLoad(CSSStyleDeclaration, 'getPropertyValue')
         : undefined;
@@ -1810,6 +1813,47 @@ var SpatialNavigation = (function (exports) {
                     : null;
         }
         return lazyGetPropertyValue ?? undefined;
+    }
+    let lazyPerformanceNow = null;
+    /**
+     * Intrinsic Performance.now (R27-02) — TTL bookkeeping for security-relevant
+     * caches must not consult a page-redefinable clock. Returns a finite
+     * monotonic timestamp, or null when the intrinsic method is missing or its
+     * reading is non-finite — callers treat null as expired-but-bounded.
+     */
+    function intrinsicNow() {
+        const fn = moduleLoadPerformanceNow ?? lazyPerformanceNowResolve();
+        if (typeof fn === 'function') {
+            try {
+                const v = fn.call(performance);
+                if (typeof v === 'number' && Number.isFinite(v) && v >= 0)
+                    return v;
+            }
+            catch {
+                // fall through to null
+            }
+            return null;
+        }
+        // No capture (non-DOM embeddings): the direct read is the only signal —
+        // accept finite values, reject everything else.
+        try {
+            const v = performance.now();
+            if (typeof v === 'number' && Number.isFinite(v) && v >= 0)
+                return v;
+        }
+        catch {
+            // fall through
+        }
+        return null;
+    }
+    function lazyPerformanceNowResolve() {
+        if (lazyPerformanceNow == null) {
+            lazyPerformanceNow =
+                typeof Performance !== 'undefined'
+                    ? (captureMethodAtLoad(Performance, 'now') ?? null)
+                    : null;
+        }
+        return lazyPerformanceNow ?? undefined;
     }
 
     /**
@@ -5872,7 +5916,15 @@ body *:focus, body *:focus-visible {
     const INCONCLUSIVE_PROBE_TTL_MS = 5000;
     function probePseudoSupport(doc, pseudo) {
         const cached = pseudoSupportCache.get(pseudo);
-        if (cached !== undefined && (cached.supported === true || cached.expiresAt > performance.now())) {
+        // R27-02: the freshness clock is the intrinsic time source — a redefined
+        // performance.now can neither freeze an inconclusive verdict into
+        // permanence nor NaN the expiry into per-candidate re-probing. A null
+        // (unverifiable) reading does NOT expire entries — that would re-probe
+        // per candidate, recreating the amplification the TTL exists to bound;
+        // the cached verdict stands until the clock recovers, which on genuine
+        // engines is never. Positive proofs cache permanently regardless.
+        const now = intrinsicNow();
+        if (cached !== undefined && (cached.supported !== null || now === null || cached.expiresAt > now)) {
             return cached.supported;
         }
         // R25-02: the probe element must come from the INTRINSIC createElement —
@@ -5883,11 +5935,12 @@ body *:focus, body *:focus-visible {
         // support); null = inconclusive (genuinely unsupported engine OR
         // unverifiable probe). Only positive proof caches permanently;
         // inconclusive results cache for the short TTL above (R26-04).
+        const probeBase = intrinsicNow();
         const probe = intrinsicCreateElement(doc, pseudo === ':modal' ? 'dialog' : 'button');
         if (probe === null) {
             pseudoSupportCache.set(pseudo, {
                 supported: null,
-                expiresAt: performance.now() + INCONCLUSIVE_PROBE_TTL_MS,
+                expiresAt: (probeBase ?? 0) + INCONCLUSIVE_PROBE_TTL_MS,
             });
             return null;
         }
@@ -5895,7 +5948,7 @@ body *:focus, body *:focus-visible {
         if (result === null) {
             pseudoSupportCache.set(pseudo, {
                 supported: null,
-                expiresAt: performance.now() + INCONCLUSIVE_PROBE_TTL_MS,
+                expiresAt: (probeBase ?? 0) + INCONCLUSIVE_PROBE_TTL_MS,
             });
             return null;
         }
@@ -8684,6 +8737,12 @@ body *:focus, body *:focus-visible {
             const display = intrinsicStyleProperty(style, 'display');
             const visibility = intrinsicStyleProperty(style, 'visibility');
             const opacity = intrinsicStyleProperty(style, 'opacity');
+            // R27-03: unverifiable display/visibility reads (null) must not let
+            // the geometry fallback alone prove open state — a visibility:hidden
+            // submenu has a non-zero rect. Null fails toward not-visible; the
+            // geometry-only fallback remains only for the style === null case.
+            if (display === null || visibility === null)
+                return false;
             if (display === 'none' || visibility === 'hidden' || visibility === 'collapse')
                 return false;
             if (opacity !== null && opacity.length > 0 && parseFloat(opacity) <= 0)

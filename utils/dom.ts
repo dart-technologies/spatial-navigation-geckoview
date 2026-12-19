@@ -19,6 +19,7 @@ import {
     intrinsicComputedStyle,
     intrinsicCreateElement,
     intrinsicStyleProperty,
+    intrinsicNow,
 } from './intrinsic';
 import {
     FocusGroup,
@@ -918,7 +919,15 @@ const pseudoSupportCache = new Map<string, { supported: boolean | null; expiresA
 const INCONCLUSIVE_PROBE_TTL_MS = 5_000;
 function probePseudoSupport(doc: Document, pseudo: string): boolean | null {
     const cached = pseudoSupportCache.get(pseudo);
-    if (cached !== undefined && (cached.supported === true || cached.expiresAt > performance.now())) {
+    // R27-02: the freshness clock is the intrinsic time source — a redefined
+    // performance.now can neither freeze an inconclusive verdict into
+    // permanence nor NaN the expiry into per-candidate re-probing. A null
+    // (unverifiable) reading does NOT expire entries — that would re-probe
+    // per candidate, recreating the amplification the TTL exists to bound;
+    // the cached verdict stands until the clock recovers, which on genuine
+    // engines is never. Positive proofs cache permanently regardless.
+    const now = intrinsicNow();
+    if (cached !== undefined && (cached.supported !== null || now === null || cached.expiresAt > now)) {
         return cached.supported;
     }
     // R25-02: the probe element must come from the INTRINSIC createElement —
@@ -929,11 +938,12 @@ function probePseudoSupport(doc: Document, pseudo: string): boolean | null {
     // support); null = inconclusive (genuinely unsupported engine OR
     // unverifiable probe). Only positive proof caches permanently;
     // inconclusive results cache for the short TTL above (R26-04).
+    const probeBase = intrinsicNow();
     const probe = intrinsicCreateElement(doc, pseudo === ':modal' ? 'dialog' : 'button');
     if (probe === null) {
         pseudoSupportCache.set(pseudo, {
             supported: null,
-            expiresAt: performance.now() + INCONCLUSIVE_PROBE_TTL_MS,
+            expiresAt: (probeBase ?? 0) + INCONCLUSIVE_PROBE_TTL_MS,
         });
         return null;
     }
@@ -941,7 +951,7 @@ function probePseudoSupport(doc: Document, pseudo: string): boolean | null {
     if (result === null) {
         pseudoSupportCache.set(pseudo, {
             supported: null,
-            expiresAt: performance.now() + INCONCLUSIVE_PROBE_TTL_MS,
+            expiresAt: (probeBase ?? 0) + INCONCLUSIVE_PROBE_TTL_MS,
         });
         return null;
     }

@@ -3533,4 +3533,46 @@ describe('round-25 remediations', () => {
             'probe cache entries must carry expiry — positive proofs permanent, inconclusive TTL-bounded'
         );
     });
+
+    test('R27-02: probe TTL bookkeeping uses the intrinsic clock, not page-redefinable performance.now', async () => {
+        const { readFileSync } = await import('node:fs');
+        const src = readFileSync(new URL('../utils/dom.ts', import.meta.url), 'utf8');
+        const probeIdx = src.indexOf('function probePseudoSupport');
+        const body = src.slice(probeIdx, probeIdx + 2200);
+        assert.ok(
+            !body.includes('performance.now()'),
+            'the probe TTL must not read the page-redefinable clock directly'
+        );
+        assert.ok(
+            body.includes('intrinsicNow()'),
+            'probe TTL freshness must derive from the intrinsic time source'
+        );
+        // The intrinsic resolver itself must reject non-finite readings.
+        const intrSrc = readFileSync(new URL('../utils/intrinsic.ts', import.meta.url), 'utf8');
+        const nowIdx = intrSrc.indexOf('export function intrinsicNow');
+        assert.ok(
+            intrSrc.slice(nowIdx, nowIdx + 1200).includes('Number.isFinite'),
+            'intrinsicNow must reject non-finite clock readings — a NaN clock cannot poison expiry math'
+        );
+    });
+
+    test('R27-03: unverifiable menu-visibility reads fail toward not-visible', async () => {
+        const { readFileSync } = await import('node:fs');
+        const src = readFileSync(new URL('../navigation/menu_toggle.ts', import.meta.url), 'utf8');
+        const fnIdx = src.indexOf('function isElementVisible');
+        const body = src.slice(fnIdx, fnIdx + 2000);
+        assert.ok(
+            body.includes('display === null || visibility === null'),
+            'null display/visibility must fail toward not-visible — geometry alone cannot prove open state'
+        );
+    });
+
+    test('R27-01: capture provenance documentation does not overclaim pre-bundle immunity', async () => {
+        const { readFileSync } = await import('node:fs');
+        const src = readFileSync(new URL('../utils/intrinsic.ts', import.meta.url), 'utf8');
+        assert.ok(
+            src.includes('does NOT defeat pre-bundle prototype REDEFINITION'),
+            'the provenance model must document its exact boundary — instance shadowing only'
+        );
+    });
 });
