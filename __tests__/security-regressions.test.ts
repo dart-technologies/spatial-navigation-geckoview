@@ -3756,4 +3756,103 @@ describe('round-25 remediations', () => {
             });
         }
     });
+
+    test('R30-01: first action inside the post-navigation interval is never wrongly throttled', async () => {
+        // Monotonic time starts near zero at navigation — zero-initialized
+        // stamps read as stamped-at-time-origin, wrongly suppressing first
+        // actions. Discriminator: at 100ms after time origin (inside the
+        // 250ms expensive-preview interval), the first expensive preview on
+        // a fresh state must still run.
+        const target = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { x: 0, y: 0, width: 80, height: 30 } })
+        );
+        const neighbors = [0, 1, 2].map((i) =>
+            attachElement(
+                createElement({
+                    tagName: 'button',
+                    tabindex: '0',
+                    rect: { x: 100 + i * 90, y: 100, width: 80, height: 30 },
+                })
+            )
+        );
+        const state = createTestState([target, ...neighbors]);
+        state.previewEnabled = true;
+        state.previewLayer = attachElement(createElement({ tagName: 'div' }));
+        state.currentIndex = 0;
+        setActiveElement(target);
+        let fakeNow = 100; // 100ms after time origin — inside every interval
+        (globalThis as unknown as { __spatialTestNowHook?: () => number }).__spatialTestNowHook = () =>
+            fakeNow;
+        try {
+            const { updatePreviewVisualsThrottled } = await import('../utils/focus-helpers');
+            updatePreviewVisualsThrottled(target, state);
+            assert.ok(
+                state.nextTargets,
+                'the first expensive preview must run even inside the first interval after navigation — zero-init is never-stamped, not stamped-at-origin'
+            );
+        } finally {
+            delete (globalThis as unknown as { __spatialTestNowHook?: unknown }).__spatialTestNowHook;
+        }
+    });
+
+    test('R30-02: a throwing own performance.now cannot kill the scan path', async () => {
+        const el = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const state = createTestState([el]);
+        const original = Object.getOwnPropertyDescriptor(window.performance, 'now');
+        Object.defineProperty(window.performance, 'now', {
+            value: () => {
+                throw new Error('hostile clock');
+            },
+            configurable: true,
+        });
+        try {
+            const { refreshFocusables } = await import('../utils/dom');
+            assert.doesNotThrow(
+                () => refreshFocusables(state),
+                'the scan must survive a throwing page-installed clock'
+            );
+            assert.ok(state.focusableElements.includes(el), 'the scan must still complete its work');
+        } finally {
+            if (original) Object.defineProperty(window.performance, 'now', original);
+            else delete (window.performance as unknown as { now?: unknown }).now;
+        }
+    });
+
+    test('R30-03: null-clock repeat suppression rotates — same-key activation recovers', async () => {
+        // Click counting is the discriminator — a suppressed activation never
+        // reaches the click path, a passed one does. (Navigation keys are
+        // useless here: boundary handling calls preventDefault either way.)
+        const el = attachElement(
+            createElement({ tagName: 'a', tabindex: '0', rect: { x: 0, y: 0, width: 80, height: 30 } })
+        );
+        let clickCount = 0;
+        el.click = () => clickCount++;
+        const state = createTestState([el], { handlerId: 1 });
+        setActiveElement(el);
+        setElementFromPointHook(() => el);
+        setRootAttr('data-spatnav-handler-id', '1');
+        // A NaN hook reading fails the finiteness check — a controlled null clock.
+        (globalThis as unknown as { __spatialTestNowHook?: () => number }).__spatialTestNowHook = () => NaN;
+        try {
+            const { handleKeyDown } = await import('../navigation/handlers');
+            for (let i = 0; i < 4; i++) {
+                handleKeyDown(createKeyboardEvent({ key: 'Enter' }), state);
+                // Flush the event-lock microtask between presses — the lock is
+                // per-genuine-event, and back-to-back synchronous dispatches
+                // would hit it instead of the repeat logic under test.
+                await new Promise((resolve) => setTimeout(resolve, 2));
+            }
+            // pass, suppress, pass, suppress — immediate duplicates stay
+            // suppressed but same-key activation never dies outright.
+            assert.equal(
+                clickCount,
+                2,
+                'null-clock suppression must alternate — exactly half the presses activate, never zero, never all'
+            );
+        } finally {
+            delete (globalThis as unknown as { __spatialTestNowHook?: unknown }).__spatialTestNowHook;
+        }
+    });
 });

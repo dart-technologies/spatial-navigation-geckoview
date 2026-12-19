@@ -67,8 +67,16 @@ export function updatePreviewVisualsThrottled(target: HTMLElement, state: Spatia
     if (now === null) return;
     const cacheFresh = hasFreshPreviewCache(target, state, now);
     const navigationDriven = isNavigationDrivenFocus(target, state, now);
-    const lastExpensivePreview = expensivePreviewAt.get(state) || 0;
-    if (cacheFresh || navigationDriven || now - lastExpensivePreview >= EXPENSIVE_PREVIEW_MIN_INTERVAL_MS) {
+    // R30-01: a missing stamp means the expensive pass has never run — not
+    // that it ran at time origin. Zero-init would wrongly suppress the first
+    // preview in the first interval after navigation.
+    const lastExpensivePreview = expensivePreviewAt.get(state);
+    if (
+        cacheFresh ||
+        navigationDriven ||
+        lastExpensivePreview === undefined ||
+        now - lastExpensivePreview >= EXPENSIVE_PREVIEW_MIN_INTERVAL_MS
+    ) {
         const dirMap = directionByName as DirectionMap;
         updatePreviewVisuals(target, null, findDirectionalCandidate, dirMap, describeElement, state);
         if (!cacheFresh) expensivePreviewAt.set(state, now);

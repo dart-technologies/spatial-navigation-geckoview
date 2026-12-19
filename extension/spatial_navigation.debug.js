@@ -6103,8 +6103,12 @@ body *:focus, body *:focus-visible {
             // cached verdict stands and no re-walk happens, matching the
             // probe-TTL fail-bounded policy (R27-02).
             const now = intrinsicNow();
-            const lastReeval = modalReevalAt.get(state) || 0;
-            if (now === null || now - lastReeval < MODAL_REEVAL_MIN_INTERVAL_MS) {
+            // R30-01: a missing stamp means never re-evaluated — the first genuine
+            // invalidation must re-walk even inside the first interval after
+            // navigation, or a stale modal verdict persists exactly when cold-load
+            // modal churn is most likely.
+            const lastReeval = modalReevalAt.get(state);
+            if (now === null || (lastReeval !== undefined && now - lastReeval < MODAL_REEVAL_MIN_INTERVAL_MS)) {
                 return cached;
             }
             modalReevalAt.set(state, now);
@@ -6272,7 +6276,11 @@ body *:focus, body *:focus-visible {
      * @param state - Global state object
      */
     function refreshFocusables(state) {
-        const startTime = performance.now();
+        // R30-02: scan timing uses the intrinsic clock like every other security-
+        // path read — an own performance.now replacement that throws would
+        // otherwise escape at scan entry, killing every refresh on the page.
+        // Null clock degrades to no timing sample rather than no scan.
+        const startTime = intrinsicNow();
         const config = state.config;
         const focusGroupsEnabled = config.focusGroups?.enabled !== false;
         // Style/class mutations can change which ancestor is scrollable. WeakMap
@@ -6611,8 +6619,12 @@ body *:focus, body *:focus-visible {
             }
         }
         // Record refresh timing into state.perf and warn on slow refreshes.
-        const duration = performance.now() - startTime;
-        if (state.perf) {
+        // Null clock (or a null start) yields no honest duration — skip the
+        // timing sample entirely rather than recording a lie or, worse, letting
+        // a throwing replacement escape the refresh at scan exit.
+        const endTime = intrinsicNow();
+        const duration = startTime !== null && endTime !== null ? endTime - startTime : null;
+        if (state.perf && duration !== null) {
             state.perf.refreshCount++;
             state.perf.totalRefreshTime += duration;
             state.perf.averageRefreshTime = state.perf.totalRefreshTime / state.perf.refreshCount;
@@ -6927,8 +6939,14 @@ body *:focus, body *:focus-visible {
             return;
         const cacheFresh = hasFreshPreviewCache(target, state, now);
         const navigationDriven = isNavigationDrivenFocus(target, state, now);
-        const lastExpensivePreview = expensivePreviewAt.get(state) || 0;
-        if (cacheFresh || navigationDriven || now - lastExpensivePreview >= EXPENSIVE_PREVIEW_MIN_INTERVAL_MS) {
+        // R30-01: a missing stamp means the expensive pass has never run — not
+        // that it ran at time origin. Zero-init would wrongly suppress the first
+        // preview in the first interval after navigation.
+        const lastExpensivePreview = expensivePreviewAt.get(state);
+        if (cacheFresh ||
+            navigationDriven ||
+            lastExpensivePreview === undefined ||
+            now - lastExpensivePreview >= EXPENSIVE_PREVIEW_MIN_INTERVAL_MS) {
             const dirMap = directionByName;
             updatePreviewVisuals(target, null, findDirectionalCandidate, dirMap, describeElement, state);
             if (!cacheFresh)
@@ -9511,6 +9529,14 @@ body *:focus, body *:focus-visible {
             event.key === state.lastRepeatKey &&
             (repeatNow === null || (timeSinceLast < RAPID_REPEAT_THRESHOLD_MS && timeSinceLast > 0))) {
             debugLog(log$6, `rapid repeat blocked: "${event.key}" within ${timeSinceLast}ms`);
+            // R30-03: bound the null-clock policy — rotate the record so it can
+            // never fire twice in a row. Immediate duplicate dispatch (the first
+            // repeat) stays suppressed, but genuine consecutive same-key presses
+            // in a persistently clockless embedding recover on the next press
+            // instead of being swallowed forever.
+            if (repeatNow === null) {
+                state.lastRepeatKey = '';
+            }
             event.preventDefault();
             event.stopPropagation();
             event.stopImmediatePropagation();
@@ -11532,10 +11558,13 @@ body *:focus, body *:focus-visible {
      * input, so a 500ms minimum interval does not affect normal operation.
      */
     const HOST_BRIDGE_MIN_INTERVAL_MS = 500;
-    let lastClearSuppressBridgeAt = 0;
-    let lastEngageOverlayBridgeAt = 0;
+    // R30-01: null is the never-stamped sentinel — monotonic time starts near
+    // zero at navigation, so zero-init would read as stamped-at-time-origin and
+    // wrongly throttle the first genuine action inside each interval.
+    let lastClearSuppressBridgeAt = null;
+    let lastEngageOverlayBridgeAt = null;
     /** Timestamp of the last engage-driven scan that still produced no focusables. */
-    let lastEmptyEngageScanAt = 0;
+    let lastEmptyEngageScanAt = null;
     /** Minimum gap between engage-driven scans when the result keeps coming back empty. */
     const EMPTY_ENGAGE_RESCAN_COOLDOWN_MS = 5000;
     const STYLE_ID = 'spatnav-focus-styles';
@@ -11979,7 +12008,9 @@ body *:focus, body *:focus-visible {
             // redefined Date.now could reset them to zero-cost amplification.
             // Null clock fails toward throttled (the event is dropped).
             const now = intrinsicNow();
-            if (now === null || now - lastClearSuppressBridgeAt < HOST_BRIDGE_MIN_INTERVAL_MS)
+            if (now === null ||
+                (lastClearSuppressBridgeAt !== null &&
+                    now - lastClearSuppressBridgeAt < HOST_BRIDGE_MIN_INTERVAL_MS))
                 return;
             lastClearSuppressBridgeAt = now;
             if (state.overlaySuppressed) {
@@ -12030,7 +12061,9 @@ body *:focus, body *:focus-visible {
             if (!isCurrentInstall(installedHandlerId))
                 return;
             const now = intrinsicNow();
-            if (now === null || now - lastEngageOverlayBridgeAt < HOST_BRIDGE_MIN_INTERVAL_MS)
+            if (now === null ||
+                (lastEngageOverlayBridgeAt !== null &&
+                    now - lastEngageOverlayBridgeAt < HOST_BRIDGE_MIN_INTERVAL_MS))
                 return;
             lastEngageOverlayBridgeAt = now;
             try {
@@ -12049,7 +12082,8 @@ body *:focus, body *:focus-visible {
                     // scan forever. Genuine DOM changes already trigger the mutation
                     // observer's own refresh — this cooldown only covers recovery
                     // edge cases, so a multi-second gap loses nothing.
-                    if (now - lastEmptyEngageScanAt >= EMPTY_ENGAGE_RESCAN_COOLDOWN_MS) {
+                    if (lastEmptyEngageScanAt === null ||
+                        now - lastEmptyEngageScanAt >= EMPTY_ENGAGE_RESCAN_COOLDOWN_MS) {
                         lastEmptyEngageScanAt = now;
                         refreshFocusables(state);
                     }
@@ -12086,7 +12120,7 @@ body *:focus, body *:focus-visible {
             }
         });
         // 18. Re-initialize on page navigation
-        let lastPageshowTime = 0;
+        let lastPageshowTime = null;
         window.addEventListener('pageshow', (event) => {
             // Synthetic pageshow events must not become a page-controlled rescan
             // amplifier. Real BFCache/navigation pageshow events are trusted;
@@ -12126,7 +12160,7 @@ body *:focus, body *:focus-visible {
             // mechanism, and skipping it in a clockless embedding is the
             // conservative direction consistent with the bridge throttles above.
             const now = intrinsicNow();
-            if (now === null || now - lastPageshowTime < PAGESHOW_DEBOUNCE_MS) {
+            if (now === null || (lastPageshowTime !== null && now - lastPageshowTime < PAGESHOW_DEBOUNCE_MS)) {
                 debugLog(log, 'pageshow debounced');
                 return;
             }

@@ -1051,8 +1051,12 @@ function resolveFlushModalDialog(state: SpatialNavState): Element | null {
         // cached verdict stands and no re-walk happens, matching the
         // probe-TTL fail-bounded policy (R27-02).
         const now = intrinsicNow();
-        const lastReeval = modalReevalAt.get(state) || 0;
-        if (now === null || now - lastReeval < MODAL_REEVAL_MIN_INTERVAL_MS) {
+        // R30-01: a missing stamp means never re-evaluated — the first genuine
+        // invalidation must re-walk even inside the first interval after
+        // navigation, or a stale modal verdict persists exactly when cold-load
+        // modal churn is most likely.
+        const lastReeval = modalReevalAt.get(state);
+        if (now === null || (lastReeval !== undefined && now - lastReeval < MODAL_REEVAL_MIN_INTERVAL_MS)) {
             return cached;
         }
         modalReevalAt.set(state, now);
@@ -1227,7 +1231,11 @@ function buildEligibleFocusableEntry(
  * @param state - Global state object
  */
 export function refreshFocusables(state: SpatialNavState): void {
-    const startTime = performance.now();
+    // R30-02: scan timing uses the intrinsic clock like every other security-
+    // path read — an own performance.now replacement that throws would
+    // otherwise escape at scan entry, killing every refresh on the page.
+    // Null clock degrades to no timing sample rather than no scan.
+    const startTime = intrinsicNow();
     const config = state.config;
     const focusGroupsEnabled = config.focusGroups?.enabled !== false;
 
@@ -1592,8 +1600,12 @@ export function refreshFocusables(state: SpatialNavState): void {
     }
 
     // Record refresh timing into state.perf and warn on slow refreshes.
-    const duration = performance.now() - startTime;
-    if (state.perf) {
+    // Null clock (or a null start) yields no honest duration — skip the
+    // timing sample entirely rather than recording a lie or, worse, letting
+    // a throwing replacement escape the refresh at scan exit.
+    const endTime = intrinsicNow();
+    const duration = startTime !== null && endTime !== null ? endTime - startTime : null;
+    if (state.perf && duration !== null) {
         state.perf.refreshCount++;
         state.perf.totalRefreshTime += duration;
         state.perf.averageRefreshTime = state.perf.totalRefreshTime / state.perf.refreshCount;

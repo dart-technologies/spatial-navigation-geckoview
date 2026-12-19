@@ -77,10 +77,13 @@ const log = createLogger('Main');
  * input, so a 500ms minimum interval does not affect normal operation.
  */
 const HOST_BRIDGE_MIN_INTERVAL_MS = 500;
-let lastClearSuppressBridgeAt = 0;
-let lastEngageOverlayBridgeAt = 0;
+// R30-01: null is the never-stamped sentinel — monotonic time starts near
+// zero at navigation, so zero-init would read as stamped-at-time-origin and
+// wrongly throttle the first genuine action inside each interval.
+let lastClearSuppressBridgeAt: number | null = null;
+let lastEngageOverlayBridgeAt: number | null = null;
 /** Timestamp of the last engage-driven scan that still produced no focusables. */
-let lastEmptyEngageScanAt = 0;
+let lastEmptyEngageScanAt: number | null = null;
 /** Minimum gap between engage-driven scans when the result keeps coming back empty. */
 const EMPTY_ENGAGE_RESCAN_COOLDOWN_MS = 5000;
 
@@ -599,7 +602,12 @@ export function initSpatialNavigation(): void {
         // redefined Date.now could reset them to zero-cost amplification.
         // Null clock fails toward throttled (the event is dropped).
         const now = intrinsicNow();
-        if (now === null || now - lastClearSuppressBridgeAt < HOST_BRIDGE_MIN_INTERVAL_MS) return;
+        if (
+            now === null ||
+            (lastClearSuppressBridgeAt !== null &&
+                now - lastClearSuppressBridgeAt < HOST_BRIDGE_MIN_INTERVAL_MS)
+        )
+            return;
         lastClearSuppressBridgeAt = now;
         if (state.overlaySuppressed) {
             // log.warn (preserved in prod) — the load-bearing transition
@@ -650,7 +658,12 @@ export function initSpatialNavigation(): void {
     document.addEventListener('spatnav-engage-overlay', () => {
         if (!isCurrentInstall(installedHandlerId)) return;
         const now = intrinsicNow();
-        if (now === null || now - lastEngageOverlayBridgeAt < HOST_BRIDGE_MIN_INTERVAL_MS) return;
+        if (
+            now === null ||
+            (lastEngageOverlayBridgeAt !== null &&
+                now - lastEngageOverlayBridgeAt < HOST_BRIDGE_MIN_INTERVAL_MS)
+        )
+            return;
         lastEngageOverlayBridgeAt = now;
         try {
             if (state.overlaySuppressed) {
@@ -668,7 +681,10 @@ export function initSpatialNavigation(): void {
                 // scan forever. Genuine DOM changes already trigger the mutation
                 // observer's own refresh — this cooldown only covers recovery
                 // edge cases, so a multi-second gap loses nothing.
-                if (now - lastEmptyEngageScanAt >= EMPTY_ENGAGE_RESCAN_COOLDOWN_MS) {
+                if (
+                    lastEmptyEngageScanAt === null ||
+                    now - lastEmptyEngageScanAt >= EMPTY_ENGAGE_RESCAN_COOLDOWN_MS
+                ) {
                     lastEmptyEngageScanAt = now;
                     refreshFocusables(state);
                 }
@@ -705,7 +721,7 @@ export function initSpatialNavigation(): void {
     });
 
     // 18. Re-initialize on page navigation
-    let lastPageshowTime = 0;
+    let lastPageshowTime: number | null = null;
     window.addEventListener('pageshow', (event) => {
         // Synthetic pageshow events must not become a page-controlled rescan
         // amplifier. Real BFCache/navigation pageshow events are trusted;
@@ -742,7 +758,7 @@ export function initSpatialNavigation(): void {
         // mechanism, and skipping it in a clockless embedding is the
         // conservative direction consistent with the bridge throttles above.
         const now = intrinsicNow();
-        if (now === null || now - lastPageshowTime < PAGESHOW_DEBOUNCE_MS) {
+        if (now === null || (lastPageshowTime !== null && now - lastPageshowTime < PAGESHOW_DEBOUNCE_MS)) {
             debugLog(log, 'pageshow debounced');
             return;
         }

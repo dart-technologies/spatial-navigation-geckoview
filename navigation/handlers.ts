@@ -187,6 +187,14 @@ export function handleKeyDown(event: KeyboardEvent, state: SpatialNavState): voi
         (repeatNow === null || (timeSinceLast < RAPID_REPEAT_THRESHOLD_MS && timeSinceLast > 0))
     ) {
         debugLog(log, `rapid repeat blocked: "${event.key}" within ${timeSinceLast}ms`);
+        // R30-03: bound the null-clock policy — rotate the record so it can
+        // never fire twice in a row. Immediate duplicate dispatch (the first
+        // repeat) stays suppressed, but genuine consecutive same-key presses
+        // in a persistently clockless embedding recover on the next press
+        // instead of being swallowed forever.
+        if (repeatNow === null) {
+            state.lastRepeatKey = '';
+        }
         event.preventDefault();
         event.stopPropagation();
         event.stopImmediatePropagation();
