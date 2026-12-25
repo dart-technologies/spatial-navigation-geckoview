@@ -20,12 +20,18 @@
 import { spawnSync } from 'node:child_process';
 
 const phaseArg = process.argv.indexOf('--phase');
-const rawPhase = phaseArg >= 0 ? Number(process.argv[phaseArg + 1]) : null;
-if (rawPhase !== null && (!Number.isInteger(rawPhase) || rawPhase < 0 || rawPhase > 3)) {
-    console.error(`Invalid --phase value: ${process.argv[phaseArg + 1]} — expected an integer 0-3.`);
-    process.exit(1);
+let onlyPhase = null;
+if (phaseArg >= 0) {
+    const phaseValue = process.argv[phaseArg + 1];
+    const parsedPhase = Number(phaseValue);
+    // Number('')/Number('  ') are 0 — a blank argument must not silently
+    // validate as phase 0 and skip the input probes.
+    if (!phaseValue?.trim() || !Number.isInteger(parsedPhase) || parsedPhase < 0 || parsedPhase > 3) {
+        console.error(`Invalid --phase value: ${phaseValue} — expected an integer 0-3.`);
+        process.exit(1);
+    }
+    onlyPhase = parsedPhase;
 }
-const onlyPhase = rawPhase;
 
 function adb(args, capture = true) {
     const r = spawnSync('adb', args.split(' '), { encoding: 'utf8', timeout: 15000 });
