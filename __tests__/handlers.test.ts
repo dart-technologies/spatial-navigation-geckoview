@@ -1441,3 +1441,187 @@ describe('R2 cross-world detail adapter', () => {
         }
     });
 });
+
+describe('R6 slider pass-through', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => {
+        removeBrowserBridge();
+        teardownDomEnv();
+    });
+
+    test('horizontal arrows pass through unconsumed on input[type=range]; vertical still navigates', () => {
+        const slider = attachElement(
+            createElement({ tagName: 'input', type: 'range', rect: { x: 0, y: 0, width: 200, height: 30 } })
+        );
+        setActiveElement(slider);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const state = createTestState([slider], { handlerId: 1 });
+
+        const right = createKeyboardEvent({ key: 'ArrowRight', timeStamp: 100 });
+        handleKeyDown(right, state);
+        assert.equal(right.stopImmediatePropagationCalled, false, 'value-axis arrow belongs to the control');
+        assert.equal(right.preventDefaultCalled, false);
+
+        const up = createKeyboardEvent({ key: 'ArrowUp', timeStamp: 200 });
+        handleKeyDown(up, state);
+        assert.equal(up.stopImmediatePropagationCalled, true, 'cross-axis arrow navigates away');
+    });
+
+    test('role=spinbutton passes vertical through (value axis) and horizontal navigates away', () => {
+        const spin = attachElement(
+            createElement({ tagName: 'div', rect: { x: 0, y: 0, width: 100, height: 30 } })
+        );
+        spin.setAttribute('role', 'spinbutton');
+        spin.setAttribute('tabindex', '0');
+        setActiveElement(spin);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const state = createTestState([spin], { handlerId: 1 });
+
+        const up = createKeyboardEvent({ key: 'ArrowUp', timeStamp: 100 });
+        handleKeyDown(up, state);
+        assert.equal(up.stopImmediatePropagationCalled, false, 'vertical is the spinbutton value axis');
+        assert.equal(up.preventDefaultCalled, false);
+
+        const right = createKeyboardEvent({ key: 'ArrowRight', timeStamp: 200 });
+        handleKeyDown(right, state);
+        assert.equal(right.stopImmediatePropagationCalled, true, 'horizontal exits the spinbutton');
+    });
+
+    test('aria-orientation=vertical inverts the pass-through axis on role=slider', () => {
+        const slider = attachElement(
+            createElement({ tagName: 'div', rect: { x: 0, y: 0, width: 30, height: 200 } })
+        );
+        slider.setAttribute('role', 'slider');
+        slider.setAttribute('aria-orientation', 'vertical');
+        slider.setAttribute('tabindex', '0');
+        setActiveElement(slider);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const state = createTestState([slider], { handlerId: 1 });
+
+        const up = createKeyboardEvent({ key: 'ArrowUp', timeStamp: 300 });
+        handleKeyDown(up, state);
+        assert.equal(up.stopImmediatePropagationCalled, false, 'vertical slider owns vertical arrows');
+
+        const right = createKeyboardEvent({ key: 'ArrowRight', timeStamp: 400 });
+        handleKeyDown(right, state);
+        assert.equal(right.stopImmediatePropagationCalled, true, 'horizontal navigates away');
+    });
+
+    test('pass-through input is never even rate-limited by the duplicate suppression', () => {
+        const slider = attachElement(
+            createElement({ tagName: 'input', type: 'range', rect: { x: 0, y: 0, width: 200, height: 30 } })
+        );
+        setActiveElement(slider);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const state = createTestState([slider], { handlerId: 1 });
+
+        // Two rapid repeat:false Right presses — inside the suppression window.
+        // Both must pass through untouched because the input was never ours.
+        for (const ts of [500, 510]) {
+            const ev = createKeyboardEvent({ key: 'ArrowRight', timeStamp: ts, repeat: false });
+            handleKeyDown(ev, state);
+            assert.equal(ev.preventDefaultCalled, false, `press at ${ts} untouched`);
+        }
+    });
+});
+
+describe('R4 resting-element recovery', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => {
+        removeBrowserBridge();
+        teardownDomEnv();
+    });
+
+    test('configured resting element receives focus when nothing else is valid', async () => {
+        const { ensureValidFocus } = await import('../navigation/movement');
+        // Order matters for non-vacuity: the visible button comes FIRST in
+        // scan order, so the generic fallback would pick it — only genuine
+        // resting-element recovery returns the resting target instead.
+        const other = attachElement(
+            createElement({ tagName: 'button', rect: { x: 0, y: 0, width: 100, height: 40 } })
+        );
+        const resting = attachElement(
+            createElement({
+                tagName: 'div',
+                id: 'player-root',
+                tabindex: '0',
+                rect: { x: 0, y: 400, width: 400, height: 300 },
+            })
+        );
+        const state = createTestState(
+            [other, resting],
+            { handlerId: 1 },
+            { focusRestingElement: '#player-root' }
+        );
+        // nothing focused, no memory — recovery must choose the resting element
+        const recovered = ensureValidFocus(state);
+        assert.equal(recovered, resting, 'deterministic resting recovery beats arbitrary fallback');
+    });
+
+    test('ineligible resting element degrades to ordinary recovery', async () => {
+        const { ensureValidFocus } = await import('../navigation/movement');
+        const resting = attachElement(
+            createElement({ tagName: 'div', id: 'player-root', rect: { width: 0, height: 0 } })
+        );
+        const other = attachElement(
+            createElement({
+                tagName: 'button',
+                tabindex: '0',
+                rect: { x: 0, y: 400, width: 100, height: 40 },
+            })
+        );
+        // resting is NOT in focusableElements — the use-time eligibility check must skip it
+        const state = createTestState([other], { handlerId: 1 }, { focusRestingElement: '#player-root' });
+        const recovered = ensureValidFocus(state);
+        assert.notEqual(recovered, resting, 'an ineligible resting target never strands focus');
+    });
+
+    test('validation rejects chrome-targeting and over-complex selectors', async () => {
+        const { validateUserConfig } = await import('../core/config');
+        assert.equal(
+            validateUserConfig({ focusRestingElement: '#spatnav-overlay' }).focusRestingElement,
+            undefined
+        );
+        // over-complex per the hardened scanner's actual classes — the scanner
+        // deliberately accepts plain descendant chains (cheap for querySelector)
+        // while rejecting the injection/structural attack surface
+        assert.equal(
+            validateUserConfig({ focusRestingElement: ':has(> a b c)' }).focusRestingElement,
+            undefined
+        );
+        assert.equal(
+            validateUserConfig({ focusRestingElement: 'div:nth-child(2 of .x)' }).focusRestingElement,
+            undefined
+        );
+        // quoted spaces are legitimate — the scanner masks quoted segments,
+        // which the count-heuristic it replaced false-rejected
+        assert.equal(
+            validateUserConfig({ focusRestingElement: '#player-root' }).focusRestingElement,
+            '#player-root'
+        );
+        assert.equal(
+            validateUserConfig({ focusRestingElement: 'div[title="a b c"]' }).focusRestingElement,
+            'div[title="a b c"]'
+        );
+        // comma-list whitespace is delimiter noise, not a combinator — both
+        // spellings are legitimate cheap selectors
+        assert.equal(
+            validateUserConfig({ focusRestingElement: ':is(#player-root, #player-shell)' })
+                .focusRestingElement,
+            ':is(#player-root, #player-shell)',
+            'spaced comma list accepted'
+        );
+        assert.equal(
+            validateUserConfig({ focusRestingElement: ':is(#player-root,#player-shell)' })
+                .focusRestingElement,
+            ':is(#player-root,#player-shell)',
+            'tight comma list accepted'
+        );
+        // a real combinator inside a list item still rejects
+        assert.equal(
+            validateUserConfig({ focusRestingElement: ':is(#a, #b #c)' }).focusRestingElement,
+            undefined,
+            'descendant combinator inside a list item is still complexity'
+        );
+    });
+});

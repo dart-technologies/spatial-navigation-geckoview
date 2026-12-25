@@ -25,7 +25,36 @@ import type { FocusableEntry } from './state';
 import { safeIsConnected } from '../utils/intrinsic';
 import { containsShadowAware, getShadowAwareParent } from '../utils/dom-walk';
 
-export type BoundaryMode = 'exit' | 'contain' | 'wrap' | 'stop';
+export type BoundaryMode = 'exit' | 'contain' | 'contain-x' | 'contain-y' | 'wrap' | 'stop';
+
+/**
+ * Single source of truth for boundary enum validation (review round: the
+ * constructor, the specified-options tracker, and the attribute parser each
+ * carried their own copy, and `contain-x`/`contain-y` silently dropped out of
+ * the parser — making the canonical rail markup degrade to `boundary=exit`).
+ */
+export const VALID_BOUNDARY_MODES: readonly BoundaryMode[] = Object.freeze([
+    'exit',
+    'contain',
+    'contain-x',
+    'contain-y',
+    'wrap',
+    'stop',
+]);
+
+/**
+ * Axis-aware boundary resolution (v3.3.0 R3 mini-RFC). `contain` confines
+ * every direction; `contain-x` confines only horizontal movement while
+ * vertical escape stays free — the rail ergonomics contract "contain
+ * horizontally, free vertically" — and `contain-y` is the inverse. `stop`
+ * and `wrap` remain direction-agnostic. The lists are direction-dependent so
+ * a scope that does not confine the movement axis is never even found.
+ */
+export function boundaryModesForAxis(axis: 'x' | 'y', includeWrap: boolean): readonly BoundaryMode[] {
+    const axisMode: BoundaryMode = axis === 'x' ? 'contain-x' : 'contain-y';
+    return includeWrap ? ['contain', axisMode, 'stop', 'wrap'] : ['contain', axisMode, 'stop'];
+}
+
 export type EnterMode = 'default' | 'last' | 'first';
 
 export interface FocusGroupOptions {
@@ -157,13 +186,9 @@ export class FocusGroup {
         this.id = id;
         this.element = element;
         this.members = [];
-        const boundary =
-            options.boundary === 'exit' ||
-            options.boundary === 'contain' ||
-            options.boundary === 'wrap' ||
-            options.boundary === 'stop'
-                ? options.boundary
-                : 'exit';
+        const boundary = VALID_BOUNDARY_MODES.includes(options.boundary as BoundaryMode)
+            ? (options.boundary as BoundaryMode)
+            : 'exit';
         const enterMode =
             options.enterMode === 'default' || options.enterMode === 'last' || options.enterMode === 'first'
                 ? options.enterMode
@@ -188,7 +213,7 @@ export class FocusGroup {
             // Invalid standard values fall back to local defaults but must not
             // masquerade as explicit local choices that block inheritance.
             if (key === 'boundary') {
-                if (raw === 'exit' || raw === 'contain' || raw === 'wrap' || raw === 'stop') {
+                if (VALID_BOUNDARY_MODES.includes(raw as BoundaryMode)) {
                     specified.boundary = boundary;
                 }
                 continue;
@@ -463,12 +488,17 @@ export class FocusGroup {
     /**
      * Check if navigation can exit this group in a given direction.
      */
-    canExit(): boolean {
+    canExit(axis?: 'x' | 'y'): boolean {
         // A contain/stop declaration anywhere in the ancestor chain is a hard
         // scoped boundary. Wrap is still exit-compatible because it provides
         // a recovery path when wrapping is impossible (for example a
-        // one-member group).
-        return findBoundaryScopedGroup(this, ['contain', 'stop']) === null;
+        // one-member group). Axis-scoped containment (v3.3.0 R3) confines
+        // only its own axis: when an axis is supplied, a scope that leaves
+        // that axis free is not a boundary for it at all.
+        const modes: readonly BoundaryMode[] = axis
+            ? boundaryModesForAxis(axis, false)
+            : ['contain', 'contain-x', 'contain-y', 'stop'];
+        return findBoundaryScopedGroup(this, modes) === null;
     }
 
     /**
@@ -573,13 +603,8 @@ export function parseFocusGroupAttribute(attrValue: string | null): ParsedFocusG
     // Map attribute keys to internal options, validating enums instead of
     // casting attacker-controlled strings into the FocusGroupOptions type.
     const mappedOptions: Partial<FocusGroupOptions> = {};
-    if (
-        options.boundary === 'exit' ||
-        options.boundary === 'contain' ||
-        options.boundary === 'wrap' ||
-        options.boundary === 'stop'
-    ) {
-        mappedOptions.boundary = options.boundary;
+    if (VALID_BOUNDARY_MODES.includes(options.boundary as BoundaryMode)) {
+        mappedOptions.boundary = options.boundary as BoundaryMode;
     }
     if (typeof options.remember === 'boolean') {
         mappedOptions.rememberLast = options.remember;

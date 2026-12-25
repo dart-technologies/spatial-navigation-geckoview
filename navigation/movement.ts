@@ -530,7 +530,7 @@ export function moveInDirection(
         // is impossible (for example a one-member group), normal exit remains
         // available as a recovery path.
         const currentGroup = currentEntry.groupId ? state.focusGroups[currentEntry.groupId] : undefined;
-        if (currentGroup && !currentGroup.canExit()) {
+        if (currentGroup && !currentGroup.canExit(direction.axis)) {
             if (state.nextTargets) {
                 state.nextTargets[direction.name] = null;
             }
@@ -951,7 +951,44 @@ export function ensureValidFocus(state: SpatialNavState): Element | null {
         }
     }
 
-    // 3. Strategy fallback: visible element or first.
+    // 3. Configured resting element (v3.3.0 R4) — where focus rests when
+    // nothing else is valid, e.g. the playback surface root. Consulted before
+    // the arbitrary fallback: the contract is deterministic recovery, not
+    // nearest-random. Eligibility is checked at use time — a resting element
+    // that is itself ineligible degrades to ordinary recovery below rather
+    // than stranding focus harder.
+    //
+    // Precedence vs position-hint (step 2), decided and documented: the hint
+    // expires after POSITION_HINT_EXPIRY_MS (2s), while playback overlays
+    // auto-hide on idle timers longer than that — so for UC2 (overlay auto-
+    // hide) the hint has always already expired and this resting step is the
+    // first live candidate. The ordering only matters when focus was lost
+    // within 2s of the last movement, where spatial continuity is the better
+    // answer anyway (that timing is the virtualization-recycling signature
+    // position hints exist for). Light-DOM limitation: querySelector does not
+    // pierce open shadow roots — a resting element inside shadow DOM is not
+    // reachable even with traverseShadowDom enabled.
+    const restingSelector = state.config.focusRestingElement;
+    if (restingSelector) {
+        try {
+            const resting = document.querySelector(restingSelector);
+            if (
+                resting instanceof HTMLElement &&
+                state.focusableElements.includes(resting) &&
+                applyFocus(resting, state)
+            ) {
+                debugLog(log, `resting-element recovery: ${restingSelector}`);
+                state.currentIndex = state.focusableElements.indexOf(resting);
+                return resting;
+            }
+        } catch {
+            // A selector that passed validation but throws at query time
+            // degrades to ordinary recovery — config must never brick input.
+        }
+    }
+
+    // 4. Strategy fallback: visible element or first. Computed lazily after
+    // resting recovery — the visibility scan is wasted work when resting wins.
     const strategy = state.config?.refocusStrategy ?? 'closest';
     const fallbackEntry: FocusableEntry | undefined =
         strategy === 'first'

@@ -407,6 +407,7 @@ var SpatialNavigation = (function (exports) {
             observeScroll: userConfig.observeScroll !== false,
             mutationDebounce: userConfig.mutationDebounce ?? 100,
             longPressThresholdMs: userConfig.longPressThresholdMs ?? 0,
+            focusRestingElement: userConfig.focusRestingElement ?? '',
             scrollThreshold: userConfig.scrollThreshold ?? 8,
             // Intersection observer (lazy-load support)
             observeIntersection: userConfig.observeIntersection === true,
@@ -518,7 +519,7 @@ var SpatialNavigation = (function (exports) {
     // =============================================================================
     // Validation
     // =============================================================================
-    const STRING_KEYS = new Set(['color', 'disabledColor', 'intersectionRootMargin']);
+    const STRING_KEYS = new Set(['color', 'disabledColor', 'intersectionRootMargin', 'focusRestingElement']);
     const STRING_MAX_LENGTH = 512;
     function hasConfigControlCharacters(value) {
         for (let i = 0; i < value.length; i++) {
@@ -758,13 +759,19 @@ var SpatialNavigation = (function (exports) {
                 depth = Math.max(0, depth - 1);
             }
         }
+        // Comma-adjacent whitespace is list-delimiter noise, not a combinator —
+        // `:is(#a, #b)` is a cheap selector list while `:is(#a #b)` carries a real
+        // descendant combinator. Normalize before probing so legitimate comma
+        // lists are not false-rejected (spec: whitespace around separators is
+        // insignificant). Combinators inside list items survive normalization.
+        const listNormalized = masked.replace(/\s*,\s*/g, ',');
         // On the masked string, `[^)]*` spans exactly one full argument list —
         // quoted parens/whitespace can neither truncate nor inject combinators.
-        if (/:is\s*\([^)]*[\s>+~][^)]*\)/i.test(masked))
+        if (/:is\s*\([^)]*[\s>+~][^)]*\)/i.test(listNormalized))
             return true;
-        if (/:not\s*\([^)]*[\s>+~][^)]*\)/i.test(masked))
+        if (/:not\s*\([^)]*[\s>+~][^)]*\)/i.test(listNormalized))
             return true;
-        if (/:where\s*\([^)]*[\s>+~][^)]*\)/i.test(masked))
+        if (/:where\s*\([^)]*[\s>+~][^)]*\)/i.test(listNormalized))
             return true;
         if (/:nth(?:-last)?-(?:child|of-type)\s*\([^)]*\sof\s/i.test(masked))
             return true;
@@ -845,6 +852,29 @@ var SpatialNavigation = (function (exports) {
      * ignored. Unknown keys are also dropped (defends against typos and stale
      * docs).
      */
+    /**
+     * Resting-element selector rules (v3.3.0 R4): 128-char cap (stricter than the
+     * generic string bound — a resting target is a simple locator, not a query
+     * program), combinator/complexity cap, and extension-chrome exclusion so the
+     * recovery path can never strand focus inside the extension's own overlay.
+     */
+    function isValidRestingSelector(value) {
+        if (value.length > 128)
+            return false;
+        // Chrome exclusion — the extension's own nodes must never be the resting
+        // target: focus resting on invisible chrome is focus stranded. NOTE: this
+        // regex is bypassable via CSS escapes/structural selectors; the load-bearing
+        // chrome safety actually comes transitively from the use-time eligibility
+        // check in ensureValidFocus (the resting element must already be a tracked
+        // focusable). Do not rely on this regex alone in future edits.
+        if (/spatnav|spatial-navigation|flutter-focus/i.test(value))
+            return false;
+        // Complexity cap: reuse the hardened scanner (quote-masking, escape/comment
+        // rejection, nesting depth) rather than a regex approximation — the cheap
+        // proxy both false-rejected legitimate quoted spaces and false-accepted
+        // :has()/escape/comment attacks already defeated elsewhere in this file.
+        return !hasHighComplexitySelector(value);
+    }
     function validateUserConfig(input) {
         const out = {};
         if (!input || typeof input !== 'object' || Array.isArray(input)) {
@@ -866,7 +896,12 @@ var SpatialNavigation = (function (exports) {
                 if (typeof value === 'string' &&
                     value.length <= STRING_MAX_LENGTH &&
                     !hasConfigControlCharacters(value)) {
-                    out[key] = value;
+                    if (key === 'focusRestingElement' && !isValidRestingSelector(value)) {
+                        log$h.warn(`config.${logKey}: rejected resting-element selector — ignored`);
+                    }
+                    else {
+                        out[key] = value;
+                    }
                 }
                 else {
                     log$h.warn(`config.${logKey}: expected bounded control-free string — ignored`);
@@ -4167,6 +4202,32 @@ body *:focus, body *:focus-visible {
      *   </nav>
      */
     /**
+     * Single source of truth for boundary enum validation (review round: the
+     * constructor, the specified-options tracker, and the attribute parser each
+     * carried their own copy, and `contain-x`/`contain-y` silently dropped out of
+     * the parser — making the canonical rail markup degrade to `boundary=exit`).
+     */
+    const VALID_BOUNDARY_MODES = Object.freeze([
+        'exit',
+        'contain',
+        'contain-x',
+        'contain-y',
+        'wrap',
+        'stop',
+    ]);
+    /**
+     * Axis-aware boundary resolution (v3.3.0 R3 mini-RFC). `contain` confines
+     * every direction; `contain-x` confines only horizontal movement while
+     * vertical escape stays free — the rail ergonomics contract "contain
+     * horizontally, free vertically" — and `contain-y` is the inverse. `stop`
+     * and `wrap` remain direction-agnostic. The lists are direction-dependent so
+     * a scope that does not confine the movement axis is never even found.
+     */
+    function boundaryModesForAxis(axis, includeWrap) {
+        const axisMode = axis === 'x' ? 'contain-x' : 'contain-y';
+        return includeWrap ? ['contain', axisMode, 'stop', 'wrap'] : ['contain', axisMode, 'stop'];
+    }
+    /**
      * Path utilities for hierarchical group IDs.
      */
     const GroupPath = {
@@ -4252,10 +4313,7 @@ body *:focus, body *:focus-visible {
             this.id = id;
             this.element = element;
             this.members = [];
-            const boundary = options.boundary === 'exit' ||
-                options.boundary === 'contain' ||
-                options.boundary === 'wrap' ||
-                options.boundary === 'stop'
+            const boundary = VALID_BOUNDARY_MODES.includes(options.boundary)
                 ? options.boundary
                 : 'exit';
             const enterMode = options.enterMode === 'default' || options.enterMode === 'last' || options.enterMode === 'first'
@@ -4280,7 +4338,7 @@ body *:focus, body *:focus-visible {
                 // Invalid standard values fall back to local defaults but must not
                 // masquerade as explicit local choices that block inheritance.
                 if (key === 'boundary') {
-                    if (raw === 'exit' || raw === 'contain' || raw === 'wrap' || raw === 'stop') {
+                    if (VALID_BOUNDARY_MODES.includes(raw)) {
                         specified.boundary = boundary;
                     }
                     continue;
@@ -4539,12 +4597,17 @@ body *:focus, body *:focus-visible {
         /**
          * Check if navigation can exit this group in a given direction.
          */
-        canExit() {
+        canExit(axis) {
             // A contain/stop declaration anywhere in the ancestor chain is a hard
             // scoped boundary. Wrap is still exit-compatible because it provides
             // a recovery path when wrapping is impossible (for example a
-            // one-member group).
-            return findBoundaryScopedGroup(this, ['contain', 'stop']) === null;
+            // one-member group). Axis-scoped containment (v3.3.0 R3) confines
+            // only its own axis: when an axis is supplied, a scope that leaves
+            // that axis free is not a boundary for it at all.
+            const modes = axis
+                ? boundaryModesForAxis(axis, false)
+                : ['contain', 'contain-x', 'contain-y', 'stop'];
+            return findBoundaryScopedGroup(this, modes) === null;
         }
         /**
          * Check if navigation should wrap within this group.
@@ -4641,10 +4704,7 @@ body *:focus, body *:focus-visible {
         // Map attribute keys to internal options, validating enums instead of
         // casting attacker-controlled strings into the FocusGroupOptions type.
         const mappedOptions = {};
-        if (options.boundary === 'exit' ||
-            options.boundary === 'contain' ||
-            options.boundary === 'wrap' ||
-            options.boundary === 'stop') {
+        if (VALID_BOUNDARY_MODES.includes(options.boundary)) {
             mappedOptions.boundary = options.boundary;
         }
         if (typeof options.remember === 'boolean') {
@@ -5016,7 +5076,7 @@ body *:focus, body *:focus-visible {
         // differs only in the boundary fallback: it wraps within that same
         // container instead of exiting or stopping.
         const confinedGroup = currentGroup
-            ? findBoundaryScopedGroup(currentGroup, ['contain', 'stop', 'wrap'])
+            ? findBoundaryScopedGroup(currentGroup, boundaryModesForAxis(direction.axis, true))
             : null;
         const candidates = [];
         for (let i = 0; i < state.focusables.length; i++) {
@@ -5198,7 +5258,7 @@ body *:focus, body *:focus-visible {
         const currentEntry = state.focusables[currentIndex];
         const currentGroup = currentEntry?.groupId ? state.focusGroups[currentEntry.groupId] : undefined;
         const boundaryScope = currentGroup
-            ? findBoundaryScopedGroup(currentGroup, ['wrap', 'contain', 'stop'])
+            ? findBoundaryScopedGroup(currentGroup, boundaryModesForAxis(direction.axis, true))
             : null;
         const groupWraps = boundaryScope?.options.boundary === 'wrap';
         if (config.wrapNavigation || groupWraps) {
@@ -5218,13 +5278,16 @@ body *:focus, body *:focus-visible {
         const config = state.config;
         const currentGroup = currentEntry.groupId ? state.focusGroups[currentEntry.groupId] : undefined;
         const boundaryScope = currentGroup
-            ? findBoundaryScopedGroup(currentGroup, ['wrap', 'contain', 'stop'])
+            ? findBoundaryScopedGroup(currentGroup, boundaryModesForAxis(direction.axis, true))
             : null;
         // Contained/stopped groups never wrap out of their region, even when the
         // global wrapNavigation escape hatch is enabled. A wrap-boundary group is
         // the inverse: wrapping is allowed, but only among members inside the DOM
         // container that declares the wrap scope (including nested child groups).
-        if (boundaryScope?.options.boundary === 'contain' || boundaryScope?.options.boundary === 'stop') {
+        if (boundaryScope?.options.boundary === 'contain' ||
+            boundaryScope?.options.boundary === 'contain-x' ||
+            boundaryScope?.options.boundary === 'contain-y' ||
+            boundaryScope?.options.boundary === 'stop') {
             return null;
         }
         const wrapRestrictedGroup = boundaryScope?.options.boundary === 'wrap' ? boundaryScope : null;
@@ -8812,7 +8875,7 @@ body *:focus, body *:focus-visible {
             // is impossible (for example a one-member group), normal exit remains
             // available as a recovery path.
             const currentGroup = currentEntry.groupId ? state.focusGroups[currentEntry.groupId] : undefined;
-            if (currentGroup && !currentGroup.canExit()) {
+            if (currentGroup && !currentGroup.canExit(direction.axis)) {
                 if (state.nextTargets) {
                     state.nextTargets[direction.name] = null;
                 }
@@ -9181,7 +9244,42 @@ body *:focus, body *:focus-visible {
                 return bestEntry.element;
             }
         }
-        // 3. Strategy fallback: visible element or first.
+        // 3. Configured resting element (v3.3.0 R4) — where focus rests when
+        // nothing else is valid, e.g. the playback surface root. Consulted before
+        // the arbitrary fallback: the contract is deterministic recovery, not
+        // nearest-random. Eligibility is checked at use time — a resting element
+        // that is itself ineligible degrades to ordinary recovery below rather
+        // than stranding focus harder.
+        //
+        // Precedence vs position-hint (step 2), decided and documented: the hint
+        // expires after POSITION_HINT_EXPIRY_MS (2s), while playback overlays
+        // auto-hide on idle timers longer than that — so for UC2 (overlay auto-
+        // hide) the hint has always already expired and this resting step is the
+        // first live candidate. The ordering only matters when focus was lost
+        // within 2s of the last movement, where spatial continuity is the better
+        // answer anyway (that timing is the virtualization-recycling signature
+        // position hints exist for). Light-DOM limitation: querySelector does not
+        // pierce open shadow roots — a resting element inside shadow DOM is not
+        // reachable even with traverseShadowDom enabled.
+        const restingSelector = state.config.focusRestingElement;
+        if (restingSelector) {
+            try {
+                const resting = document.querySelector(restingSelector);
+                if (resting instanceof HTMLElement &&
+                    state.focusableElements.includes(resting) &&
+                    applyFocus(resting, state)) {
+                    debugLog(log$8, `resting-element recovery: ${restingSelector}`);
+                    state.currentIndex = state.focusableElements.indexOf(resting);
+                    return resting;
+                }
+            }
+            catch {
+                // A selector that passed validation but throws at query time
+                // degrades to ordinary recovery — config must never brick input.
+            }
+        }
+        // 4. Strategy fallback: visible element or first. Computed lazily after
+        // resting recovery — the visibility scan is wasted work when resting wins.
         const strategy = state.config?.refocusStrategy ?? 'closest';
         const fallbackEntry = strategy === 'first'
             ? state.focusables[0]
@@ -10281,6 +10379,25 @@ body *:focus, body *:focus-visible {
         debugLog(log$6, `keydown #${callCount} key="${event.key}" handler=${myHandlerId} since=${timeSinceLast}ms`);
         window.__SPATIAL_NAV_LAST_KEY_TIME__ = repeatNow ?? 0;
         window.__SPATIAL_NAV_LAST_KEY__ = event.key;
+        // 3b. Slider pass-through (v3.3.0 R6 — UC3's core interaction). On a
+        // slider control, value-axis arrows ARE the control's own operation —
+        // consuming them into spatial navigation makes a seek bar impossible.
+        // Pass-through must be evaluated before the duplicate suppression: input
+        // we do not own at all must not even be rate-limited by us. Threat
+        // adjudication: declining to consume is safe because the control's key
+        // handling is the platform's own, never the page's — there is no
+        // confused-deputy surface in NOT acting. Cross-axis arrows still
+        // navigate away normally (handled downstream as ordinary directionals).
+        if (directionByKey[event.key] !== undefined) {
+            const sliderActive = getActiveElement();
+            if (sliderActive && isSliderControl(sliderActive)) {
+                const horizontalKey = event.key === 'ArrowLeft' || event.key === 'ArrowRight';
+                if (sliderValueAxisIsHorizontal(sliderActive) === horizontalKey) {
+                    debugLog(log$6, `slider pass-through: ${event.key}`);
+                    return;
+                }
+            }
+        }
         // 4. Drop rapid same-key repeats — likely synthetic-event duplicates.
         // Scope the filter to keys this handler can consume. Applying it to typing
         // keys would swallow fast legitimate input such as a double letter inside
@@ -10578,6 +10695,38 @@ body *:focus, body *:focus-visible {
     // supersession by a new activation keydown. A cancelled hold is simply
     // cleared: the orphaned keyup then passes through harmlessly because the
     // keydown's preventDefault already disarmed native activation.
+    /**
+     * Slider-semantics controls (v3.3.0 R6): native range inputs and ARIA
+     * slider/spinbutton roles. Spinbuttons are vertical-value by platform
+     * convention; sliders default horizontal unless aria-orientation says
+     * otherwise.
+     */
+    function isSliderControl(el) {
+        try {
+            const tag = typeof el.tagName === 'string' ? el.tagName.toLowerCase() : '';
+            // tag+type detection rather than instanceof: constructor identity is
+            // realm-fragile (and absent in test harnesses), while the attribute
+            // reflection is the platform contract the control itself honors.
+            if (tag === 'input' && el.type === 'range')
+                return true;
+            const role = el.getAttribute('role');
+            return role === 'slider' || role === 'spinbutton';
+        }
+        catch {
+            return false;
+        }
+    }
+    function sliderValueAxisIsHorizontal(el) {
+        try {
+            const role = el.getAttribute('role');
+            if (role === 'spinbutton')
+                return false;
+            return el.getAttribute('aria-orientation') !== 'vertical';
+        }
+        catch {
+            return true;
+        }
+    }
     /**
      * Clear any active hold: cancel the pending timer and drop the record.
      * Idempotent — safe to call from every cancellation trigger.

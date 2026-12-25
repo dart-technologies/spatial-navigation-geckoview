@@ -581,6 +581,7 @@ export function createTestState(
         enableFocusPulse: false,
         boundaryScrollBehavior: 'scroll',
         longPressThresholdMs: 0,
+        focusRestingElement: '',
         observeMutations: true,
         observeScroll: true,
         mutationDebounce: 100,

@@ -210,6 +210,26 @@ export function handleKeyDown(event: KeyboardEvent, state: SpatialNavState): voi
     window.__SPATIAL_NAV_LAST_KEY_TIME__ = repeatNow ?? 0;
     window.__SPATIAL_NAV_LAST_KEY__ = event.key;
 
+    // 3b. Slider pass-through (v3.3.0 R6 — UC3's core interaction). On a
+    // slider control, value-axis arrows ARE the control's own operation —
+    // consuming them into spatial navigation makes a seek bar impossible.
+    // Pass-through must be evaluated before the duplicate suppression: input
+    // we do not own at all must not even be rate-limited by us. Threat
+    // adjudication: declining to consume is safe because the control's key
+    // handling is the platform's own, never the page's — there is no
+    // confused-deputy surface in NOT acting. Cross-axis arrows still
+    // navigate away normally (handled downstream as ordinary directionals).
+    if (directionByKey[event.key] !== undefined) {
+        const sliderActive = getActiveElement();
+        if (sliderActive && isSliderControl(sliderActive)) {
+            const horizontalKey = event.key === 'ArrowLeft' || event.key === 'ArrowRight';
+            if (sliderValueAxisIsHorizontal(sliderActive) === horizontalKey) {
+                debugLog(log, `slider pass-through: ${event.key}`);
+                return;
+            }
+        }
+    }
+
     // 4. Drop rapid same-key repeats — likely synthetic-event duplicates.
     // Scope the filter to keys this handler can consume. Applying it to typing
     // keys would swallow fast legitimate input such as a double letter inside
@@ -522,6 +542,36 @@ function isSafeToggleEscalation(toggle: Element, focused: Element): boolean {
 // supersession by a new activation keydown. A cancelled hold is simply
 // cleared: the orphaned keyup then passes through harmlessly because the
 // keydown's preventDefault already disarmed native activation.
+
+/**
+ * Slider-semantics controls (v3.3.0 R6): native range inputs and ARIA
+ * slider/spinbutton roles. Spinbuttons are vertical-value by platform
+ * convention; sliders default horizontal unless aria-orientation says
+ * otherwise.
+ */
+function isSliderControl(el: Element): boolean {
+    try {
+        const tag = typeof el.tagName === 'string' ? el.tagName.toLowerCase() : '';
+        // tag+type detection rather than instanceof: constructor identity is
+        // realm-fragile (and absent in test harnesses), while the attribute
+        // reflection is the platform contract the control itself honors.
+        if (tag === 'input' && (el as HTMLInputElement).type === 'range') return true;
+        const role = el.getAttribute('role');
+        return role === 'slider' || role === 'spinbutton';
+    } catch {
+        return false;
+    }
+}
+
+function sliderValueAxisIsHorizontal(el: Element): boolean {
+    try {
+        const role = el.getAttribute('role');
+        if (role === 'spinbutton') return false;
+        return el.getAttribute('aria-orientation') !== 'vertical';
+    } catch {
+        return true;
+    }
+}
 
 /**
  * Clear any active hold: cancel the pending timer and drop the record.

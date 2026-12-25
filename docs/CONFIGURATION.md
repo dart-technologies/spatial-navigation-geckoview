@@ -39,6 +39,12 @@ or from setting observer debounces / cache timeouts to hostile extremes.
 | `longPressThresholdMs`   | `0` | `3000`  | `0`     |
 | `intersectionThreshold`  | `0` | `1`     | `0`     |
 
+`focusRestingElement` (v3.3.0+, string selector, default `''` = disabled):
+where focus rests when no other recovery path is valid — e.g. the playback
+surface root. Validation: 128-char cap, complexity cap (reusing the hardened
+selector scanner), extension-chrome selectors rejected; eligibility checked at
+use time, degrading to ordinary recovery rather than stranding focus.
+
 `longPressThresholdMs` (v3.3.0+) enables the long-press gesture surface. `0`
 (default) disables it and preserves keydown activation exactly as v3.2.x. Any
 positive value enables **keyup-migration mode** — activation moves from keydown
