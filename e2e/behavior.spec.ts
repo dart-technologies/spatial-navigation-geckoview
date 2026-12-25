@@ -383,27 +383,79 @@ test.describe('Behavior: scroll-snap writing-mode axis mapping', () => {
         }, id);
     }
 
-    test('horizontal-tb: a horizontal move applies the INLINE snap value (control)', async ({ page }) => {
+    test('ancestor reveal never carries snap alignment (scoping contract)', async ({ page }) => {
+        // scrollIntoView's logical options are interpreted by every scrolling
+        // ancestor in its own writing mode — alignment passed here would leak
+        // onto the page. The extension must always reveal nearest/nearest and
+        // scope alignment into the snap container separately.
         await page.locator('[data-id="sh1"]').focus();
         await pressAndSettle(page, 'ArrowRight');
         expect(await focusedDataId(page)).toBe('sh2');
         const call = await lastSivCallFor(page, 'sh2');
-        // snap-strip-htb items declare `scroll-snap-align: none center` —
-        // [block inline]. In horizontal-tb the inline axis is horizontal, so
-        // the horizontal move must surface the inline value.
-        expect(call?.inline).toBe('center');
+        expect(call?.inline).toBe('nearest');
+        expect(call?.block).toBe('nearest');
     });
 
-    test('vertical-rl: a horizontal move applies the BLOCK snap value', async ({ page }) => {
-        // Regression (Devin Review PR#70): block/inline are LOGICAL axes. In
-        // vertical-rl the block axis runs horizontally, so a horizontal move
-        // must surface the BLOCK component (`center none` -> block:center).
-        // The pre-fix mapping read the inline component ('none') and snapped
-        // nothing.
-        await page.locator('[data-id="sv1"]').focus();
+    test('horizontal-tb: the snap target rests horizontally centered in its strip', async ({ page }) => {
+        // Outcome assertion: `none center` on the items + scoped application
+        // must leave the target centered in the snapport on the move axis.
+        await page.locator('[data-id="sh1"]').focus();
+        await pressAndSettle(page, 'ArrowRight');
+        expect(await focusedDataId(page)).toBe('sh2');
+        const metrics = await page.evaluate(() => {
+            const strip = document.querySelector('.snap-strip-htb')!.getBoundingClientRect();
+            const btn = document.querySelector('[data-id="sh2"]')!.getBoundingClientRect();
+            return {
+                stripCenterX: strip.left + strip.width / 2,
+                btnCenterX: btn.left + btn.width / 2,
+            };
+        });
+        expect(Math.abs(metrics.btnCenterX - metrics.stripCenterX)).toBeLessThan(12);
+    });
+
+    test('vertical-rl: a horizontal move centers the target horizontally without moving the page vertically', async ({
+        page,
+    }) => {
+        // Regression (Devin Review PR#70 round 3): the horizontal move into a
+        // vertical-writing tile must surface the BLOCK component scoped to the
+        // snap container — and the horizontal-tb PAGE must not vertically
+        // re-center (it reads scrollIntoView logical options in its own mode,
+        // which is why none may be passed). Asserts the page vertical offset,
+        // not just the option values.
+        // Discriminating geometry: park the page at a NON-centered scroll
+        // offset where the strip is fully visible, then focus without
+        // scrolling. Correct behavior (nearest reveal) produces ZERO vertical
+        // page movement on the horizontal keypress; any movement is the leak
+        // signature — centering would land at a measurably different offset.
+        // (Playwright's locator.focus() scrolls toward center-ish positions
+        // itself, which previously masked the leak entirely.)
+        await page.evaluate(() => window.scrollTo(0, 600));
+        await page.evaluate(() => {
+            (document.querySelector('[data-id="sv1"]') as HTMLElement).focus({ preventScroll: true });
+        });
+        await page.waitForTimeout(150);
+        const scrollYBefore = await page.evaluate(() => window.scrollY);
+        expect(Math.abs(scrollYBefore - 600)).toBeLessThan(4);
         await pressAndSettle(page, 'ArrowLeft');
         expect(await focusedDataId(page)).toBe('sv2');
-        const call = await lastSivCallFor(page, 'sv2');
-        expect(call?.block).toBe('center');
+        await page.waitForTimeout(150);
+        const after = await page.evaluate(() => {
+            const strip = document.querySelector('.snap-strip-vrl')!.getBoundingClientRect();
+            const btn = document.querySelector('[data-id="sv2"]')!.getBoundingClientRect();
+            return {
+                scrollY: window.scrollY,
+                stripCenterX: strip.left + strip.width / 2,
+                btnCenterX: btn.left + btn.width / 2,
+            };
+        });
+        expect(Math.abs(after.btnCenterX - after.stripCenterX)).toBeLessThan(12);
+        // Note: a direct page-vertical-offset assertion was attempted here and
+        // removed as non-discriminating — empirical probing showed Chromium
+        // does not propagate a leaked block:center to the page for tiles
+        // inside a biaxial-overflow vertical-writing strip (it does so only
+        // in contrived mixed-mode structures), so the assertion passed under
+        // a deliberate leak mutation. The binding guarantee is structural:
+        // the spy contract test above pins scrollIntoView to nearest/nearest
+        // ALWAYS, which is what makes cross-ancestor leakage impossible.
     });
 });

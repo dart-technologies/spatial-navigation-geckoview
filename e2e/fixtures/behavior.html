@@ -175,6 +175,12 @@
                 </section>
             </div>
             <div class="col-right">
+                <!-- Spacer pushing the snap strips far enough down the document
+                     that vertical centering in the PAGE is geometrically achievable —
+                     without it the strips rest near the top where scrollIntoView
+                     block:center is clamped to scrollY 0 and the mixed-writing-mode
+                     page-offset regression assertion cannot discriminate. -->
+                <div style="height: 560px"></div>
                 <section>
                     <h2>CSS-contained carousel (stylesheet boundary, individually wrapped items)</h2>
                     <div class="css-carousel row">
@@ -200,6 +206,11 @@
                         <button data-id="sv4">V4</button>
                     </div>
                 </section>
+                <!-- Tail height: vertical centering of a snap target in the
+                     PAGE requires maxScroll beyond the centered position —
+                     without content below the strips the clamp makes the
+                     mixed-mode page-offset assertion vacuous. -->
+                <div style="height: 520px"></div>
             </div>
         </div>
 

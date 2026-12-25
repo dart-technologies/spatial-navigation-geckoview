@@ -574,36 +574,113 @@ describe('moveInDirection: boundary', () => {
         return captured;
     }
 
-    test('two-value scroll-snap-align "end start" on horizontal move: inline start, block nearest', async () => {
-        const opts = await captureScrollOptions('end start', 'right');
-        assert.ok(opts, 'scrollIntoView was called with options');
-        assert.equal(opts?.inline, 'start', 'second value is the inline axis per spec');
-        assert.equal(
-            opts?.block,
-            'nearest',
-            'regression: horizontal move must NEVER vertically re-center the page (rail yank)'
+    test('scrollIntoView always receives nearest/nearest regardless of snap alignment (scoping contract)', async () => {
+        // Changed contract (Devin Review PR#70 round 3): scrollIntoView's
+        // logical options are interpreted by EVERY scrolling ancestor in its
+        // own writing mode, so snap alignment must never be passed through it —
+        // in mixed writing modes the page reads the carousel's alignment with
+        // inverted axes and jumps cross-axis on every rail step. Alignment is
+        // applied scoped inside the snap container instead (see the
+        // container-adjustment tests below). 'end start'/'center' parse per
+        // spec as before — the parse itself is covered in css-properties.test.
+        for (const snap of ['end start', 'center', 'start end']) {
+            const opts = await captureScrollOptions(snap, 'right');
+            assert.ok(opts, 'scrollIntoView was called with options');
+            assert.equal(opts?.inline, 'nearest', `${snap}: inline must stay nearest on the ancestor reveal`);
+            assert.equal(opts?.block, 'nearest', `${snap}: block must stay nearest on the ancestor reveal`);
+        }
+    });
+
+    test('snap alignment adjusts only the snap container, in physical axis coordinates', async () => {
+        // Scoped application (Devin Review PR#70 round 3): horizontal move in
+        // horizontal-tb uses the INLINE component; the container is scrolled
+        // by the physical center-offset delta. Target center x=450 (400+50),
+        // container center x=150 (0+150) -> scrollBy({left: 300}).
+        const container = createElement({
+            tagName: 'div',
+            id: 'snapport',
+            rect: { x: 0, y: 0, width: 300, height: 30 },
+        });
+        container.style.scrollSnapType = 'x mandatory';
+        attachElement(container);
+        const current = attachElement(
+            createElement({
+                tagName: 'button',
+                id: 'snap-cur',
+                rect: { x: 200, y: 0, width: 100, height: 30 },
+            })
         );
-    });
-
-    test('single-value scroll-snap-align "center" on horizontal move: inline center, block nearest', async () => {
-        const opts = await captureScrollOptions('center', 'left');
-        assert.equal(opts?.inline, 'center', 'single value applies to the navigation axis');
+        const target = createElement({
+            tagName: 'button',
+            id: 'snap-tgt',
+            rect: { x: 400, y: 0, width: 100, height: 30 },
+        });
+        target.style.scrollSnapAlign = 'none center';
+        (container as unknown as { appendChild: (n: unknown) => void }).appendChild(target);
+        setActiveElement(current);
+        const state = createTestState([current, target]);
+        target.scrollIntoView = function (): void {};
+        let scrolled: { left?: number; top?: number } | null = null;
+        container.scrollBy = function (o?: ScrollToOptions | number): void {
+            scrolled = o as { left?: number };
+        } as typeof container.scrollBy;
+        const moved = moveInDirection({ axis: 'x', sign: 1, name: 'right' }, null, state);
+        assert.equal(moved, true, 'control: the move itself succeeds');
+        await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
+        assert.ok(scrolled, 'container scrolled for snap alignment');
         assert.equal(
-            opts?.block,
-            'nearest',
-            'horizontal rail movement must not vertically re-center even for single-value snap'
+            (scrolled as unknown as { left: number }).left,
+            300,
+            'physical center delta in horizontal-tb'
         );
+        assert.equal((scrolled as unknown as { top?: number }).top, undefined, 'no cross-axis adjustment');
     });
 
-    test('scroll-snap-align "center" on vertical move: block center, inline nearest', async () => {
-        const opts = await captureScrollOptions('center', 'down');
-        assert.equal(opts?.block, 'center', 'vertical snapping still applies on the vertical axis');
-        assert.equal(opts?.inline, 'nearest', 'vertical move must not horizontal-scroll the rail');
+    test('snap alignment uses the BLOCK component in vertical writing modes', async () => {
+        // Axis mapping against the container's writing mode: vertical-rl
+        // makes the block axis horizontal, so `center none` (block:center)
+        // drives horizontal alignment and the inline component does not.
+        const container = createElement({
+            tagName: 'div',
+            id: 'snapport-v',
+            rect: { x: 0, y: 0, width: 300, height: 30 },
+        });
+        container.style.scrollSnapType = 'x mandatory';
+        container.style.writingMode = 'vertical-rl';
+        attachElement(container);
+        const current = attachElement(
+            createElement({
+                tagName: 'button',
+                id: 'snap-cur-v',
+                rect: { x: 200, y: 0, width: 100, height: 30 },
+            })
+        );
+        const target = createElement({
+            tagName: 'button',
+            id: 'snap-tgt-v',
+            rect: { x: 400, y: 0, width: 100, height: 30 },
+        });
+        target.style.scrollSnapAlign = 'center none';
+        (container as unknown as { appendChild: (n: unknown) => void }).appendChild(target);
+        setActiveElement(current);
+        const state = createTestState([current, target]);
+        target.scrollIntoView = function (): void {};
+        let scrolled: { left?: number; top?: number } | null = null;
+        container.scrollBy = function (o?: ScrollToOptions | number): void {
+            scrolled = o as { left?: number };
+        } as typeof container.scrollBy;
+        const moved = moveInDirection({ axis: 'x', sign: 1, name: 'right' }, null, state);
+        assert.equal(moved, true, 'control: the move itself succeeds');
+        await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
+        assert.ok(scrolled, 'vertical-rl: block:center drives horizontal alignment');
+        assert.equal((scrolled as unknown as { left: number }).left, 300);
     });
 
-    test('scroll-snap-align "start end" on vertical move: block start (first value), inline nearest', async () => {
-        const opts = await captureScrollOptions('start end', 'up');
-        assert.equal(opts?.block, 'start', 'first value is the block axis per spec');
+    test('no snap adjustment when no snap container ancestor exists', async () => {
+        // Control: snap-align set but no snapport — alignment must not leak
+        // anywhere (scrollIntoView stays nearest/nearest, nothing else runs).
+        const opts = await captureScrollOptions('center', 'right');
+        assert.equal(opts?.block, 'nearest');
         assert.equal(opts?.inline, 'nearest');
     });
 
