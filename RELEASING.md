@@ -41,6 +41,18 @@ The checkpoint validates `event.repeat` delivery, timestamp coarsening behavior,
 and Gecko Xray `CustomEvent.detail` visibility through the real pipeline — none
 of which Chromium lanes can observe.
 
+### Host soak gate (owner decision, 2026-12-25)
+
+The v3.3.0 release cut is **deferred until the hardened build soaks against
+both host integrations** — `react-native-geckoview` and `flutter_geckoview` —
+not just one. The soak is the integration-fidelity ceiling: the extension's
+messaging protocol, event surface, and input contracts were developed against
+fixtures, and the two hosts differ in keycode consumption (see the Q1 inventory
+in PRD 0001) and injection mechanics. Soak means: each host runs the launcher
+fixture content (or its own media surface) with the v3.3.0 build installed,
+exercising held-key traversal, long-press, overlay lifecycle, and seek-bar
+pass-through, with zero regressions against the host's own input handling.
+
 ## Pre-release checklist
 
 Run from a clean working tree on `main`:
