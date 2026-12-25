@@ -50,87 +50,193 @@
                 background: #4ade80;
                 color: #000;
             }
+            /* Stylesheet-defined containment boundary: in real browsers the
+               custom property INHERITS to every descendant — regression
+               coverage for resolving the region root rather than the nearest
+               inheriting wrapper. */
+            .css-carousel {
+                --spatial-navigation-contain: contain;
+            }
+            .snap-strip-htb {
+                display: flex;
+                gap: 30px;
+                width: 240px;
+                overflow-x: auto;
+                scroll-snap-type: x mandatory;
+                margin-bottom: 16px;
+            }
+            .snap-strip-htb button {
+                flex: none;
+                scroll-snap-align: none center;
+            }
+            .snap-strip-vrl {
+                writing-mode: vertical-rl;
+                display: flex;
+                flex-direction: column;
+                gap: 30px;
+                width: 240px;
+                height: 90px;
+                overflow-x: auto;
+                scroll-snap-type: x mandatory;
+            }
+            .snap-strip-vrl button {
+                flex: none;
+                scroll-snap-align: center none;
+            }
+            .fixture-cols {
+                display: flex;
+                gap: 48px;
+                align-items: flex-start;
+            }
+            .col-left {
+                flex: none;
+            }
+            .col-right {
+                flex: none;
+                min-width: 320px;
+            }
         </style>
     </head>
     <body>
-        <section>
-            <h2>Slotted shadow modal (flat-tree membership)</h2>
-            <div class="row">
-                <button data-id="modal-opener">Open Modal</button>
-                <button data-id="modal-bg">Background</button>
-            </div>
-            <x-modal-host>
-                <button data-id="slotted-ok">OK</button>
-                <button data-id="slotted-cancel">Cancel</button>
-            </x-modal-host>
-            <div class="row">
-                <button data-id="inert-modal-opener">Open Inert-Slotted Modal</button>
-            </div>
-            <x-inert-modal-host>
-                <dialog data-id="inert-dialog">
-                    <button data-id="inert-slotted-ok">InertOK</button>
-                    <button data-id="inert-slotted-cancel">InertCancel</button>
-                </dialog>
-            </x-inert-modal-host>
-            <div class="row">
-                <x-group-host>
-                    <button data-id="sfg-second">Second</button>
-                </x-group-host>
-                <button data-id="sfg-outside">Outside</button>
-            </div>
-        </section>
+        <div class="fixture-cols">
+            <div class="col-left">
+                <section>
+                    <h2>Slotted shadow modal (flat-tree membership)</h2>
+                    <div class="row">
+                        <button data-id="modal-opener">Open Modal</button>
+                        <button data-id="modal-bg">Background</button>
+                    </div>
+                    <x-modal-host>
+                        <button data-id="slotted-ok">OK</button>
+                        <button data-id="slotted-cancel">Cancel</button>
+                    </x-modal-host>
+                    <div class="row">
+                        <button data-id="inert-modal-opener">Open Inert-Slotted Modal</button>
+                    </div>
+                    <x-inert-modal-host>
+                        <dialog data-id="inert-dialog">
+                            <button data-id="inert-slotted-ok">InertOK</button>
+                            <button data-id="inert-slotted-cancel">InertCancel</button>
+                        </dialog>
+                    </x-inert-modal-host>
+                    <div class="row">
+                        <x-group-host>
+                            <button data-id="sfg-second">Second</button>
+                        </x-group-host>
+                        <button data-id="sfg-outside">Outside</button>
+                    </div>
+                </section>
 
-        <section>
-            <h2>Plain horizontal row (4 buttons)</h2>
-            <div class="row" id="row">
-                <button data-id="r1">R1</button>
-                <button data-id="r2">R2</button>
-                <button data-id="r3">R3</button>
-                <button data-id="r4">R4</button>
-            </div>
-        </section>
+                <section>
+                    <h2>Plain horizontal row (4 buttons)</h2>
+                    <div class="row" id="row">
+                        <button data-id="r1">R1</button>
+                        <button data-id="r2">R2</button>
+                        <button data-id="r3">R3</button>
+                        <button data-id="r4">R4</button>
+                    </div>
+                </section>
 
-        <section>
-            <h2>Plain vertical column (3 buttons)</h2>
-            <div class="col" id="col">
-                <button data-id="c1">C1</button>
-                <button data-id="c2">C2</button>
-                <button data-id="c3">C3</button>
-            </div>
-        </section>
+                <section>
+                    <h2>Plain vertical column (3 buttons)</h2>
+                    <div class="col" id="col">
+                        <button data-id="c1">C1</button>
+                        <button data-id="c2">C2</button>
+                        <button data-id="c3">C3</button>
+                    </div>
+                </section>
 
-        <section>
-            <h2>Contained focus group (Down at G3 should NOT escape)</h2>
-            <div class="group col" data-focus-group="contained;boundary=contain">
-                <button data-id="g1">G1</button>
-                <button data-id="g2">G2</button>
-                <button data-id="g3">G3</button>
-            </div>
-        </section>
+                <section>
+                    <h2>Contained focus group (Down at G3 should NOT escape)</h2>
+                    <div class="group col" data-focus-group="contained;boundary=contain">
+                        <button data-id="g1">G1</button>
+                        <button data-id="g2">G2</button>
+                        <button data-id="g3">G3</button>
+                    </div>
+                </section>
 
-        <section>
-            <h2>Below the group (only reachable via wrap or boundary jump)</h2>
-            <div class="row">
-                <button data-id="below1">Below1</button>
-                <button data-id="below2">Below2</button>
-            </div>
-        </section>
+                <section>
+                    <h2>Below the group (only reachable via wrap or boundary jump)</h2>
+                    <div class="row">
+                        <button data-id="below1">Below1</button>
+                        <button data-id="below2">Below2</button>
+                    </div>
+                </section>
 
-        <section>
-            <h2>Disabled fieldset (inner button cannot receive focus)</h2>
-            <div class="row">
-                <button data-id="fs-before">FS Before</button>
-                <fieldset disabled style="display: contents; border: none">
-                    <button data-id="fs-inside">FS Inside</button>
-                </fieldset>
-                <button data-id="fs-after">FS After</button>
+                <section>
+                    <h2>Disabled fieldset (inner button cannot receive focus)</h2>
+                    <div class="row">
+                        <button data-id="fs-before">FS Before</button>
+                        <fieldset disabled style="display: contents; border: none">
+                            <button data-id="fs-inside">FS Inside</button>
+                        </fieldset>
+                        <button data-id="fs-after">FS After</button>
+                    </div>
+                </section>
             </div>
-        </section>
+            <div class="col-right">
+                <!-- Spacer pushing the snap strips far enough down the document
+                     that vertical centering in the PAGE is geometrically achievable —
+                     without it the strips rest near the top where scrollIntoView
+                     block:center is clamped to scrollY 0 and the mixed-writing-mode
+                     page-offset regression assertion cannot discriminate. -->
+                <div style="height: 560px"></div>
+                <section>
+                    <h2>CSS-contained carousel (stylesheet boundary, individually wrapped items)</h2>
+                    <div class="css-carousel row">
+                        <div class="cc-wrap"><button data-id="cc-a1">A1</button></div>
+                        <div class="cc-wrap"><button data-id="cc-a2">A2</button></div>
+                        <div class="cc-wrap"><button data-id="cc-a3">A3</button></div>
+                    </div>
+                    <button data-id="cc-outside">CCOutside</button>
+                </section>
+
+                <section>
+                    <h2>Scroll-snap axis mapping across writing modes</h2>
+                    <div class="snap-strip-htb">
+                        <button data-id="sh1">H1</button>
+                        <button data-id="sh2">H2</button>
+                        <button data-id="sh3">H3</button>
+                        <button data-id="sh4">H4</button>
+                    </div>
+                    <div class="snap-strip-vrl">
+                        <button data-id="sv1">V1</button>
+                        <button data-id="sv2">V2</button>
+                        <button data-id="sv3">V3</button>
+                        <button data-id="sv4">V4</button>
+                    </div>
+                </section>
+                <!-- Tail height: vertical centering of a snap target in the
+                     PAGE requires maxScroll beyond the centered position —
+                     without content below the strips the clamp makes the
+                     mixed-mode page-offset assertion vacuous. -->
+                <div style="height: 520px"></div>
+            </div>
+        </div>
 
         <div id="last-activated" data-activated="(none)"></div>
 
         <script src="./spatial-navigation.js"></script>
         <script>
+            // Record scrollIntoView arguments: the snap-axis mapping defect
+            // lives in WHAT the extension passes, not in how Chromium scrolls
+            // (mandatory snapping would otherwise mask the difference by
+            // re-snapping to the same end position). scrollIntoView is invoked
+            // on the element at call time, so a post-load prototype patch
+            // observes every call.
+            window.__sivCalls = [];
+            const __origSiv = Element.prototype.scrollIntoView;
+            Element.prototype.scrollIntoView = function (arg) {
+                if (arg && typeof arg === 'object') {
+                    window.__sivCalls.push({
+                        id: this.dataset && this.dataset.id ? this.dataset.id : null,
+                        block: arg.block,
+                        inline: arg.inline,
+                    });
+                }
+                return __origSiv.call(this, arg);
+            };
+
             // Mark which element was last activated by Enter (for behavior assertions).
             document.addEventListener('click', (e) => {
                 const btn = e.target.closest('button[data-id]');

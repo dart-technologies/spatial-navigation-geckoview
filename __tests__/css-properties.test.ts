@@ -446,6 +446,71 @@ describe('Navigation containment helpers', () => {
         assert.strictEqual(result.contained, false);
         assert.strictEqual(result.container, null);
     });
+
+    // Regression (Devin Review PR#70 R1): CSS custom properties INHERIT in real
+    // browsers — `--spatial-navigation-contain: contain` on a carousel makes
+    // every descendant compute `contain`. Resolving the NEAREST matching
+    // ancestor misidentified the container as the item's own wrapper, trapping
+    // focus inside it (sibling items in other wrappers became unreachable —
+    // both directionally and via wrap). The container is the OUTERMOST element
+    // of the contiguous inheritance run. These tests simulate what a real
+    // browser's cascade computes by setting the inherited value on each chain
+    // element explicitly (happy-dom does not implement custom-property
+    // inheritance, verified empirically — the end-to-end cascade is covered
+    // in real-browser e2e instead).
+    it('findNavigationContainer resolves the region root through an inherited chain', () => {
+        const carousel = makeSnapElement('div', 'carousel');
+        const wrapper1 = makeSnapElement('div', 'w1');
+        const wrapper2 = makeSnapElement('div', 'w2');
+        const button = makeSnapElement('button', 'b');
+        const body = makeSnapElement('div', 'body');
+        button.parentElement = wrapper2;
+        wrapper2.parentElement = carousel;
+        wrapper1.parentElement = carousel;
+        carousel.parentElement = body;
+        // In a real browser every descendant computes 'contain' via inheritance.
+        for (const el of [carousel, wrapper1, wrapper2, button]) {
+            setStyles(el, { '--spatial-navigation-contain': 'contain' });
+        }
+        const found = findNavigationContainer(button as unknown as Element);
+        assert.strictEqual(
+            found,
+            carousel as unknown as Element,
+            'must resolve the region root, not the inheriting wrapper'
+        );
+    });
+
+    it('findNavigationContainer confines through an auto-overridden intermediate', () => {
+        // Containment is one-way: an intermediate `auto` (or unset) element
+        // establishes no boundary of its own but does NOT exempt the subtree
+        // from a containing ancestor region.
+        const carousel = makeSnapElement('div', 'carousel');
+        const autoWrap = makeSnapElement('div', 'auto');
+        const button = makeSnapElement('button', 'b');
+        button.parentElement = autoWrap;
+        autoWrap.parentElement = carousel;
+        setStyles(carousel, { '--spatial-navigation-contain': 'contain' });
+        setStyles(autoWrap, { '--spatial-navigation-contain': 'auto' });
+        const found = findNavigationContainer(button as unknown as Element);
+        assert.strictEqual(found, carousel as unknown as Element);
+    });
+
+    it('findNavigationContainer resolves the outermost of nested contiguous regions', () => {
+        // Documented trade-off: nested re-specification is indistinguishable
+        // from inheritance via CSSOM; the outer region root wins (fail-loose).
+        const outer = makeSnapElement('div', 'outer');
+        const inner = makeSnapElement('div', 'inner');
+        const button = makeSnapElement('button', 'b');
+        const body = makeSnapElement('div', 'body');
+        button.parentElement = inner;
+        inner.parentElement = outer;
+        outer.parentElement = body;
+        for (const el of [outer, inner]) {
+            setStyles(el, { '--spatial-navigation-contain': 'contain' });
+        }
+        const found = findNavigationContainer(button as unknown as Element);
+        assert.strictEqual(found, outer as unknown as Element);
+    });
 });
 
 // Restore the original getComputedStyle for any test that runs after this file.

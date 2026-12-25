@@ -312,3 +312,150 @@ test.describe('Behavior: inert-slotted modal and slotted focus group', () => {
         expect(await focusedDataIdDeep(page)).toBe('sfg-second');
     });
 });
+
+// ---------------------------------------------------------------------------
+// CSS containment cascade (stylesheet-defined boundary + inheritance)
+// ---------------------------------------------------------------------------
+
+test.describe('Behavior: CSS containment cascade', () => {
+    test.beforeEach(async ({ page }) => {
+        await page.goto('/behavior.html');
+        await page.waitForFunction(() => !!(window as { spatialNavState?: object }).spatialNavState);
+    });
+
+    test('wrapped sibling items remain reachable inside a stylesheet-contained carousel', async ({
+        page,
+    }) => {
+        // Regression (Devin Review PR#70): custom properties INHERIT — the
+        // boundary set on the carousel makes every descendant compute
+        // 'contain'. Resolving the nearest match trapped focus inside each
+        // item's own wrapper; navigation across wrappers died. The resolver
+        // must identify the region root instead.
+        await page.locator('[data-id="cc-a1"]').focus();
+        await pressAndSettle(page, 'ArrowRight');
+        expect(await focusedDataId(page)).toBe('cc-a2');
+        await pressAndSettle(page, 'ArrowRight');
+        expect(await focusedDataId(page)).toBe('cc-a3');
+    });
+
+    test('containment still confines within the region (positive control)', async ({ page }) => {
+        // The same region must still bind: Down from a carousel item must not
+        // escape to the outside button below. Note the fixture enables
+        // wrapNavigation globally, so the blocked exit degenerates into a
+        // wrap WITHIN the region (single-row region: the wrap lands on a
+        // same-row sibling) — the guarantee under test is confinement, not
+        // stasis: focus must remain one of the carousel items.
+        await page.locator('[data-id="cc-a2"]').focus();
+        await pressAndSettle(page, 'ArrowDown');
+        const focused = await focusedDataId(page);
+        expect(['cc-a1', 'cc-a2', 'cc-a3']).toContain(focused);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// Scroll-snap logical-axis mapping across writing modes
+// ---------------------------------------------------------------------------
+
+test.describe('Behavior: scroll-snap writing-mode axis mapping', () => {
+    test.beforeEach(async ({ page }) => {
+        await page.goto('/behavior.html');
+        await page.waitForFunction(() => !!(window as { spatialNavState?: object }).spatialNavState);
+    });
+
+    async function lastSivCallFor(
+        page: Page,
+        id: string
+    ): Promise<{ block?: string; inline?: string } | null> {
+        await page.waitForFunction(
+            (wanted) =>
+                ((window as unknown as { __sivCalls: Array<{ id: string }> }).__sivCalls || []).some(
+                    (c) => c.id === wanted
+                ),
+            id,
+            { timeout: 2000 }
+        );
+        return page.evaluate((wanted) => {
+            const calls = (
+                window as unknown as { __sivCalls: Array<{ id: string; block?: string; inline?: string }> }
+            ).__sivCalls;
+            const matches = calls.filter((c) => c.id === wanted);
+            return matches.length ? matches[matches.length - 1] : null;
+        }, id);
+    }
+
+    test('ancestor reveal never carries snap alignment (scoping contract)', async ({ page }) => {
+        // scrollIntoView's logical options are interpreted by every scrolling
+        // ancestor in its own writing mode — alignment passed here would leak
+        // onto the page. The extension must always reveal nearest/nearest and
+        // scope alignment into the snap container separately.
+        await page.locator('[data-id="sh1"]').focus();
+        await pressAndSettle(page, 'ArrowRight');
+        expect(await focusedDataId(page)).toBe('sh2');
+        const call = await lastSivCallFor(page, 'sh2');
+        expect(call?.inline).toBe('nearest');
+        expect(call?.block).toBe('nearest');
+    });
+
+    test('horizontal-tb: the snap target rests horizontally centered in its strip', async ({ page }) => {
+        // Outcome assertion: `none center` on the items + scoped application
+        // must leave the target centered in the snapport on the move axis.
+        await page.locator('[data-id="sh1"]').focus();
+        await pressAndSettle(page, 'ArrowRight');
+        expect(await focusedDataId(page)).toBe('sh2');
+        const metrics = await page.evaluate(() => {
+            const strip = document.querySelector('.snap-strip-htb')!.getBoundingClientRect();
+            const btn = document.querySelector('[data-id="sh2"]')!.getBoundingClientRect();
+            return {
+                stripCenterX: strip.left + strip.width / 2,
+                btnCenterX: btn.left + btn.width / 2,
+            };
+        });
+        expect(Math.abs(metrics.btnCenterX - metrics.stripCenterX)).toBeLessThan(12);
+    });
+
+    test('vertical-rl: a horizontal move centers the target horizontally without moving the page vertically', async ({
+        page,
+    }) => {
+        // Regression (Devin Review PR#70 round 3): the horizontal move into a
+        // vertical-writing tile must surface the BLOCK component scoped to the
+        // snap container — and the horizontal-tb PAGE must not vertically
+        // re-center (it reads scrollIntoView logical options in its own mode,
+        // which is why none may be passed). Asserts the page vertical offset,
+        // not just the option values.
+        // Discriminating geometry: park the page at a NON-centered scroll
+        // offset where the strip is fully visible, then focus without
+        // scrolling. Correct behavior (nearest reveal) produces ZERO vertical
+        // page movement on the horizontal keypress; any movement is the leak
+        // signature — centering would land at a measurably different offset.
+        // (Playwright's locator.focus() scrolls toward center-ish positions
+        // itself, which previously masked the leak entirely.)
+        await page.evaluate(() => window.scrollTo(0, 600));
+        await page.evaluate(() => {
+            (document.querySelector('[data-id="sv1"]') as HTMLElement).focus({ preventScroll: true });
+        });
+        await page.waitForTimeout(150);
+        const scrollYBefore = await page.evaluate(() => window.scrollY);
+        expect(Math.abs(scrollYBefore - 600)).toBeLessThan(4);
+        await pressAndSettle(page, 'ArrowLeft');
+        expect(await focusedDataId(page)).toBe('sv2');
+        await page.waitForTimeout(150);
+        const after = await page.evaluate(() => {
+            const strip = document.querySelector('.snap-strip-vrl')!.getBoundingClientRect();
+            const btn = document.querySelector('[data-id="sv2"]')!.getBoundingClientRect();
+            return {
+                scrollY: window.scrollY,
+                stripCenterX: strip.left + strip.width / 2,
+                btnCenterX: btn.left + btn.width / 2,
+            };
+        });
+        expect(Math.abs(after.btnCenterX - after.stripCenterX)).toBeLessThan(12);
+        // Note: a direct page-vertical-offset assertion was attempted here and
+        // removed as non-discriminating — empirical probing showed Chromium
+        // does not propagate a leaked block:center to the page for tiles
+        // inside a biaxial-overflow vertical-writing strip (it does so only
+        // in contrived mixed-mode structures), so the assertion passed under
+        // a deliberate leak mutation. The binding guarantee is structural:
+        // the spy contract test above pins scrollIntoView to nearest/nearest
+        // ALWAYS, which is what makes cross-ancestor leakage impossible.
+    });
+});

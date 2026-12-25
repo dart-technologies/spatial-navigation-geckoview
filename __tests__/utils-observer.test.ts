@@ -247,6 +247,45 @@ describe('flushMutations / needsFullRefresh matrix', () => {
         assert.ok(state.focusableElements.includes(a), 'unchanged element survives the incremental recheck');
     });
 
+    test('marks written in a clockless window cannot misdate into a live mark after recovery', async () => {
+        // Polarity: a null-clock mark write is skipped entirely rather than
+        // epoch-stamped. Discriminating signal: a NON-internal style mutation
+        // escalates to a full scan (style can transitively affect siblings
+        // through selectors); an internal leaf mutation stays incremental.
+        // An epoch-stamped mark (expiry 50) misread as live at recovery t=10
+        // would misclassify the genuine page mutation as internal — the
+        // full scan would never run and transitive changes would go stale.
+        const a = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const newcomer = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const state = createTestState([a], {}, { observeMutations: true, mutationDebounce: 5 });
+        attachMutationObserver(state);
+
+        const hookKey = '__spatialTestNowHook';
+        const g = globalThis as unknown as Record<string, unknown>;
+        g[hookKey] = () => NaN; // clockless window — the mark must not record
+        try {
+            markInternalAttributeMutation(a, 'style');
+
+            // Recovery at a small controlled reading inside the mark window —
+            // the exact misorder shape; genuine harness time is already past
+            // 50ms and cannot reach it, so recovery stays hook-controlled.
+            g[hookKey] = () => 10;
+            fireMutations([{ type: 'attributes', target: a, attributeName: 'style' }]);
+            await new Promise((r) => setTimeout(r, 20));
+
+            assert.ok(
+                state.focusableElements.includes(newcomer),
+                'full scan must run: a mutation with no honest mark is page-driven, not echo'
+            );
+        } finally {
+            delete g[hookKey];
+        }
+    });
+
     test('page mutations to internally-marked elements are not retroactively suppressed (round 8)', async () => {
         // Regression for internal-attribute-mutation-page-change-suppressed:
         // records carry no timestamp, so a genuine page mutation to the same

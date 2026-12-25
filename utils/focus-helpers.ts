@@ -179,13 +179,20 @@ export function storePositionHint(state: SpatialNavState): void {
         return;
     }
 
+    // A hint that cannot be honestly timestamped is never usable: while the
+    // clock stays null the reader measures infinite age, and once the clock
+    // recovers at a small positive reading an epoch-stamped hint measures as
+    // freshly written — a stale recovery position misread as current. Skip
+    // the write rather than store a misdated hint.
+    const hintNow = intrinsicNow();
+    if (hintNow === null) return;
     state.lastFocusPosition = {
         centerX: entry.centerX,
         centerY: entry.centerY,
         top: entry.top,
         left: entry.left,
         elementDesc: describeElement(active),
-        timestamp: intrinsicNow() ?? 0,
+        timestamp: hintNow,
     } as FocusPositionHint;
 
     if (DEBUG) {

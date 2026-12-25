@@ -108,6 +108,22 @@ export function handleKeyDown(event: KeyboardEvent, state: SpatialNavState): voi
         return;
     }
 
+    // Modifier-chorded uses of keys this handler otherwise consumes belong to
+    // the browser and the page, never to spatial navigation: Alt+ArrowLeft is
+    // history-back in several embeddings, Ctrl+Enter / Ctrl+Space are page and
+    // OS shortcuts. Swallowing them into navigation both breaks the chord and
+    // moves focus somewhere the user never asked for. Shift is deliberately
+    // NOT exempted: shift-chorded arrows/space carry no platform navigation
+    // meaning in the directional interface this extension provides, and
+    // editable-element typing is already exempted downstream.
+    if (
+        (directionByKey[event.key] !== undefined || event.key === 'Enter' || event.key === ' ') &&
+        (event.ctrlKey || event.altKey || event.metaKey)
+    ) {
+        debugLog(log, `modifier chord passed through: ${event.key}`);
+        return;
+    }
+
     // 1. Stale-handler guard — see file header.
     const myHandlerId = state.handlerId;
     // Routed through the type-checking safe helper (R19-03): a throwing or
@@ -168,7 +184,12 @@ export function handleKeyDown(event: KeyboardEvent, state: SpatialNavState): voi
     // direction for a duplicate-suppression heuristic in an embedding with
     // no honest clock at all.
     const repeatNow = intrinsicNow();
-    const timeSinceLast = repeatNow !== null ? repeatNow - state.lastRepeatKeyTime : 0;
+    // Unknown time distance — no honest reading yet — must measure as
+    // "distant", not zero: zero-init would wrongly suppress the first press
+    // after a clockless window once the clock recovers (the dt would be the
+    // small positive time since the epoch, inside the suppression threshold).
+    const timeSinceLast =
+        repeatNow !== null && state.lastRepeatKeyTime !== null ? repeatNow - state.lastRepeatKeyTime : 0;
 
     debugLog(log, `keydown #${callCount} key="${event.key}" handler=${myHandlerId} since=${timeSinceLast}ms`);
 
@@ -1066,26 +1087,34 @@ export function attachScrollListener(state: SpatialNavState): void {
  * stale-handler guard inside `handleKeyDown` deduplicates at event time.
  */
 export function attachHandlers(state: SpatialNavState): void {
-    // Bump the handler counter on the DOM (shared across isolated worlds).
-    // The attribute is page-writable, so the parse must be validated: garbage
-    // text makes parseInt return NaN, and a NaN handler id is falsy — which
-    // would neuter the stale-world guard in isCurrentInstall for every world
-    // injected after the tampering. Out-of-range values are treated as zero.
+    if (state.handlersAttached) {
+        debugLog(log, 'state already has handlers, skipping');
+        return;
+    }
+
+    // Bump the handler counter on the DOM (shared across isolated worlds) —
+    // AFTER the early return: a skipped attach creates no installation and
+    // must not consume uniqueness values. The attribute is page-writable, so
+    // the parse must be validated: garbage text makes parseInt return NaN,
+    // and a NaN handler id is falsy — which would neuter the stale-world
+    // guard in isCurrentInstall for every world injected after the tampering.
+    // Out-of-range values are treated as zero. The write itself is guarded:
+    // a throwing setAttribute degrades counter uniqueness to the random
+    // component rather than aborting installation entirely.
     const counterAttr = safeGetAttr(document.documentElement, HANDLER_COUNTER_ATTR);
     const parsedCounter = parseInt(counterAttr || '0', 10);
     const existingCounter =
         Number.isFinite(parsedCounter) && parsedCounter >= 0 && parsedCounter < 1_000_000 ? parsedCounter : 0;
     const newCounter = existingCounter + 1;
-    document.documentElement.setAttribute(HANDLER_COUNTER_ATTR, String(newCounter));
+    try {
+        document.documentElement.setAttribute(HANDLER_COUNTER_ATTR, String(newCounter));
+    } catch {
+        // hostile documentElement — uniqueness falls back to the random component
+    }
 
     // Compose a unique handler ID from time + counter + random — same-millisecond
     // inits still get distinct IDs.
     const handlerId = (Date.now() % 100000) * 1000 + newCounter * 100 + Math.floor(Math.random() * 100);
-
-    if (state.handlersAttached) {
-        debugLog(log, 'state already has handlers, skipping');
-        return;
-    }
 
     document.documentElement.setAttribute(HANDLER_ID_ATTR, String(handlerId));
     state.handlerId = handlerId;

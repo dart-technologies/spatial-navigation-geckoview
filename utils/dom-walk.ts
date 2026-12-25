@@ -19,6 +19,7 @@ import {
     intrinsicGetRootNode,
     intrinsicChildNodesGet,
     intrinsicAssignedSlotGet,
+    intrinsicAssignedNodes,
     intrinsicMatches,
 } from './intrinsic';
 
@@ -337,9 +338,14 @@ export function walkElementsFlatBounded(
     budget: { nodes: number },
     visit: (el: Element, depth: number) => unknown
 ): void {
+    // Child-list materialization is capped at the remaining visit budget:
+    // nodes beyond it could never be visited anyway (the walk truncates when
+    // the budget empties), so the cap is semantics-preserving for every
+    // in-budget tree while bounding the array a hostile single parent with
+    // a six-figure child list can force into existence.
     const ownChildrenOf = (node: ParentNode): Element[] => {
         const kids: Element[] = [];
-        for (let child = safeFirstChild(node); child;) {
+        for (let child = safeFirstChild(node); child && kids.length < budget.nodes;) {
             kids.push(child);
             child = safeNextSibling(child);
         }
@@ -363,14 +369,31 @@ export function walkElementsFlatBounded(
         }
         if (tag === 'SLOT') {
             // Slots distribute assigned light-DOM nodes; fallback children
-            // render only when nothing is assigned.
-            let assigned: Element[];
+            // render only when nothing is assigned. The intrinsic capture is
+            // mandatory here: an own-patched assignedNodes could hide slotted
+            // close controls from the trap search (or feed a hostile list).
+            // Per-item isolation — one throwing nodeType read skips that item
+            // rather than forfeiting the whole distribution into the
+            // fallback-children branch, which would misreport unrendered
+            // content as rendered.
+            let assignedNodesList: Node[] = [];
             try {
-                assigned = ((node as HTMLSlotElement).assignedNodes?.() ?? []).filter(
-                    (n): n is Element => n.nodeType === 1
-                ) as Element[];
+                const anFn = intrinsicAssignedNodes();
+                if (typeof anFn === 'function') {
+                    const result = anFn.call(node as HTMLSlotElement);
+                    if (Array.isArray(result)) assignedNodesList = result;
+                }
             } catch {
-                assigned = [];
+                assignedNodesList = [];
+            }
+            const assigned: Element[] = [];
+            for (const n of assignedNodesList) {
+                if (assigned.length >= budget.nodes) break;
+                try {
+                    if (n && (n as Node).nodeType === 1) assigned.push(n as Element);
+                } catch {
+                    // unreadable node — skip the item, keep the rest
+                }
             }
             if (assigned.length > 0) return assigned;
             return ownChildrenOf(node);
@@ -383,8 +406,14 @@ export function walkElementsFlatBounded(
             const shadow =
                 typeof srGet === 'function' ? srGet.call(node) : ((node as HTMLElement).shadowRoot ?? null);
             if (shadow) {
-                const shadowKids = ownChildrenOf(shadow as unknown as ParentNode);
-                if (shadowKids.length > 0) return shadowKids;
+                // A shadow host's light children render ONLY through slots in
+                // its shadow tree. When the shadow root exists but has no
+                // element children — or no slots anywhere within it — nothing
+                // of the light DOM is rendered at all. Returning the shadow
+                // children unconditionally (empty or not) is the flat-tree
+                // truth; falling through to light children would misreport
+                // unrendered nodes as rendered close-control candidates.
+                return ownChildrenOf(shadow as unknown as ParentNode);
             }
         } catch {
             // unreadable shadow hop — treat as no shadow content

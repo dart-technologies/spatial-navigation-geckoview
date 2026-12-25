@@ -481,8 +481,24 @@ export function findWrapCandidate(
     }
     const wrapRestrictedGroup = boundaryScope?.options.boundary === 'wrap' ? boundaryScope : null;
 
-    const useGridAlignment = config.scoringMode === 'grid';
+    // Parity with the primary path: the effective scoring mode is resolved
+    // per-element (CSS `--spatial-navigation-function` can upgrade to grid),
+    // not read raw from config — wrap scoring must measure candidates with
+    // the same geometry semantics as the directional pass it recovers from.
+    const effectiveScoringMode =
+        config.useCSSProperties && currentEntry.element
+            ? getEffectiveScoringMode(currentEntry.element, config)
+            : config.scoringMode;
+    const useGridAlignment = effectiveScoringMode === 'grid';
     const tolerance = config.gridAlignmentTolerance;
+
+    // CSS containment parity: a current element inside a
+    // `--spatial-navigation-contain` container cannot wrap out of it, exactly
+    // as it cannot directionally navigate out of it.
+    const wrapContainment =
+        config.useCSSProperties && currentEntry.element
+            ? hasNavigationContainment(currentEntry.element, config)
+            : { contained: false, container: null };
 
     const candidates: Array<{
         index: number;
@@ -506,6 +522,9 @@ export function findWrapCandidate(
         }
         if (!entry.rect || entry.width <= 1 || entry.height <= 1) continue;
         if (wrapRestrictedGroup && !containsShadowAware(wrapRestrictedGroup.element, entry.element)) continue;
+        if (wrapContainment.contained && wrapContainment.container && entry.element) {
+            if (!containsShadowAware(wrapContainment.container, entry.element)) continue;
+        }
 
         const gridAligned = useGridAlignment
             ? isGridAligned(currentEntry, entry, direction, tolerance)

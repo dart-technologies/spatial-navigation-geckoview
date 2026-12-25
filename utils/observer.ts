@@ -6,7 +6,7 @@
  */
 
 import { refreshFocusables, refreshAttributes, getActiveElement, focusableSelector } from './dom';
-import { safeIsConnected, intrinsicNow } from './intrinsic';
+import { safeIsConnected, intrinsicNow, intrinsicNodeContains } from './intrinsic';
 import { scheduleOverlayUpdate, storePositionHint } from './focus-helpers';
 import { hideOverlay } from '../core/overlay';
 import { createLogger, debugLog } from './logger';
@@ -368,12 +368,37 @@ function flushMutations(state: SpatialNavState): void {
             // Only hide if the active element is genuinely no longer a
             // valid focus target — disconnected from the DOM or fallen
             // back to body / documentElement. Otherwise reposition.
+            // Rendered-visibility is part of validity: a connected element
+            // hidden by display:none (self or ancestor — empty client rects)
+            // or visibility:hidden (inherited, so the computed value reflects
+            // ancestors) is not a focus target the overlay should track.
+            // Browsers self-correct focus in these cases within a task, so
+            // this governs the interim window; inertness is deliberately not
+            // walked here — engines blur on inert application eagerly, and
+            // the flat-tree inertness walk per flush is cost-unjustified for
+            // the residual sub-task window.
+            let renderedHidden = false;
+            if (active && active instanceof HTMLElement && safeIsConnected(active)) {
+                try {
+                    if (active.getClientRects().length === 0) {
+                        renderedHidden = true;
+                    } else {
+                        const activeStyle = window.getComputedStyle(active);
+                        if (activeStyle.visibility === 'hidden' || activeStyle.display === 'none') {
+                            renderedHidden = true;
+                        }
+                    }
+                } catch {
+                    renderedHidden = false; // unreadable style — keep prior behavior
+                }
+            }
             const isValidFocus =
                 !!active &&
                 active instanceof HTMLElement &&
                 safeIsConnected(active) &&
                 active !== document.body &&
-                active !== document.documentElement;
+                active !== document.documentElement &&
+                !renderedHidden;
             if (isValidFocus) {
                 scheduleOverlayUpdate(active, state);
             } else if (state.overlay) {
@@ -452,7 +477,21 @@ export function markInternalAttributeMutation(
         attrs = new Map();
         internalAttributeMutationUntil.set(element, attrs);
     }
-    attrs.set(attributeName, (intrinsicNow() ?? 0) + durationMs);
+    // Null clock: skip the mark entirely. An epoch-stamped expiry written in
+    // a clockless window misreads as live after the clock recovers at a small
+    // positive reading, misclassifying genuine page mutations as extension
+    // echoes (suppressed rechecks — the round-8 defect shape). The unmarked
+    // echo instead reads as a page mutation and costs one recheck — the
+    // benign direction.
+    // Null clock: skip the mark entirely. An epoch-stamped expiry written in
+    // a clockless window misreads as live after the clock recovers at a small
+    // positive reading, misclassifying genuine page mutations as extension
+    // echoes (suppressed rechecks — the round-8 defect shape). The unmarked
+    // echo instead reads as a page mutation and costs one recheck — the
+    // benign direction.
+    const markNow = intrinsicNow();
+    if (markNow === null) return;
+    attrs.set(attributeName, markNow + durationMs);
 }
 
 function isInternalAttributeMutation(element: Element, attributeName: string | null): boolean {
@@ -550,7 +589,22 @@ export function attachMutationObserver(state: SpatialNavState): void {
                     // ownership. Only the document's actual head counts.
                     const t = mutation.target as Element;
                     const realHead = document.head;
-                    if (realHead && t instanceof Node && realHead.contains(t)) return false;
+                    if (realHead && t instanceof Node) {
+                        // Intrinsic-preferred containment: a runtime-patched
+                        // Node.prototype.contains must not launder head-tree
+                        // churn into the scan pipeline or vice versa.
+                        const containsFn = intrinsicNodeContains();
+                        let inHead: boolean;
+                        try {
+                            inHead =
+                                typeof containsFn === 'function'
+                                    ? containsFn.call(realHead, t) === true
+                                    : realHead.contains(t);
+                        } catch {
+                            inHead = false;
+                        }
+                        if (inHead) return false;
+                    }
                     return mutation.addedNodes.length > 0 || mutation.removedNodes.length > 0;
                 }
                 if (mutation.type === 'attributes') {

@@ -1098,7 +1098,7 @@ var SpatialNavigation = (function (exports) {
         // every keypress. A prototype-less map makes such keys resolve to undefined.
         state.focusGroups = state.focusGroups || Object.create(null);
         state.lastRefreshTime = state.lastRefreshTime || 0;
-        state.lastRepeatKeyTime = state.lastRepeatKeyTime || 0;
+        state.lastRepeatKeyTime = state.lastRepeatKeyTime ?? null;
         state.lastRepeatKey = state.lastRepeatKey || '';
         state.focusableCount = state.focusableCount || 0;
         // Preview/animation state
@@ -1305,6 +1305,12 @@ var SpatialNavigation = (function (exports) {
     // slotted element's rendering ancestry passes through its slot, not its
     // light-DOM parent. Element.prototype in browsers.
     const moduleLoadAssignedSlotGet = typeof Element !== 'undefined' ? captureAtLoad(Element, 'assignedSlot') : undefined;
+    // assignedNodes is the flat-tree distribution read for slot content — the
+    // close-control search walks rendered content, and an own-patched method
+    // could hide slotted controls or feed unbounded lists. HTMLSlotElement.prototype.
+    const moduleLoadAssignedNodes = typeof HTMLSlotElement !== 'undefined'
+        ? captureMethodAtLoad(HTMLSlotElement, 'assignedNodes')
+        : undefined;
     const moduleLoadDocActiveGet = typeof Document !== 'undefined' ? captureAtLoad(Document, 'activeElement') : undefined;
     const moduleLoadShadowHostGet = typeof ShadowRoot !== 'undefined' ? captureAtLoad(ShadowRoot, 'host') : undefined;
     const moduleLoadGetRootNode = typeof Node !== 'undefined' ? captureMethodAtLoad(Node, 'getRootNode') : undefined;
@@ -1658,6 +1664,19 @@ var SpatialNavigation = (function (exports) {
         return lazyAssignedSlotGet ?? undefined;
     }
     let lazyAssignedSlotGet = null;
+    let lazyAssignedNodes = null;
+    /** Intrinsic HTMLSlotElement.assignedNodes method — flat-tree distribution read. */
+    function intrinsicAssignedNodes() {
+        if (moduleLoadAssignedNodes)
+            return moduleLoadAssignedNodes;
+        if (lazyAssignedNodes == null) {
+            lazyAssignedNodes =
+                typeof HTMLSlotElement !== 'undefined'
+                    ? (captureMethodAtLoad(HTMLSlotElement, 'assignedNodes') ?? null)
+                    : null;
+        }
+        return lazyAssignedNodes ?? undefined;
+    }
     /** Intrinsic Node.getRootNode method (R23-04). */
     function intrinsicGetRootNode() {
         if (moduleLoadGetRootNode)
@@ -2247,9 +2266,14 @@ var SpatialNavigation = (function (exports) {
      * consistent with the containment consumers' fail direction.
      */
     function walkElementsFlatBounded(root, budget, visit) {
+        // Child-list materialization is capped at the remaining visit budget:
+        // nodes beyond it could never be visited anyway (the walk truncates when
+        // the budget empties), so the cap is semantics-preserving for every
+        // in-budget tree while bounding the array a hostile single parent with
+        // a six-figure child list can force into existence.
         const ownChildrenOf = (node) => {
             const kids = [];
-            for (let child = safeFirstChild(node); child;) {
+            for (let child = safeFirstChild(node); child && kids.length < budget.nodes;) {
                 kids.push(child);
                 child = safeNextSibling(child);
             }
@@ -2273,13 +2297,36 @@ var SpatialNavigation = (function (exports) {
             }
             if (tag === 'SLOT') {
                 // Slots distribute assigned light-DOM nodes; fallback children
-                // render only when nothing is assigned.
-                let assigned;
+                // render only when nothing is assigned. The intrinsic capture is
+                // mandatory here: an own-patched assignedNodes could hide slotted
+                // close controls from the trap search (or feed a hostile list).
+                // Per-item isolation — one throwing nodeType read skips that item
+                // rather than forfeiting the whole distribution into the
+                // fallback-children branch, which would misreport unrendered
+                // content as rendered.
+                let assignedNodesList = [];
                 try {
-                    assigned = (node.assignedNodes?.() ?? []).filter((n) => n.nodeType === 1);
+                    const anFn = intrinsicAssignedNodes();
+                    if (typeof anFn === 'function') {
+                        const result = anFn.call(node);
+                        if (Array.isArray(result))
+                            assignedNodesList = result;
+                    }
                 }
                 catch {
-                    assigned = [];
+                    assignedNodesList = [];
+                }
+                const assigned = [];
+                for (const n of assignedNodesList) {
+                    if (assigned.length >= budget.nodes)
+                        break;
+                    try {
+                        if (n && n.nodeType === 1)
+                            assigned.push(n);
+                    }
+                    catch {
+                        // unreadable node — skip the item, keep the rest
+                    }
                 }
                 if (assigned.length > 0)
                     return assigned;
@@ -2292,9 +2339,14 @@ var SpatialNavigation = (function (exports) {
                 const srGet = intrinsicShadowRootGet();
                 const shadow = typeof srGet === 'function' ? srGet.call(node) : (node.shadowRoot ?? null);
                 if (shadow) {
-                    const shadowKids = ownChildrenOf(shadow);
-                    if (shadowKids.length > 0)
-                        return shadowKids;
+                    // A shadow host's light children render ONLY through slots in
+                    // its shadow tree. When the shadow root exists but has no
+                    // element children — or no slots anywhere within it — nothing
+                    // of the light DOM is rendered at all. Returning the shadow
+                    // children unconditionally (empty or not) is the flat-tree
+                    // truth; falling through to light children would misreport
+                    // unrendered nodes as rendered close-control candidates.
+                    return ownChildrenOf(shadow);
                 }
             }
             catch {
@@ -4015,10 +4067,15 @@ body *:focus, body *:focus-visible {
             }
             result[direction] = candidate;
         });
-        if (usePrecomputeCache && !cacheValid) {
+        // A cache entry that cannot be honestly timestamped must not be written:
+        // epoch-stamped, it reads as fresh once the clock recovers at a small
+        // positive reading, serving stale candidates as current. Skip the cache
+        // — the next navigation recomputes, which is the safe direction.
+        const cacheWriteNow = intrinsicNow();
+        if (usePrecomputeCache && !cacheValid && cacheWriteNow !== null) {
             state.precomputedTargets = { ...rawCandidates };
             state.precomputedForIndex = currentIndex;
-            state.precomputedTimestamp = intrinsicNow() ?? 0;
+            state.precomputedTimestamp = cacheWriteNow;
             // Do not clear `state.dirty` here: recomputing a cache from the current
             // (possibly stale) focusable list does not constitute a fresh DOM scan.
             // Only refreshFocusables may consume the scan-dirty signal.
@@ -4395,7 +4452,10 @@ body *:focus, body *:focus-visible {
             }
         }
         updateLastFocused(entry) {
-            if (this.members.includes(entry)) {
+            // Set membership, not array scan — memberElements is maintained in
+            // lockstep with members by addMember/removeMember, and this runs on
+            // every successful move into the group.
+            if (this.memberElements.has(entry.element)) {
                 // rememberLast=false means this group deliberately has no memory:
                 // enterMode=last falls back to the first member on the next entry.
                 if (this.getEffectiveOptions().rememberLast) {
@@ -4692,8 +4752,32 @@ body *:focus, body *:focus-visible {
         return getCSSNavProperties(element, config).function;
     }
     /**
-     * Find the nearest navigation container for an element.
+     * Find the navigation container for an element.
      * A container is an element with --spatial-navigation-contain: contain.
+     *
+     * CSS custom properties INHERIT: an author who sets
+     * `--spatial-navigation-contain: contain` on a carousel causes every
+     * descendant in that subtree to compute `contain` as well. Returning the
+     * NEAREST matching ancestor therefore misidentifies the container as the
+     * focusable item's own wrapper — focus becomes trapped inside the smallest
+     * nested box and can never reach sibling items (a carousel whose items are
+     * individually wrapped, i.e. essentially all real carousels, navigates
+     * nowhere). The region root is instead the OUTERMOST element of the
+     * contiguous inheritance run: the walk continues past every `contain`
+     * ancestor until the value changes, and the last `contain` element before
+     * the break is where the author actually established the boundary.
+     *
+     * Documented trade-off: when a nested inner element explicitly RE-specifies
+     * `contain` inside an outer containment region, it is indistinguishable
+     * from inheritance through CSSOM (parent and child compute identically),
+     * so the outer region root wins. This fails loose — focus roams the outer
+     * region rather than being confined to the inner one — which is strictly
+     * better than the alternative failure direction (focus trapped in a
+     * wrapper, navigation dead). Note `--spatial-navigation-contain: auto` on
+     * an inner subtree does NOT carve an escape hatch out of an outer region:
+     * containment is a one-way constraint keyed to physical tree containment,
+     * and descendants of a region root remain inside its subtree regardless of
+     * intermediate overrides — `auto` merely establishes no NEW boundary.
      */
     function findNavigationContainer(element, config = getConfig()) {
         // Skip if CSS properties disabled
@@ -4702,13 +4786,18 @@ body *:focus, body *:focus-visible {
         }
         let current = getShadowAwareParent(element);
         const MAX_CSS_ANCESTORS = 64;
+        let outermost = null;
         for (let depth = 0; current && current !== document.documentElement && depth < MAX_CSS_ANCESTORS; depth++) {
             if (getCSSNavContain(current, config) === 'contain') {
-                return current;
+                outermost = current;
+            }
+            else if (outermost) {
+                // The contiguous run is broken — `outermost` is the region root.
+                break;
             }
             current = getShadowAwareParent(current);
         }
-        return null;
+        return outermost;
     }
     /**
      * Get effective scoring mode for an element.
@@ -4736,6 +4825,31 @@ body *:focus, body *:focus-visible {
         return {
             contained: container !== null,
             container,
+        };
+    }
+    /**
+     * Parse scroll-snap-align CSS value.
+     *
+     * @param value - CSS scroll-snap-align value (e.g., "start", "center end")
+     * @returns Parsed block and inline alignment
+     */
+    function parseScrollSnapAlign(value) {
+        const normalized = value.toLowerCase().trim();
+        if (!normalized || normalized === 'none') {
+            return { blockAlign: 'none', inlineAlign: 'none' };
+        }
+        const parts = normalized.split(/\s+/);
+        const valid = new Set(['none', 'start', 'end', 'center']);
+        const parsePart = (part) => valid.has(part) ? part : 'none';
+        // Single value applies to both axes
+        if (parts.length === 1) {
+            const align = parsePart(parts[0]);
+            return { blockAlign: align, inlineAlign: align };
+        }
+        // Two values: block (first) and inline (second)
+        return {
+            blockAlign: parsePart(parts[0]),
+            inlineAlign: parsePart(parts[1]),
         };
     }
 
@@ -5103,8 +5217,21 @@ body *:focus, body *:focus-visible {
             return null;
         }
         const wrapRestrictedGroup = boundaryScope?.options.boundary === 'wrap' ? boundaryScope : null;
-        const useGridAlignment = config.scoringMode === 'grid';
+        // Parity with the primary path: the effective scoring mode is resolved
+        // per-element (CSS `--spatial-navigation-function` can upgrade to grid),
+        // not read raw from config — wrap scoring must measure candidates with
+        // the same geometry semantics as the directional pass it recovers from.
+        const effectiveScoringMode = config.useCSSProperties && currentEntry.element
+            ? getEffectiveScoringMode(currentEntry.element, config)
+            : config.scoringMode;
+        const useGridAlignment = effectiveScoringMode === 'grid';
         const tolerance = config.gridAlignmentTolerance;
+        // CSS containment parity: a current element inside a
+        // `--spatial-navigation-contain` container cannot wrap out of it, exactly
+        // as it cannot directionally navigate out of it.
+        const wrapContainment = config.useCSSProperties && currentEntry.element
+            ? hasNavigationContainment(currentEntry.element, config)
+            : { contained: false, container: null };
         const candidates = [];
         for (let i = 0; i < state.focusables.length; i++) {
             if (i === currentIndex)
@@ -5124,6 +5251,10 @@ body *:focus, body *:focus-visible {
                 continue;
             if (wrapRestrictedGroup && !containsShadowAware(wrapRestrictedGroup.element, entry.element))
                 continue;
+            if (wrapContainment.contained && wrapContainment.container && entry.element) {
+                if (!containsShadowAware(wrapContainment.container, entry.element))
+                    continue;
+            }
             const gridAligned = useGridAlignment
                 ? isGridAligned(currentEntry, entry, direction, tolerance)
                 : false;
@@ -7108,7 +7239,18 @@ body *:focus, body *:focus-visible {
                 // the record degrades to a no-op.
                 try {
                     const el = mutation.target;
-                    const idx = state.focusableElements.indexOf(el);
+                    // O(1) WeakMap lookup instead of a linear scan per record —
+                    // mutation-heavy flushes against large focusable lists are
+                    // otherwise O(K·N) per flush. The entry index is verified
+                    // against the array before use; a violated invariant falls
+                    // back to the linear scan rather than trusting a stale slot.
+                    const indexedEntry = state.focusableEntryByElement.get(el);
+                    let idx = indexedEntry && state.focusables[indexedEntry.index]?.element === el
+                        ? indexedEntry.index
+                        : -1;
+                    if (idx === -1 && indexedEntry) {
+                        idx = state.focusableElements.indexOf(el);
+                    }
                     // FIX (MEDIUM): Check both selector AND visibility/disabled state
                     const matchesSelector = el.matches && el.matches(focusableSelector);
                     let isFocusableNow = false;
@@ -7297,13 +7439,21 @@ body *:focus, body *:focus-visible {
         if (!entry || !entry.rect) {
             return;
         }
+        // A hint that cannot be honestly timestamped is never usable: while the
+        // clock stays null the reader measures infinite age, and once the clock
+        // recovers at a small positive reading an epoch-stamped hint measures as
+        // freshly written — a stale recovery position misread as current. Skip
+        // the write rather than store a misdated hint.
+        const hintNow = intrinsicNow();
+        if (hintNow === null)
+            return;
         state.lastFocusPosition = {
             centerX: entry.centerX,
             centerY: entry.centerY,
             top: entry.top,
             left: entry.left,
             elementDesc: describeElement(active),
-            timestamp: intrinsicNow() ?? 0,
+            timestamp: hintNow,
         };
         {
             debugLog(log$b, `Stored position hint: ${state.lastFocusPosition.elementDesc} at (${entry.centerX.toFixed(0)}, ${entry.centerY.toFixed(0)})`);
@@ -7904,11 +8054,38 @@ body *:focus, body *:focus-visible {
                 // Only hide if the active element is genuinely no longer a
                 // valid focus target — disconnected from the DOM or fallen
                 // back to body / documentElement. Otherwise reposition.
+                // Rendered-visibility is part of validity: a connected element
+                // hidden by display:none (self or ancestor — empty client rects)
+                // or visibility:hidden (inherited, so the computed value reflects
+                // ancestors) is not a focus target the overlay should track.
+                // Browsers self-correct focus in these cases within a task, so
+                // this governs the interim window; inertness is deliberately not
+                // walked here — engines blur on inert application eagerly, and
+                // the flat-tree inertness walk per flush is cost-unjustified for
+                // the residual sub-task window.
+                let renderedHidden = false;
+                if (active && active instanceof HTMLElement && safeIsConnected(active)) {
+                    try {
+                        if (active.getClientRects().length === 0) {
+                            renderedHidden = true;
+                        }
+                        else {
+                            const activeStyle = window.getComputedStyle(active);
+                            if (activeStyle.visibility === 'hidden' || activeStyle.display === 'none') {
+                                renderedHidden = true;
+                            }
+                        }
+                    }
+                    catch {
+                        renderedHidden = false; // unreadable style — keep prior behavior
+                    }
+                }
                 const isValidFocus = !!active &&
                     active instanceof HTMLElement &&
                     safeIsConnected(active) &&
                     active !== document.body &&
-                    active !== document.documentElement;
+                    active !== document.documentElement &&
+                    !renderedHidden;
                 if (isValidFocus) {
                     scheduleOverlayUpdate(active, state);
                 }
@@ -7979,7 +8156,22 @@ body *:focus, body *:focus-visible {
             attrs = new Map();
             internalAttributeMutationUntil.set(element, attrs);
         }
-        attrs.set(attributeName, (intrinsicNow() ?? 0) + durationMs);
+        // Null clock: skip the mark entirely. An epoch-stamped expiry written in
+        // a clockless window misreads as live after the clock recovers at a small
+        // positive reading, misclassifying genuine page mutations as extension
+        // echoes (suppressed rechecks — the round-8 defect shape). The unmarked
+        // echo instead reads as a page mutation and costs one recheck — the
+        // benign direction.
+        // Null clock: skip the mark entirely. An epoch-stamped expiry written in
+        // a clockless window misreads as live after the clock recovers at a small
+        // positive reading, misclassifying genuine page mutations as extension
+        // echoes (suppressed rechecks — the round-8 defect shape). The unmarked
+        // echo instead reads as a page mutation and costs one recheck — the
+        // benign direction.
+        const markNow = intrinsicNow();
+        if (markNow === null)
+            return;
+        attrs.set(attributeName, markNow + durationMs);
     }
     function isInternalAttributeMutation(element, attributeName) {
         if (!attributeName)
@@ -8084,8 +8276,24 @@ body *:focus, body *:focus-visible {
                     // ownership. Only the document's actual head counts.
                     const t = mutation.target;
                     const realHead = document.head;
-                    if (realHead && t instanceof Node && realHead.contains(t))
-                        return false;
+                    if (realHead && t instanceof Node) {
+                        // Intrinsic-preferred containment: a runtime-patched
+                        // Node.prototype.contains must not launder head-tree
+                        // churn into the scan pipeline or vice versa.
+                        const containsFn = intrinsicNodeContains();
+                        let inHead;
+                        try {
+                            inHead =
+                                typeof containsFn === 'function'
+                                    ? containsFn.call(realHead, t) === true
+                                    : realHead.contains(t);
+                        }
+                        catch {
+                            inHead = false;
+                        }
+                        if (inHead)
+                            return false;
+                    }
                     return mutation.addedNodes.length > 0 || mutation.removedNodes.length > 0;
                 }
                 if (mutation.type === 'attributes') {
@@ -8169,6 +8377,180 @@ body *:focus, body *:focus-visible {
      * @param config - Configuration object
      * @returns Trap info or null
      */
+    const MAX_SNAP_CONTAINER_ANCESTORS = 32;
+    /**
+     * The scroll container that OWNS the element's snap positions, walking the
+     * FLAT tree (slotted carousel items must find the carousel they render
+     * into). Per css-scroll-snap, snap positions are captured only by the
+     * element's NEAREST scroll-container ancestor — and only if that container
+     * has a non-none scroll-snap-type. An intervening non-snapping scroller
+     * therefore INTERCEPTS: the target contributes no snap positions to any
+     * outer snap container, and adjusting that outer one would introduce
+     * movement after the ordinary reveal already exposed the target.
+     * (Devin Review PR#70 round 4.)
+     *
+     * Overflow computation rule: once either axis computes to anything but
+     * visible/clip the element is a scroll container on BOTH axes (the other
+     * axis computes to auto), so reading the computed values directly is
+     * sufficient — no manual visible/auto promotion needed.
+     */
+    function findSnapScrollContainer(el) {
+        let current = getShadowAwareParent(el);
+        for (let depth = 0; current && depth < MAX_SNAP_CONTAINER_ANCESTORS; depth++) {
+            if (current instanceof HTMLElement) {
+                try {
+                    const style = window.getComputedStyle(current);
+                    const scrollsX = style.overflowX === 'auto' ||
+                        style.overflowX === 'scroll' ||
+                        style.overflowX === 'hidden';
+                    const scrollsY = style.overflowY === 'auto' ||
+                        style.overflowY === 'scroll' ||
+                        style.overflowY === 'hidden';
+                    // display:contents/none generate NO layout box — overflow on
+                    // them is inert computed noise, not a scroll boundary. Treating
+                    // a boxless component wrapper as the owning scroller would
+                    // intercept snap positions that genuinely belong to the outer
+                    // carousel (css-display + css-scroll-snap interplay, Devin
+                    // Review PR#70 round 5).
+                    const boxless = style.display === 'contents' || style.display === 'none';
+                    if (!boxless && (scrollsX || scrollsY)) {
+                        // The nearest scroll container owns the snap positions,
+                        // for better or worse — snapping applies only when it
+                        // declares a snap type.
+                        const snapType = style.scrollSnapType;
+                        return snapType && snapType !== 'none' ? current : null;
+                    }
+                }
+                catch {
+                    // unreadable style — treat as no scroll boundary at this level
+                }
+            }
+            current = getShadowAwareParent(current);
+        }
+        return null;
+    }
+    /**
+     * Apply a scroll-snap-align component to the snap container ONLY, in
+     * physical pixel space.
+     *
+     * Why not pass the alignment through scrollIntoView: `block`/`inline`
+     * options are interpreted by EVERY scrolling ancestor in ITS OWN writing
+     * mode. An alignment intended for a vertical-rl carousel (`block:center`,
+     * horizontal there) is simultaneously read by the horizontal-tb page as
+     * vertical centering — horizontal rail steps yank the page vertically.
+     * scrollIntoView cannot scope logical alignment to one scroll box, so the
+     * ancestor reveal uses nearest/nearest (mode-neutral) and the snap
+     * alignment is applied here by direct container scroll adjustment.
+     *
+     * The axis and edge mapping is resolved against the CONTAINER's writing
+     * mode and direction (the snapport is what interprets snap-align), then
+     * executed in physical coordinates via rect arithmetic, so no per-engine
+     * scrollLeft sign conventions are involved. Residual: scroll-padding and
+     * per-item scroll-margin are not included in the manual math — mandatory
+     * snap strictness re-snaps small residuals exactly; proximity/none may
+     * rest a few pixels off in padded containers.
+     */
+    function applySnapAlignmentInContainer(el, container, directionName, blockAlign, inlineAlign) {
+        const cs = window.getComputedStyle(container);
+        const wm = cs.writingMode || 'horizontal-tb';
+        const dir = cs.direction || 'ltr';
+        const moveIsHorizontal = directionName === 'left' || directionName === 'right';
+        const inlineIsHorizontal = wm === 'horizontal-tb';
+        // scroll-snap-type controls which axes PARTICIPATE in snapping: an
+        // x-only snapport never snaps vertically even when snap-align supplies
+        // a block component, and adjusting the unsnapped axis would recenter
+        // already-visible controls for no reason. Axes resolve logically: x/y
+        // are physical, block/inline follow the container's writing mode.
+        const snapAxis = (cs.scrollSnapType || '').split(/\s+/)[0] || 'none';
+        const snapsHorizontal = snapAxis === 'x' ||
+            snapAxis === 'both' ||
+            (inlineIsHorizontal ? snapAxis === 'inline' : snapAxis === 'block');
+        const snapsVertical = snapAxis === 'y' ||
+            snapAxis === 'both' ||
+            (inlineIsHorizontal ? snapAxis === 'block' : snapAxis === 'inline');
+        if (moveIsHorizontal ? !snapsHorizontal : !snapsVertical)
+            return;
+        const horizontalAlign = inlineIsHorizontal ? inlineAlign : blockAlign;
+        const verticalAlign = inlineIsHorizontal ? blockAlign : inlineAlign;
+        const align = moveIsHorizontal ? horizontalAlign : verticalAlign;
+        if (!align || align === 'none')
+            return;
+        // Which physical edge is the logical start of the move axis. In
+        // horizontal-tb the horizontal axis is inline (start depends on
+        // direction) and the vertical axis is block (always top-first); in
+        // vertical-rl the horizontal axis is block flowing right-to-left, in
+        // vertical-lr left-to-right; the vertical axis there is inline.
+        let startEdge;
+        if (moveIsHorizontal) {
+            if (wm === 'horizontal-tb')
+                startEdge = dir === 'rtl' ? 'right' : 'left';
+            else if (wm === 'vertical-lr' || wm === 'sideways-lr')
+                startEdge = 'left';
+            else
+                startEdge = 'right';
+        }
+        else {
+            if (wm === 'horizontal-tb')
+                startEdge = 'top';
+            else if (wm === 'sideways-lr')
+                startEdge = dir === 'rtl' ? 'top' : 'bottom';
+            else
+                startEdge = dir === 'rtl' ? 'bottom' : 'top';
+        }
+        let cRect;
+        let tRect;
+        try {
+            cRect = container.getBoundingClientRect();
+            tRect = el.getBoundingClientRect();
+        }
+        catch {
+            return;
+        }
+        const horizontal = moveIsHorizontal;
+        // Positive delta means the target sits past the alignment point along
+        // the positive physical axis — scrolling the container by exactly that
+        // physical amount brings it to rest at the aligned position.
+        let deltaAlignStartEdges;
+        let deltaAlignEndEdges;
+        let deltaCenter;
+        if (horizontal) {
+            deltaAlignStartEdges = startEdge === 'left' ? tRect.left - cRect.left : tRect.right - cRect.right;
+            deltaAlignEndEdges = startEdge === 'left' ? tRect.right - cRect.right : tRect.left - cRect.left;
+            deltaCenter = tRect.left + tRect.width / 2 - (cRect.left + cRect.width / 2);
+        }
+        else {
+            deltaAlignStartEdges = startEdge === 'top' ? tRect.top - cRect.top : tRect.bottom - cRect.bottom;
+            deltaAlignEndEdges = startEdge === 'top' ? tRect.bottom - cRect.bottom : tRect.top - cRect.top;
+            deltaCenter = tRect.top + tRect.height / 2 - (cRect.top + cRect.height / 2);
+        }
+        const rawDelta = align === 'center' ? deltaCenter : align === 'start' ? deltaAlignStartEdges : deltaAlignEndEdges;
+        if (!Number.isFinite(rawDelta) || Math.abs(rawDelta) < 1)
+            return;
+        // Bounding rects are in VIEWPORT pixels — CSS transforms on the
+        // container or any ancestor scale them — while scroll offsets are in
+        // the container's LOCAL (unscaled) CSS pixels. Convert by the measured
+        // axis scale, derived as border-box rect size over layout size
+        // (offsetWidth/Height are unaffected by transforms). Degenerate
+        // zero-layout containers (detached/hidden) skip the correction.
+        let delta = rawDelta;
+        const layoutSize = horizontal ? container.offsetWidth : container.offsetHeight;
+        const rectSize = horizontal ? cRect.width : cRect.height;
+        if (layoutSize > 0 && rectSize > 0) {
+            const scale = rectSize / layoutSize;
+            if (Number.isFinite(scale) && scale > 0 && Math.abs(scale - 1) > 0.001) {
+                delta = rawDelta / scale;
+            }
+        }
+        try {
+            if (horizontal)
+                container.scrollBy({ left: delta });
+            else
+                container.scrollBy({ top: delta });
+        }
+        catch {
+            // ignore scroll failures — the reveal already happened
+        }
+    }
     function detectFocusTrap(element, config) {
         if (!config || !config.focusTrapDetection) {
             return null;
@@ -8274,9 +8656,16 @@ body *:focus, body *:focus-visible {
             }
             // PrecomputedTargets interface in state.ts is strict with keys; the
             // runtime targets shape always covers all four directions.
-            state.precomputedTargets = targets;
-            state.precomputedForIndex = currentIndex;
-            state.precomputedTimestamp = intrinsicNow() ?? 0;
+            // Clockless writes are skipped rather than epoch-stamped: a zero
+            // stamp reads as freshly written once the clock recovers at a small
+            // positive reading, serving stale candidates as current. See the
+            // preview.ts write path for the mirrored guard.
+            const precomputeNow = intrinsicNow();
+            if (precomputeNow !== null) {
+                state.precomputedTargets = targets;
+                state.precomputedForIndex = currentIndex;
+                state.precomputedTimestamp = precomputeNow;
+            }
             // Candidate computation is not a DOM scan. `dirty` remains owned by
             // refreshFocusables so a mutation cannot be hidden by an idle cache fill.
             debugLog(log$8, `pre-computed candidates for index ${currentIndex}`);
@@ -8584,22 +8973,28 @@ body *:focus, body *:focus-visible {
             try {
                 const style = window.getComputedStyle(target.data.element);
                 const snapAlign = style.scrollSnapAlign;
-                let block = 'nearest';
-                let inline = 'nearest';
+                const el0 = target.data.element;
+                // scroll-snap-align is [block inline] per spec (single value
+                // both axes) — parseScrollSnapAlign handles the two-value
+                // syntax the substring checks used to misread (both axes ended
+                // up equal, so 'end start' parsed as start/start).
+                //
+                // scrollIntoView deliberately receives nearest/nearest ALWAYS:
+                // its logical block/inline options are interpreted by EVERY
+                // scrolling ancestor in that ancestor's OWN writing mode, so an
+                // alignment intended for the snap container leaks onto outer
+                // scrollers — in mixed writing modes with axes inverted, but
+                // even in uniform modes where a carousel's inline alignment
+                // applies to the page. Snap alignment applies ONLY on the
+                // navigation axis and ONLY inside the snap container: the
+                // reveal is mode-neutral here, and the alignment is applied
+                // scoped in physical coordinates below.
+                let snapBlockAlign = 'none';
+                let snapInlineAlign = 'none';
                 if (snapAlign && snapAlign !== 'none') {
-                    if (snapAlign.includes('start'))
-                        block = 'start';
-                    else if (snapAlign.includes('center'))
-                        block = 'center';
-                    else if (snapAlign.includes('end'))
-                        block = 'end';
-                    // Also handle inline/x-axis if needed, but usually block is primary for vertical lists
-                    if (snapAlign.includes('start'))
-                        inline = 'start';
-                    else if (snapAlign.includes('center'))
-                        inline = 'center';
-                    else if (snapAlign.includes('end'))
-                        inline = 'end';
+                    const parsed = parseScrollSnapAlign(snapAlign);
+                    snapBlockAlign = parsed.blockAlign;
+                    snapInlineAlign = parsed.inlineAlign;
                 }
                 // Add visual breathing room so the focus ring's outer halo
                 // (glow box-shadow + outline-offset) isn't clipped by the
@@ -8621,29 +9016,51 @@ body *:focus, body *:focus-visible {
                 const el = target.data.element;
                 const SCROLL_BUFFER = '16px';
                 const prevScrollMargin = el.style.scrollMargin;
+                // An author inline scroll-margin is deliberate layout information —
+                // respect it as-is instead of clobbering it with the generic halo
+                // buffer (also sparing two mutation-observer records per move).
+                const applyBuffer = prevScrollMargin === '';
                 try {
                     // This temporary implementation detail is not a page-driven
                     // visibility mutation. Mark it before assignment so the
                     // extension's own observer does not turn every successful
                     // move into a trailing full DOM rescan.
-                    markInternalAttributeMutation(el, 'style');
-                    el.style.scrollMargin = SCROLL_BUFFER;
-                    el.scrollIntoView({ block: block, inline: inline });
+                    if (applyBuffer) {
+                        markInternalAttributeMutation(el, 'style');
+                        el.style.scrollMargin = SCROLL_BUFFER;
+                    }
+                    el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+                    // Scoped snap alignment: manual physical-axis adjustment of
+                    // the snap container alone (see applySnapAlignmentInContainer
+                    // for why scrollIntoView cannot carry this). Runs after the
+                    // reveal so the rects reflect the settled position.
+                    if (snapBlockAlign !== 'none' || snapInlineAlign !== 'none') {
+                        const snapContainer = findSnapScrollContainer(el0);
+                        if (snapContainer) {
+                            applySnapAlignmentInContainer(el0, snapContainer, direction.name, snapBlockAlign, snapInlineAlign);
+                        }
+                    }
                 }
                 finally {
                     // Restore on the next microtask so the scroll math runs
                     // with the buffer applied, then the inline style is
                     // cleared. We do NOT restore synchronously because some
                     // browsers schedule the scroll computation off the main
-                    // thread and might re-read style mid-scroll.
-                    queueMicrotask(() => {
-                        try {
-                            el.style.scrollMargin = prevScrollMargin;
-                        }
-                        catch {
-                            // ignore
-                        }
-                    });
+                    // thread and might re-read style mid-scroll. The restore is
+                    // marked internal for the same reason as the write — an
+                    // unmarked restore is indistinguishable from a page style
+                    // mutation and escalates container tiles into full rescans.
+                    if (applyBuffer) {
+                        queueMicrotask(() => {
+                            try {
+                                markInternalAttributeMutation(el, 'style');
+                                el.style.scrollMargin = prevScrollMargin;
+                            }
+                            catch {
+                                // ignore
+                            }
+                        });
+                    }
                 }
             }
             catch {
@@ -9727,6 +10144,19 @@ body *:focus, body *:focus-visible {
             debugLog(log$6, `ignoring untrusted keydown: ${event.key}`);
             return;
         }
+        // Modifier-chorded uses of keys this handler otherwise consumes belong to
+        // the browser and the page, never to spatial navigation: Alt+ArrowLeft is
+        // history-back in several embeddings, Ctrl+Enter / Ctrl+Space are page and
+        // OS shortcuts. Swallowing them into navigation both breaks the chord and
+        // moves focus somewhere the user never asked for. Shift is deliberately
+        // NOT exempted: shift-chorded arrows/space carry no platform navigation
+        // meaning in the directional interface this extension provides, and
+        // editable-element typing is already exempted downstream.
+        if ((directionByKey[event.key] !== undefined || event.key === 'Enter' || event.key === ' ') &&
+            (event.ctrlKey || event.altKey || event.metaKey)) {
+            debugLog(log$6, `modifier chord passed through: ${event.key}`);
+            return;
+        }
         // 1. Stale-handler guard — see file header.
         const myHandlerId = state.handlerId;
         // Routed through the type-checking safe helper (R19-03): a throwing or
@@ -9784,7 +10214,11 @@ body *:focus, body *:focus-visible {
         // direction for a duplicate-suppression heuristic in an embedding with
         // no honest clock at all.
         const repeatNow = intrinsicNow();
-        const timeSinceLast = repeatNow !== null ? repeatNow - state.lastRepeatKeyTime : 0;
+        // Unknown time distance — no honest reading yet — must measure as
+        // "distant", not zero: zero-init would wrongly suppress the first press
+        // after a clockless window once the clock recovers (the dt would be the
+        // small positive time since the epoch, inside the suppression threshold).
+        const timeSinceLast = repeatNow !== null && state.lastRepeatKeyTime !== null ? repeatNow - state.lastRepeatKeyTime : 0;
         debugLog(log$6, `keydown #${callCount} key="${event.key}" handler=${myHandlerId} since=${timeSinceLast}ms`);
         window.__SPATIAL_NAV_LAST_KEY_TIME__ = repeatNow ?? 0;
         window.__SPATIAL_NAV_LAST_KEY__ = event.key;
@@ -10597,23 +11031,32 @@ body *:focus, body *:focus-visible {
      * stale-handler guard inside `handleKeyDown` deduplicates at event time.
      */
     function attachHandlers(state) {
-        // Bump the handler counter on the DOM (shared across isolated worlds).
-        // The attribute is page-writable, so the parse must be validated: garbage
-        // text makes parseInt return NaN, and a NaN handler id is falsy — which
-        // would neuter the stale-world guard in isCurrentInstall for every world
-        // injected after the tampering. Out-of-range values are treated as zero.
-        const counterAttr = safeGetAttr(document.documentElement, HANDLER_COUNTER_ATTR);
-        const parsedCounter = parseInt(counterAttr || '0', 10);
-        const existingCounter = Number.isFinite(parsedCounter) && parsedCounter >= 0 && parsedCounter < 1000000 ? parsedCounter : 0;
-        const newCounter = existingCounter + 1;
-        document.documentElement.setAttribute(HANDLER_COUNTER_ATTR, String(newCounter));
-        // Compose a unique handler ID from time + counter + random — same-millisecond
-        // inits still get distinct IDs.
-        const handlerId = (Date.now() % 100000) * 1000 + newCounter * 100 + Math.floor(Math.random() * 100);
         if (state.handlersAttached) {
             debugLog(log$6, 'state already has handlers, skipping');
             return;
         }
+        // Bump the handler counter on the DOM (shared across isolated worlds) —
+        // AFTER the early return: a skipped attach creates no installation and
+        // must not consume uniqueness values. The attribute is page-writable, so
+        // the parse must be validated: garbage text makes parseInt return NaN,
+        // and a NaN handler id is falsy — which would neuter the stale-world
+        // guard in isCurrentInstall for every world injected after the tampering.
+        // Out-of-range values are treated as zero. The write itself is guarded:
+        // a throwing setAttribute degrades counter uniqueness to the random
+        // component rather than aborting installation entirely.
+        const counterAttr = safeGetAttr(document.documentElement, HANDLER_COUNTER_ATTR);
+        const parsedCounter = parseInt(counterAttr || '0', 10);
+        const existingCounter = Number.isFinite(parsedCounter) && parsedCounter >= 0 && parsedCounter < 1000000 ? parsedCounter : 0;
+        const newCounter = existingCounter + 1;
+        try {
+            document.documentElement.setAttribute(HANDLER_COUNTER_ATTR, String(newCounter));
+        }
+        catch {
+            // hostile documentElement — uniqueness falls back to the random component
+        }
+        // Compose a unique handler ID from time + counter + random — same-millisecond
+        // inits still get distinct IDs.
+        const handlerId = (Date.now() % 100000) * 1000 + newCounter * 100 + Math.floor(Math.random() * 100);
         document.documentElement.setAttribute(HANDLER_ID_ATTR, String(handlerId));
         state.handlerId = handlerId;
         // Synchronously bootstrap self-verified installation memory. The write
