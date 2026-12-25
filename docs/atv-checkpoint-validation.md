@@ -166,3 +166,78 @@ Review-driven (PR #77 round 1): loopback-only bind, no truncate-at-startup
 (failed second bind cannot erase a live collector), size-capped and
 shape-validated writes, control-character scrubbing, beacon flush on
 pagehide, activeElement polling oracle, focus-trail evidence channel.
+
+---
+
+## Third execution (2026-12-25, evening) — input-focus decoupling mapped; Xray evidence positive
+
+### Positive results
+
+1. **Gecko Xray cross-world detail delivery: POSITIVE evidence.** `navnotarget`
+   events fired by the extension arrived at the page listener with
+   `hasDetail: true` and all detail keys (`dir`, `relatedTarget`, `inTrap`)
+   readable. Extension-originated CustomEvents cross the boundary with detail
+   intact — the phase-3 mechanism works for this event type. (Long-press
+   detail specifically remains untested — same mechanism, high confidence.)
+2. **The extension processes real injected keys**: `navnotarget` twice in
+   response to injected DPAD_RIGHT — the content script receives, consumes,
+   and reasons over real pipeline input on-device.
+3. **Tap-focus of tabindex targets works in GeckoView**: tapping directly on a
+   pad produced a `focusin` for it — the first reliable focus control.
+4. **Toolbar icons fixed** (host example, `feat/spatial-nav-soak`):
+   dpad-transport rendered raw `\u{1F3AE}` text (bare JSX attribute doesn't
+   evaluate escapes); intercept-media was 🛂 passport-control — now 🧲.
+   Verified visually by screencap.
+
+### The central finding: Android-view focus and web-content focus are decoupled, and injected keys follow the ANDROID-view focus
+
+Mapped through direct uiautomator observation:
+
+- After url-input navigation, focus can remain in the url-input — subsequent
+  keys TYPE into it (observed: `?v=6` became `?v=6aa` when injecting KEYCODE_A;
+  the soft keyboard appeared). Any KEYCODE discriminator must first verify
+  where Android focus sits, or it measures the wrong pipeline.
+- After KEYCODE_BACK, focus landed on the native `stop-button` — DPAD keys
+  then drive native chrome, invisible to the page.
+- After tapping inside web content, NO node in the Android a11y tree reports
+  focused — GeckoView's internal focus is not bridged observably, and key
+  delivery in this state was inconsistent: sometimes navnotarget fired
+  (keys arrived), sometimes nothing arrived at all.
+- Touch-mode absorption applies per tap: prime after every tap (confirmed
+  again — unprimed series produced zero events, matching host-doc doctrine).
+
+**This is the integration problem the hosts' keycode inventories predicted
+(Q1)**: platform-delivered input reaches web content only when Android-view
+focus is inside the GeckoView, and nothing in the driving stack guarantees or
+signals that state. The RN host library does NOT consume DPAD natively
+(verified: no dispatchKeyEvent interception in the library outside media
+transport) — so delivery is raw platform behavior, with all its ambiguity.
+
+### Correct lane design for the next iteration
+
+Raw adb driving of this lane is deficit spending: each iteration rediscovers
+a focus-choreography trap. The host repo's detox harness exists precisely
+because these traps were mapped there (`dpad-transport.test.ts` documents the
+priming requirement, attribute-poll oracles, touch-mode exit). The next
+iteration should either run inside that harness or replicate its control:
+1. Drive focus deterministically via the eval bridge —
+   `document.querySelector('[data-id=p1]').focus()` — not taps.
+2. Verify Android-view focus state before each injection series (uiautomator
+   focused-node check); treat any native element holding it as lane noise.
+3. Then the behavioral questions answer in one run: RIGHT from p1 → p2
+   (navigation), longpress → detail readback (Xray phase 3 completion).
+
+### Machine doctrine additions (learned this session)
+
+- Emulator crashdata consent wedge: after force-kills, `emu-crash-*.db`
+  consent flow can wedge startup at 0% CPU with no device attachment. Clear
+  `/tmp/android-dartbot/emu-crash-*.db` + AVD `*.lock` before rebooting.
+  Symptom signature: qemu process alive at 0.0 CPU, `adb devices` empty.
+- Compiling while the emulator is resident (even without concurrent boot)
+  wedged the UI pipeline under swap pressure on this 8GB box —
+  `mCurrentFocus=null`, uiautomator null-root-node. The boot-vs-compile rule
+  in the host docs should be read broader: gradle and a live emulator don't
+  share this machine well at all. Swap was 3.8/5GB at the wedge.
+- `input text` into the url-input must always be preceded by clearing
+  (KEYCODE_DEL loop) AND followed by focus-state verification: retention of
+  Android focus in the field silently redirects subsequent keystrokes.
