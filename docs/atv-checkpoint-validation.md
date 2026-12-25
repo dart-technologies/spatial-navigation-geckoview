@@ -241,3 +241,33 @@ iteration should either run inside that harness or replicate its control:
 - `input text` into the url-input must always be preceded by clearing
   (KEYCODE_DEL loop) AND followed by focus-state verification: retention of
   Android focus in the field silently redirects subsequent keystrokes.
+
+---
+
+## Fourth execution (2026-12-25, night) — delivery proven; keymapping anomaly is the live investigation
+
+With disciplined priming, key delivery to the extension is now RELIABLE:
+six injected DPAD_RIGHT presses produced six extension navnotarget events —
+the content script receives, consumes, and reasons over real pipeline input.
+The choreography question is closed for the post-navigation state.
+
+**The live integration finding**: navigation never completes despite correct
+geometry (four pads in a horizontal row, RIGHT pressed from p1). navnotarget
+means the extension genuinely finds no candidate. The top clue is a
+keymapping anomaly: injected KEYCODE_DPAD_RIGHT presses surface at document
+listeners as ArrowDown KEYUPS — the keycode→key translation on the
+google-tv image diverges from the assumed mapping. If Gecko translates the
+injected dpads into keys the extension's direction map doesn't recognize as
+'right', navnotarget-for-wrong-direction or directionless consumption is the
+expected behavior — a host-integration input-contract issue, exactly the
+class the v4.0 surface-aware contract (Q1 resolution) anticipates. Next:
+capture the actual key values of consumed keydowns (probe can't see consumed
+keys — needs extension-side logging or a debug build) and compare against
+the desktop/Android key tables.
+
+Secondary unresolved: the probe's dir capture didn't record (detail keys are
+readable — Object.keys works — but the values didn't serialize). Possibly
+Xray value-wrapping nuance; instrumentational, not fundamental.
+
+Long-press end-to-end remains unproven — blocked behind the keymapping
+investigation, since hold-arming requires a recognized activation key.

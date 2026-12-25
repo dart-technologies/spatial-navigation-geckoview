@@ -81,6 +81,7 @@ for (const type of ['navbeforefocus', 'navnotarget', 'spatialNavigationExit']) {
         window.__probe.navEvents.push({
             type,
             hasDetail: e.detail != null,
+            dir: e.detail ? String(e.detail.direction ?? e.detail.dir ?? '?') : 'DETAIL-UNREADABLE',
             keys: e.detail ? Object.keys(e.detail) : ['DETAIL-UNREADABLE'],
         });
     }, true);
