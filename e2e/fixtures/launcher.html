@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <title>Media launcher reference fixture — v3.3.0 R5</title>
+        <style>
+            body {
+                margin: 0;
+                font-family: sans-serif;
+                background: #0e0e14;
+                color: #eee;
+            }
+            .rail {
+                display: flex;
+                gap: 8px;
+                padding: 12px 20px;
+                overflow-x: auto;
+            }
+            .tile {
+                flex: 0 0 auto;
+                width: 110px;
+                height: 70px;
+                background: #29435c;
+                color: #fff;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                font-size: 13px;
+            }
+            .tile:focus {
+                outline: 3px solid #ffd166;
+            }
+            #player-section {
+                margin-top: 24px;
+                padding: 20px;
+            }
+            #player-root {
+                width: 640px;
+                height: 300px;
+                background: #16161f;
+                border: 2px solid #333;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                position: relative;
+            }
+            #player-root:focus {
+                outline: 3px solid #ffd166;
+            }
+            #transport-overlay {
+                position: absolute;
+                left: 0;
+                right: 0;
+                bottom: 0;
+                display: flex;
+                gap: 12px;
+                padding: 14px;
+                background: rgba(20, 20, 30, 0.92);
+                align-items: center;
+            }
+            #transport-overlay.css-hidden {
+                display: none;
+            }
+            .transport-btn {
+                width: 90px;
+                height: 44px;
+                background: #3c2960;
+                color: #fff;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                font-size: 12px;
+            }
+            .transport-btn:focus {
+                outline: 3px solid #ffd166;
+            }
+            #seek-bar {
+                width: 220px;
+                height: 44px;
+            }
+            #fixture-controls {
+                position: absolute;
+                top: 4px;
+                right: 8px;
+                font-size: 10px;
+                opacity: 0.4;
+            }
+        </style>
+    </head>
+    <body>
+        <!-- Rail A: LTR, axis-scoped containment + enterMode=last memory.
+             The canonical markup contract from docs/rails.md. -->
+        <div class="rail" id="rail-a" data-focus-group="rail-a; boundary=contain-x; enterMode=last">
+            <div class="tile" tabindex="0" data-id="a1">a1</div>
+            <div class="tile" tabindex="0" data-id="a2">a2</div>
+            <div class="tile" tabindex="0" data-id="a3">a3</div>
+            <div class="tile" tabindex="0" data-id="a4">a4</div>
+            <div class="tile" tabindex="0" data-id="a5">a5</div>
+            <div class="tile" tabindex="0" data-id="a6">a6</div>
+            <div class="tile" tabindex="0" data-id="a7">a7</div>
+            <div class="tile" tabindex="0" data-id="a8">a8</div>
+        </div>
+
+        <!-- Rail B: RTL — physical-direction correctness. In RTL the first DOM
+             tile lays out at the geometric right; arrows follow geometry. -->
+        <div class="rail" id="rail-b" dir="rtl" data-focus-group="rail-b; boundary=contain-x; enterMode=last">
+            <div class="tile" tabindex="0" data-id="b1">b1</div>
+            <div class="tile" tabindex="0" data-id="b2">b2</div>
+            <div class="tile" tabindex="0" data-id="b3">b3</div>
+            <div class="tile" tabindex="0" data-id="b4">b4</div>
+            <div class="tile" tabindex="0" data-id="b5">b5</div>
+            <div class="tile" tabindex="0" data-id="b6">b6</div>
+        </div>
+
+        <!-- Rail C: virtualization swap lane. window.__swapRailC() re-renders the
+             tiles reusing the same element objects in reversed order with new
+             logical content — the recycled-element-identity shape real
+             virtualized rails produce. Memory under re-creation validates here;
+             position-identity memory is explicitly 5.0 scope. -->
+        <div class="rail" id="rail-c" data-focus-group="rail-c; boundary=contain-x; enterMode=last">
+            <div class="tile" tabindex="0" data-id="c1">c1</div>
+            <div class="tile" tabindex="0" data-id="c2">c2</div>
+            <div class="tile" tabindex="0" data-id="c3">c3</div>
+            <div class="tile" tabindex="0" data-id="c4">c4</div>
+            <div class="tile" tabindex="0" data-id="c5">c5</div>
+            <div class="tile" tabindex="0" data-id="c6">c6</div>
+        </div>
+
+        <!-- Playback detail: resting-element recovery surface. The transport
+             overlay auto-hides (fixture-driven) in both CSS-hidden and rapid
+             show/hide cycling shapes — the UC2 lifecycle stress. -->
+        <div id="player-section">
+            <div id="player-root" tabindex="0" data-id="player-root">
+                <span>player surface</span>
+                <div id="transport-overlay">
+                    <div class="transport-btn" tabindex="0" data-id="btn-rw">rw</div>
+                    <div class="transport-btn" tabindex="0" data-id="btn-play">play</div>
+                    <div class="transport-btn" tabindex="0" data-id="btn-ff">ff</div>
+                    <input
+                        type="range"
+                        id="seek-bar"
+                        data-id="seek-bar"
+                        min="0"
+                        max="100"
+                        value="40"
+                        aria-label="seek"
+                    />
+                </div>
+            </div>
+        </div>
+
+        <div id="fixture-controls">launcher fixture</div>
+
+        <script>
+            // Latency harness instrumentation (R5 deliverable): capture-phase
+            // listener registered BEFORE any extension listener by document
+            // order, so t0 is pre-pipeline. focusin + double-rAF approximates
+            // keypress-to-focus-paint. Percentiles computed by the spec.
+            window.__latencies = [];
+            window.__latencyArmed = false;
+            // WINDOW capture, not document: the extension listens at window capture
+            // and stopImmediatePropagation() on consumed keys ends propagation before
+            // any document listener runs — window is above document in the capture
+            // path, so only a same-node listener registered before the extension's
+            // own (this script precedes the extension script in document order) can
+            // observe consumed arrows. Registration order only applies within a node.
+            window.addEventListener(
+                'keydown',
+                (e) => {
+                    if (!window.__latencyArmed) return;
+                    if (!e.key.startsWith('Arrow')) return;
+                    const t0 = performance.now();
+                    const target = e.target;
+                    const onFocusIn = () => {
+                        const t1 = performance.now();
+                        requestAnimationFrame(() =>
+                            requestAnimationFrame(() => {
+                                window.__latencies.push({
+                                    keydownToFocus: t1 - t0,
+                                    keydownToPaint: performance.now() - t0,
+                                });
+                            })
+                        );
+                        document.removeEventListener('focusin', onFocusIn, true);
+                    };
+                    document.addEventListener('focusin', onFocusIn, true);
+                    // disarm the focusin listener if no move happens within 500ms
+                    setTimeout(() => document.removeEventListener('focusin', onFocusIn, true), 500);
+                    void target;
+                },
+                true
+            );
+        </script>
+        <script src="./spatial-navigation.js"></script>
+        <script>
+            // The reference integration — public API only, zero custom
+            // navigation code (the integrator-effort acceptance criterion).
+            window.spatialNavConfig = {
+                scoringMode: 'geometric',
+                longPressThresholdMs: 200,
+                focusRestingElement: '#player-root',
+            };
+
+            // ---- observability surface for specs ----
+            window.__seekInputEvents = 0;
+            document.getElementById('seek-bar').addEventListener('input', () => window.__seekInputEvents++);
+
+            // Long-press context-menu surface: tiles a1-a3 open a "context menu"
+            // (counter here — the gesture surface is what matters).
+            window.__longPresses = {};
+            document.addEventListener('spatialNavigationLongPress', (e) => {
+                const id = e.target && e.target.dataset ? e.target.dataset.id : 'unknown';
+                window.__longPresses[id] = (window.__longPresses[id] || 0) + 1;
+                e.preventDefault();
+            });
+            window.__clicks = {};
+            document.addEventListener('click', (e) => {
+                const id = e.target && e.target.dataset ? e.target.dataset.id : null;
+                if (id) window.__clicks[id] = (window.__clicks[id] || 0) + 1;
+            });
+
+            // Media-key + Back/Alt-chord non-interception witnesses. The listeners
+            // count every arrival — unconsumed means the extension never ate them.
+            window.__mediaKeys = {};
+            window.__altArrows = 0;
+            window.__backKeys = 0;
+            document.addEventListener('keydown', (e) => {
+                if (e.key.startsWith('Media')) {
+                    window.__mediaKeys[e.key] = (window.__mediaKeys[e.key] || 0) + 1;
+                }
+                if (e.altKey && e.key === 'ArrowLeft') window.__altArrows++;
+                if (e.key === 'BrowserBack' || e.key === 'Backspace') window.__backKeys++;
+            });
+
+            // Virtualization swap lane helper: reverse the tiles reusing the same
+            // element objects with new logical content — recycled element identities.
+            window.__swapRailC = function () {
+                const rail = document.getElementById('rail-c');
+                const tiles = Array.from(rail.children);
+                for (const t of tiles) rail.removeChild(t);
+                tiles.reverse();
+                for (const t of tiles) {
+                    // recycled identity: same element, new logical content label
+                    t.textContent = t.dataset.id + "'";
+                    rail.appendChild(t);
+                }
+            };
+
+            // Overlay lifecycle helpers — the benign-invalidating stress shapes.
+            window.__overlayHide = function () {
+                document.getElementById('transport-overlay').classList.add('css-hidden');
+            };
+            window.__overlayShow = function () {
+                document.getElementById('transport-overlay').classList.remove('css-hidden');
+            };
+            window.__overlayCycle = function (count, intervalMs) {
+                // rapid show/hide cycling — settles hidden
+                let i = 0;
+                const tick = () => {
+                    const overlay = document.getElementById('transport-overlay');
+                    overlay.classList.toggle('css-hidden');
+                    i++;
+                    if (i < count) setTimeout(tick, intervalMs);
+                };
+                tick();
+            };
+        </script>
+    </body>
+</html>
