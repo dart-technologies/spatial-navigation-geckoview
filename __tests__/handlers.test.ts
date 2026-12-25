@@ -1441,3 +1441,134 @@ describe('R2 cross-world detail adapter', () => {
         }
     });
 });
+
+describe('R6 slider pass-through', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => {
+        removeBrowserBridge();
+        teardownDomEnv();
+    });
+
+    test('horizontal arrows pass through unconsumed on input[type=range]; vertical still navigates', () => {
+        const slider = attachElement(
+            createElement({ tagName: 'input', type: 'range', rect: { x: 0, y: 0, width: 200, height: 30 } })
+        );
+        setActiveElement(slider);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const state = createTestState([slider], { handlerId: 1 });
+
+        const right = createKeyboardEvent({ key: 'ArrowRight', timeStamp: 100 });
+        handleKeyDown(right, state);
+        assert.equal(right.stopImmediatePropagationCalled, false, 'value-axis arrow belongs to the control');
+        assert.equal(right.preventDefaultCalled, false);
+
+        const up = createKeyboardEvent({ key: 'ArrowUp', timeStamp: 200 });
+        handleKeyDown(up, state);
+        assert.equal(up.stopImmediatePropagationCalled, true, 'cross-axis arrow navigates away');
+    });
+
+    test('aria-orientation=vertical inverts the pass-through axis on role=slider', () => {
+        const slider = attachElement(
+            createElement({ tagName: 'div', rect: { x: 0, y: 0, width: 30, height: 200 } })
+        );
+        slider.setAttribute('role', 'slider');
+        slider.setAttribute('aria-orientation', 'vertical');
+        slider.setAttribute('tabindex', '0');
+        setActiveElement(slider);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const state = createTestState([slider], { handlerId: 1 });
+
+        const up = createKeyboardEvent({ key: 'ArrowUp', timeStamp: 300 });
+        handleKeyDown(up, state);
+        assert.equal(up.stopImmediatePropagationCalled, false, 'vertical slider owns vertical arrows');
+
+        const right = createKeyboardEvent({ key: 'ArrowRight', timeStamp: 400 });
+        handleKeyDown(right, state);
+        assert.equal(right.stopImmediatePropagationCalled, true, 'horizontal navigates away');
+    });
+
+    test('pass-through input is never even rate-limited by the duplicate suppression', () => {
+        const slider = attachElement(
+            createElement({ tagName: 'input', type: 'range', rect: { x: 0, y: 0, width: 200, height: 30 } })
+        );
+        setActiveElement(slider);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const state = createTestState([slider], { handlerId: 1 });
+
+        // Two rapid repeat:false Right presses — inside the suppression window.
+        // Both must pass through untouched because the input was never ours.
+        for (const ts of [500, 510]) {
+            const ev = createKeyboardEvent({ key: 'ArrowRight', timeStamp: ts, repeat: false });
+            handleKeyDown(ev, state);
+            assert.equal(ev.preventDefaultCalled, false, `press at ${ts} untouched`);
+        }
+    });
+});
+
+describe('R4 resting-element recovery', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => {
+        removeBrowserBridge();
+        teardownDomEnv();
+    });
+
+    test('configured resting element receives focus when nothing else is valid', async () => {
+        const { ensureValidFocus } = await import('../navigation/movement');
+        // Order matters for non-vacuity: the visible button comes FIRST in
+        // scan order, so the generic fallback would pick it — only genuine
+        // resting-element recovery returns the resting target instead.
+        const other = attachElement(
+            createElement({ tagName: 'button', rect: { x: 0, y: 0, width: 100, height: 40 } })
+        );
+        const resting = attachElement(
+            createElement({
+                tagName: 'div',
+                id: 'player-root',
+                tabindex: '0',
+                rect: { x: 0, y: 400, width: 400, height: 300 },
+            })
+        );
+        const state = createTestState(
+            [other, resting],
+            { handlerId: 1 },
+            { focusRestingElement: '#player-root' }
+        );
+        // nothing focused, no memory — recovery must choose the resting element
+        const recovered = ensureValidFocus(state);
+        assert.equal(recovered, resting, 'deterministic resting recovery beats arbitrary fallback');
+    });
+
+    test('ineligible resting element degrades to ordinary recovery', async () => {
+        const { ensureValidFocus } = await import('../navigation/movement');
+        const resting = attachElement(
+            createElement({ tagName: 'div', id: 'player-root', rect: { width: 0, height: 0 } })
+        );
+        const other = attachElement(
+            createElement({
+                tagName: 'button',
+                tabindex: '0',
+                rect: { x: 0, y: 400, width: 100, height: 40 },
+            })
+        );
+        // resting is NOT in focusableElements — the use-time eligibility check must skip it
+        const state = createTestState([other], { handlerId: 1 }, { focusRestingElement: '#player-root' });
+        const recovered = ensureValidFocus(state);
+        assert.notEqual(recovered, resting, 'an ineligible resting target never strands focus');
+    });
+
+    test('validation rejects chrome-targeting and over-complex selectors', async () => {
+        const { validateUserConfig } = await import('../core/config');
+        assert.equal(
+            validateUserConfig({ focusRestingElement: '#spatnav-overlay' }).focusRestingElement,
+            undefined
+        );
+        assert.equal(
+            validateUserConfig({ focusRestingElement: 'a b c d e f g' }).focusRestingElement,
+            undefined
+        );
+        assert.equal(
+            validateUserConfig({ focusRestingElement: '#player-root' }).focusRestingElement,
+            '#player-root'
+        );
+    });
+});

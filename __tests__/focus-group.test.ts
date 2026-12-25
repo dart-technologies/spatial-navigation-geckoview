@@ -992,3 +992,45 @@ describe('focus-group scoring integration', () => {
         );
     });
 });
+
+describe('R3 axis-scoped containment', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => teardownDomEnv());
+
+    test('boundary=contain-x confines horizontal but leaves vertical free', async () => {
+        const { FocusGroup, findBoundaryScopedGroup, boundaryModesForAxis } =
+            await import('../core/focus_group');
+        const group = new FocusGroup('rail', document.createElement('div'), { boundary: 'contain-x' });
+        // horizontal axis: the scope is found — movement confined
+        const scopeX = findBoundaryScopedGroup(group, boundaryModesForAxis('x', false));
+        assert.equal(scopeX, group, 'x-axis movement sees the boundary');
+        // vertical axis: the scope is not a boundary at all
+        const scopeY = findBoundaryScopedGroup(group, boundaryModesForAxis('y', false));
+        assert.equal(scopeY, null, 'y-axis movement escapes freely');
+        // canExit mirrors the same axis semantics
+        assert.equal(group.canExit('y'), true, 'vertical exit is free');
+        assert.equal(group.canExit('x'), false, 'horizontal exit is contained');
+        // legacy no-axis callers treat any containment as a boundary
+        assert.equal(group.canExit(), false);
+    });
+
+    test('boundary=contain-y is the inverse; contain stays direction-agnostic', async () => {
+        const { FocusGroup, findBoundaryScopedGroup, boundaryModesForAxis } =
+            await import('../core/focus_group');
+        const vgroup = new FocusGroup('vlist', document.createElement('div'), { boundary: 'contain-y' });
+        assert.equal(findBoundaryScopedGroup(vgroup, boundaryModesForAxis('y', false)), vgroup);
+        assert.equal(findBoundaryScopedGroup(vgroup, boundaryModesForAxis('x', false)), null);
+
+        const full = new FocusGroup('full', document.createElement('div'), { boundary: 'contain' });
+        assert.equal(findBoundaryScopedGroup(full, boundaryModesForAxis('x', false)), full);
+        assert.equal(findBoundaryScopedGroup(full, boundaryModesForAxis('y', false)), full);
+    });
+
+    test('invalid boundary values still degrade to exit', async () => {
+        const { FocusGroup } = await import('../core/focus_group');
+        const group = new FocusGroup('bad', document.createElement('div'), {
+            boundary: 'contain-z' as never,
+        });
+        assert.equal(group.options.boundary, 'exit');
+    });
+});

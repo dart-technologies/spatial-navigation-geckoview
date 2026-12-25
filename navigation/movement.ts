@@ -530,7 +530,7 @@ export function moveInDirection(
         // is impossible (for example a one-member group), normal exit remains
         // available as a recovery path.
         const currentGroup = currentEntry.groupId ? state.focusGroups[currentEntry.groupId] : undefined;
-        if (currentGroup && !currentGroup.canExit()) {
+        if (currentGroup && !currentGroup.canExit(direction.axis)) {
             if (state.nextTargets) {
                 state.nextTargets[direction.name] = null;
             }
@@ -958,6 +958,31 @@ export function ensureValidFocus(state: SpatialNavState): Element | null {
             ? state.focusables[0]
             : state.focusables.find((entry: FocusableEntry) => entry.rect && isRectVisible(entry.rect, 0)) ||
               state.focusables[0];
+
+    // 3. Configured resting element (v3.3.0 R4) — where focus rests when
+    // nothing else is valid, e.g. the playback surface root. Consulted before
+    // the arbitrary fallback: the contract is deterministic recovery, not
+    // nearest-random. Eligibility is checked at use time — a resting element
+    // that is itself ineligible degrades to ordinary recovery below rather
+    // than stranding focus harder.
+    const restingSelector = state.config.focusRestingElement;
+    if (restingSelector) {
+        try {
+            const resting = document.querySelector(restingSelector);
+            if (
+                resting instanceof HTMLElement &&
+                state.focusableElements.includes(resting) &&
+                applyFocus(resting, state)
+            ) {
+                debugLog(log, `resting-element recovery: ${restingSelector}`);
+                state.currentIndex = state.focusableElements.indexOf(resting);
+                return resting;
+            }
+        } catch {
+            // A selector that passed validation but throws at query time
+            // degrades to ordinary recovery — config must never brick input.
+        }
+    }
 
     if (fallbackEntry?.element && applyFocus(fallbackEntry.element, state)) {
         debugLog(log, `fallback recovery: ${describeElement(fallbackEntry.element)}`);

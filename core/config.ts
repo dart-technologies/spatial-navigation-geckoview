@@ -133,6 +133,15 @@ export interface SpatialNavConfig {
      * is 3000. See PRD 0001 R2 for the activation-timing decision record.
      */
     longPressThresholdMs: number;
+    /**
+     * Selector for the element where focus rests when nothing else is valid
+     * (v3.3.0 R4 — e.g. the playback surface root). Empty string (default)
+     * disables. Validation rules per the hostile-config discipline: 128-char
+     * cap, extension-chrome selectors rejected, complexity-capped, and an
+     * eligibility check at use time — a resting element that is itself
+     * ineligible degrades to ordinary recovery rather than stranding focus.
+     */
+    focusRestingElement: string;
 
     // Dynamic content observation
     observeMutations: boolean;
@@ -350,6 +359,7 @@ export function getConfig(): SpatialNavConfig {
         observeScroll: userConfig.observeScroll !== false,
         mutationDebounce: userConfig.mutationDebounce ?? 100,
         longPressThresholdMs: userConfig.longPressThresholdMs ?? 0,
+        focusRestingElement: userConfig.focusRestingElement ?? '',
         scrollThreshold: userConfig.scrollThreshold ?? 8,
 
         // Intersection observer (lazy-load support)
@@ -488,7 +498,7 @@ export function mergeValidatedConfig<T extends PartialSpatialNavConfig>(
 // Validation
 // =============================================================================
 
-const STRING_KEYS = new Set(['color', 'disabledColor', 'intersectionRootMargin']);
+const STRING_KEYS = new Set(['color', 'disabledColor', 'intersectionRootMargin', 'focusRestingElement']);
 const STRING_MAX_LENGTH = 512;
 function hasConfigControlCharacters(value: string): boolean {
     for (let i = 0; i < value.length; i++) {
@@ -818,6 +828,23 @@ function boundedLogKey(key: string): string {
  * ignored. Unknown keys are also dropped (defends against typos and stale
  * docs).
  */
+/**
+ * Resting-element selector rules (v3.3.0 R4): 128-char cap (stricter than the
+ * generic string bound — a resting target is a simple locator, not a query
+ * program), combinator/complexity cap, and extension-chrome exclusion so the
+ * recovery path can never strand focus inside the extension's own overlay.
+ */
+function isValidRestingSelector(value: string): boolean {
+    if (value.length > 128) return false;
+    // Chrome exclusion — the extension's own nodes must never be the resting
+    // target: focus resting on invisible chrome is focus stranded.
+    if (/spatnav|spatial-navigation|flutter-focus/i.test(value)) return false;
+    // Complexity cap: count combinators + pseudo-classes as a cheap proxy —
+    // deep selector programs are a scan-cost and a smell in config.
+    const complexity = (value.match(/[\s>+~]|::?/g) || []).length;
+    return complexity <= 4;
+}
+
 export function validateUserConfig(input: unknown): PartialSpatialNavConfig {
     const out: PartialSpatialNavConfig = {};
     if (!input || typeof input !== 'object' || Array.isArray(input)) {
@@ -845,7 +872,11 @@ export function validateUserConfig(input: unknown): PartialSpatialNavConfig {
                 value.length <= STRING_MAX_LENGTH &&
                 !hasConfigControlCharacters(value)
             ) {
-                (out as Record<string, unknown>)[key] = value;
+                if (key === 'focusRestingElement' && !isValidRestingSelector(value)) {
+                    log.warn(`config.${logKey}: rejected resting-element selector — ignored`);
+                } else {
+                    (out as Record<string, unknown>)[key] = value;
+                }
             } else {
                 log.warn(`config.${logKey}: expected bounded control-free string — ignored`);
             }

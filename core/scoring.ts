@@ -19,7 +19,7 @@ import {
     type SpatialNavConfig,
 } from './config';
 import type { SpatialNavState, FocusableEntry } from './state';
-import { findBoundaryScopedGroup } from './focus_group';
+import { findBoundaryScopedGroup, boundaryModesForAxis } from './focus_group';
 import { getEffectiveScoringMode, hasNavigationContainment } from '../utils/css-properties';
 import { containsShadowAware } from '../utils/dom-walk';
 import { createLogger, debugLog } from '../utils/logger';
@@ -232,7 +232,7 @@ export function chooseBestCandidate(
     // differs only in the boundary fallback: it wraps within that same
     // container instead of exiting or stopping.
     const confinedGroup = currentGroup
-        ? findBoundaryScopedGroup(currentGroup, ['contain', 'stop', 'wrap'])
+        ? findBoundaryScopedGroup(currentGroup, boundaryModesForAxis(direction.axis, true))
         : null;
 
     const candidates: NavigationCandidate[] = [];
@@ -444,7 +444,7 @@ export function findDirectionalCandidate(
     const currentEntry = state.focusables[currentIndex];
     const currentGroup = currentEntry?.groupId ? state.focusGroups[currentEntry.groupId] : undefined;
     const boundaryScope = currentGroup
-        ? findBoundaryScopedGroup(currentGroup, ['wrap', 'contain', 'stop'])
+        ? findBoundaryScopedGroup(currentGroup, boundaryModesForAxis(direction.axis, true))
         : null;
     const groupWraps = boundaryScope?.options.boundary === 'wrap';
     if (config.wrapNavigation || groupWraps) {
@@ -470,13 +470,18 @@ export function findWrapCandidate(
 
     const currentGroup = currentEntry.groupId ? state.focusGroups[currentEntry.groupId] : undefined;
     const boundaryScope = currentGroup
-        ? findBoundaryScopedGroup(currentGroup, ['wrap', 'contain', 'stop'])
+        ? findBoundaryScopedGroup(currentGroup, boundaryModesForAxis(direction.axis, true))
         : null;
     // Contained/stopped groups never wrap out of their region, even when the
     // global wrapNavigation escape hatch is enabled. A wrap-boundary group is
     // the inverse: wrapping is allowed, but only among members inside the DOM
     // container that declares the wrap scope (including nested child groups).
-    if (boundaryScope?.options.boundary === 'contain' || boundaryScope?.options.boundary === 'stop') {
+    if (
+        boundaryScope?.options.boundary === 'contain' ||
+        boundaryScope?.options.boundary === 'contain-x' ||
+        boundaryScope?.options.boundary === 'contain-y' ||
+        boundaryScope?.options.boundary === 'stop'
+    ) {
         return null;
     }
     const wrapRestrictedGroup = boundaryScope?.options.boundary === 'wrap' ? boundaryScope : null;
