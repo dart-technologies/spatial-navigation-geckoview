@@ -602,6 +602,7 @@ describe('moveInDirection: boundary', () => {
             rect: { x: 0, y: 0, width: 300, height: 30 },
         });
         container.style.scrollSnapType = 'x mandatory';
+        container.style.overflowX = 'auto';
         attachElement(container);
         const current = attachElement(
             createElement({
@@ -646,6 +647,7 @@ describe('moveInDirection: boundary', () => {
             rect: { x: 0, y: 0, width: 300, height: 30 },
         });
         container.style.scrollSnapType = 'x mandatory';
+        container.style.overflowX = 'auto';
         container.style.writingMode = 'vertical-rl';
         attachElement(container);
         const current = attachElement(
@@ -682,6 +684,132 @@ describe('moveInDirection: boundary', () => {
         const opts = await captureScrollOptions('center', 'right');
         assert.equal(opts?.block, 'nearest');
         assert.equal(opts?.inline, 'nearest');
+    });
+
+    test('an intervening non-snapping scroll container intercepts snap ownership', async () => {
+        // Regression (Devin Review PR#70 round 4): snap positions belong only
+        // to the NEAREST scroll container. If that scroller declares no snap
+        // type, an outer snapping ancestor must NOT be adjusted — the target
+        // contributes no snap positions to it.
+        const outer = createElement({
+            tagName: 'div',
+            id: 'outer-snap',
+            rect: { x: 0, y: 0, width: 300, height: 30 },
+        });
+        outer.style.scrollSnapType = 'x mandatory';
+        outer.style.overflowX = 'auto';
+        attachElement(outer);
+        const inner = createElement({
+            tagName: 'div',
+            id: 'inner-plain',
+            rect: { x: 0, y: 0, width: 300, height: 30 },
+        });
+        inner.style.overflowX = 'auto';
+        (outer as unknown as { appendChild: (n: unknown) => void }).appendChild(inner);
+        const current = attachElement(
+            createElement({
+                tagName: 'button',
+                id: 'own-cur',
+                rect: { x: 200, y: 0, width: 100, height: 30 },
+            })
+        );
+        const target = createElement({
+            tagName: 'button',
+            id: 'own-tgt',
+            rect: { x: 400, y: 0, width: 100, height: 30 },
+        });
+        target.style.scrollSnapAlign = 'center';
+        (inner as unknown as { appendChild: (n: unknown) => void }).appendChild(target);
+        setActiveElement(current);
+        const state = createTestState([current, target]);
+        target.scrollIntoView = function (): void {};
+        let scrolled = false;
+        outer.scrollBy = function (): void {
+            scrolled = true;
+        } as typeof outer.scrollBy;
+        inner.scrollBy = outer.scrollBy;
+        const moved = moveInDirection({ axis: 'x', sign: 1, name: 'right' }, null, state);
+        assert.equal(moved, true, 'control: the move itself succeeds');
+        await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
+        assert.equal(scrolled, false, 'no adjustment — the plain scroller intercepts snap ownership');
+    });
+
+    test('transform-scaled snapport converts viewport deltas to local scroll pixels', async () => {
+        // Regression (Devin Review PR#70 round 4): getBoundingClientRect is in
+        // scaled viewport pixels, scroll offsets in local unscaled CSS pixels.
+        // Container scaled to half size: rect width 150 vs layout width 300
+        // (offsetWidth) -> scale 0.5. Viewport center delta 450-75=375 must
+        // become a 750px local scroll.
+        const container = createElement({
+            tagName: 'div',
+            id: 'scaled',
+            rect: { x: 0, y: 0, width: 150, height: 30 },
+        });
+        container.style.scrollSnapType = 'x mandatory';
+        container.style.overflowX = 'auto';
+        Object.defineProperty(container, 'offsetWidth', { value: 300, configurable: true });
+        attachElement(container);
+        const current = attachElement(
+            createElement({ tagName: 'button', id: 'sc-cur', rect: { x: 200, y: 0, width: 100, height: 30 } })
+        );
+        const target = createElement({
+            tagName: 'button',
+            id: 'sc-tgt',
+            rect: { x: 400, y: 0, width: 100, height: 30 },
+        });
+        target.style.scrollSnapAlign = 'none center';
+        (container as unknown as { appendChild: (n: unknown) => void }).appendChild(target);
+        setActiveElement(current);
+        const state = createTestState([current, target]);
+        target.scrollIntoView = function (): void {};
+        let scrolled: { left?: number } | null = null;
+        container.scrollBy = function (o?: ScrollToOptions | number): void {
+            scrolled = o as { left?: number };
+        } as typeof container.scrollBy;
+        const moved = moveInDirection({ axis: 'x', sign: 1, name: 'right' }, null, state);
+        assert.equal(moved, true, 'control: the move itself succeeds');
+        await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
+        assert.ok(scrolled, 'container scrolled');
+        assert.equal(
+            (scrolled as unknown as { left: number }).left,
+            750,
+            'viewport delta halved scale doubles the local scroll'
+        );
+    });
+
+    test('x-only snapport does not adjust vertical moves (unsnapped axis)', async () => {
+        // Regression (Devin Review PR#70 round 4): scroll-snap-type controls
+        // which axes participate — an x-only snapport must not be vertically
+        // adjusted even when snap-align supplies a block component.
+        const container = createElement({
+            tagName: 'div',
+            id: 'xonly',
+            rect: { x: 0, y: 0, width: 300, height: 300 },
+        });
+        container.style.scrollSnapType = 'x mandatory';
+        container.style.overflowY = 'auto';
+        attachElement(container);
+        const current = attachElement(
+            createElement({ tagName: 'button', id: 'xo-cur', rect: { x: 0, y: 200, width: 100, height: 30 } })
+        );
+        const target = createElement({
+            tagName: 'button',
+            id: 'xo-tgt',
+            rect: { x: 0, y: 400, width: 100, height: 30 },
+        });
+        target.style.scrollSnapAlign = 'center none';
+        (container as unknown as { appendChild: (n: unknown) => void }).appendChild(target);
+        setActiveElement(current);
+        const state = createTestState([current, target]);
+        target.scrollIntoView = function (): void {};
+        let scrolled = false;
+        container.scrollBy = function (): void {
+            scrolled = true;
+        } as typeof container.scrollBy;
+        const moved = moveInDirection({ axis: 'y', sign: 1, name: 'down' }, null, state);
+        assert.equal(moved, true, 'control: the move itself succeeds');
+        await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
+        assert.equal(scrolled, false, 'x-only snapport must not adjust vertical moves');
     });
 
     test(

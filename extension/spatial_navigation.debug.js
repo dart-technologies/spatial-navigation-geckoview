@@ -8379,24 +8379,39 @@ body *:focus, body *:focus-visible {
      */
     const MAX_SNAP_CONTAINER_ANCESTORS = 32;
     /**
-     * Nearest ancestor scroll container with an active scroll-snap-type,
-     * walking the FLAT tree (slotted carousel items must find the carousel
-     * they render into). scroll-snap-type only has effect on scroll containers,
-     * so a match on a non-scrollable ancestor is still the correct snapport per
-     * spec — the property simply does nothing there and neither do we.
+     * The scroll container that OWNS the element's snap positions, walking the
+     * FLAT tree (slotted carousel items must find the carousel they render
+     * into). Per css-scroll-snap, snap positions are captured only by the
+     * element's NEAREST scroll-container ancestor — and only if that container
+     * has a non-none scroll-snap-type. An intervening non-snapping scroller
+     * therefore INTERCEPTS: the target contributes no snap positions to any
+     * outer snap container, and adjusting that outer one would introduce
+     * movement after the ordinary reveal already exposed the target.
+     * (Devin Review PR#70 round 4.)
+     *
+     * Overflow computation rule: once either axis computes to anything but
+     * visible/clip the element is a scroll container on BOTH axes (the other
+     * axis computes to auto), so reading the computed values directly is
+     * sufficient — no manual visible/auto promotion needed.
      */
     function findSnapScrollContainer(el) {
         let current = getShadowAwareParent(el);
         for (let depth = 0; current && depth < MAX_SNAP_CONTAINER_ANCESTORS; depth++) {
             if (current instanceof HTMLElement) {
                 try {
-                    const snapType = window.getComputedStyle(current).scrollSnapType;
-                    if (snapType && snapType !== 'none') {
-                        return current;
+                    const style = window.getComputedStyle(current);
+                    const scrollsX = style.overflowX === 'auto' || style.overflowX === 'scroll' || style.overflowX === 'hidden';
+                    const scrollsY = style.overflowY === 'auto' || style.overflowY === 'scroll' || style.overflowY === 'hidden';
+                    if (scrollsX || scrollsY) {
+                        // The nearest scroll container owns the snap positions,
+                        // for better or worse — snapping applies only when it
+                        // declares a snap type.
+                        const snapType = style.scrollSnapType;
+                        return snapType && snapType !== 'none' ? current : null;
                     }
                 }
                 catch {
-                    // unreadable style — treat as no snapport at this level
+                    // unreadable style — treat as no scroll boundary at this level
                 }
             }
             current = getShadowAwareParent(current);
@@ -8430,6 +8445,16 @@ body *:focus, body *:focus-visible {
         const dir = cs.direction || 'ltr';
         const moveIsHorizontal = directionName === 'left' || directionName === 'right';
         const inlineIsHorizontal = wm === 'horizontal-tb';
+        // scroll-snap-type controls which axes PARTICIPATE in snapping: an
+        // x-only snapport never snaps vertically even when snap-align supplies
+        // a block component, and adjusting the unsnapped axis would recenter
+        // already-visible controls for no reason. Axes resolve logically: x/y
+        // are physical, block/inline follow the container's writing mode.
+        const snapAxis = (cs.scrollSnapType || '').split(/\s+/)[0] || 'none';
+        const snapsHorizontal = snapAxis === 'x' || snapAxis === 'both' || (inlineIsHorizontal ? snapAxis === 'inline' : snapAxis === 'block');
+        const snapsVertical = snapAxis === 'y' || snapAxis === 'both' || (inlineIsHorizontal ? snapAxis === 'block' : snapAxis === 'inline');
+        if (moveIsHorizontal ? !snapsHorizontal : !snapsVertical)
+            return;
         const horizontalAlign = inlineIsHorizontal ? inlineAlign : blockAlign;
         const verticalAlign = inlineIsHorizontal ? blockAlign : inlineAlign;
         const align = moveIsHorizontal ? horizontalAlign : verticalAlign;
@@ -8452,6 +8477,8 @@ body *:focus, body *:focus-visible {
         else {
             if (wm === 'horizontal-tb')
                 startEdge = 'top';
+            else if (wm === 'sideways-lr')
+                startEdge = dir === 'rtl' ? 'top' : 'bottom';
             else
                 startEdge = dir === 'rtl' ? 'bottom' : 'top';
         }
@@ -8481,9 +8508,24 @@ body *:focus, body *:focus-visible {
             deltaAlignEndEdges = startEdge === 'top' ? tRect.bottom - cRect.bottom : tRect.top - cRect.top;
             deltaCenter = tRect.top + tRect.height / 2 - (cRect.top + cRect.height / 2);
         }
-        const delta = align === 'center' ? deltaCenter : align === 'start' ? deltaAlignStartEdges : deltaAlignEndEdges;
-        if (!Number.isFinite(delta) || Math.abs(delta) < 1)
+        const rawDelta = align === 'center' ? deltaCenter : align === 'start' ? deltaAlignStartEdges : deltaAlignEndEdges;
+        if (!Number.isFinite(rawDelta) || Math.abs(rawDelta) < 1)
             return;
+        // Bounding rects are in VIEWPORT pixels — CSS transforms on the
+        // container or any ancestor scale them — while scroll offsets are in
+        // the container's LOCAL (unscaled) CSS pixels. Convert by the measured
+        // axis scale, derived as border-box rect size over layout size
+        // (offsetWidth/Height are unaffected by transforms). Degenerate
+        // zero-layout containers (detached/hidden) skip the correction.
+        let delta = rawDelta;
+        const layoutSize = horizontal ? container.offsetWidth : container.offsetHeight;
+        const rectSize = horizontal ? cRect.width : cRect.height;
+        if (layoutSize > 0 && rectSize > 0) {
+            const scale = rectSize / layoutSize;
+            if (Number.isFinite(scale) && scale > 0 && Math.abs(scale - 1) > 0.001) {
+                delta = rawDelta / scale;
+            }
+        }
         try {
             if (horizontal)
                 container.scrollBy({ left: delta });
