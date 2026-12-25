@@ -1603,5 +1603,25 @@ describe('R4 resting-element recovery', () => {
             validateUserConfig({ focusRestingElement: 'div[title="a b c"]' }).focusRestingElement,
             'div[title="a b c"]'
         );
+        // comma-list whitespace is delimiter noise, not a combinator — both
+        // spellings are legitimate cheap selectors
+        assert.equal(
+            validateUserConfig({ focusRestingElement: ':is(#player-root, #player-shell)' })
+                .focusRestingElement,
+            ':is(#player-root, #player-shell)',
+            'spaced comma list accepted'
+        );
+        assert.equal(
+            validateUserConfig({ focusRestingElement: ':is(#player-root,#player-shell)' })
+                .focusRestingElement,
+            ':is(#player-root,#player-shell)',
+            'tight comma list accepted'
+        );
+        // a real combinator inside a list item still rejects
+        assert.equal(
+            validateUserConfig({ focusRestingElement: ':is(#a, #b #c)' }).focusRestingElement,
+            undefined,
+            'descendant combinator inside a list item is still complexity'
+        );
     });
 });

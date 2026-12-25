@@ -737,11 +737,17 @@ function hasHighComplexitySelector(selector: string): boolean {
             depth = Math.max(0, depth - 1);
         }
     }
+    // Comma-adjacent whitespace is list-delimiter noise, not a combinator —
+    // `:is(#a, #b)` is a cheap selector list while `:is(#a #b)` carries a real
+    // descendant combinator. Normalize before probing so legitimate comma
+    // lists are not false-rejected (spec: whitespace around separators is
+    // insignificant). Combinators inside list items survive normalization.
+    const listNormalized = masked.replace(/\s*,\s*/g, ',');
     // On the masked string, `[^)]*` spans exactly one full argument list —
     // quoted parens/whitespace can neither truncate nor inject combinators.
-    if (/:is\s*\([^)]*[\s>+~][^)]*\)/i.test(masked)) return true;
-    if (/:not\s*\([^)]*[\s>+~][^)]*\)/i.test(masked)) return true;
-    if (/:where\s*\([^)]*[\s>+~][^)]*\)/i.test(masked)) return true;
+    if (/:is\s*\([^)]*[\s>+~][^)]*\)/i.test(listNormalized)) return true;
+    if (/:not\s*\([^)]*[\s>+~][^)]*\)/i.test(listNormalized)) return true;
+    if (/:where\s*\([^)]*[\s>+~][^)]*\)/i.test(listNormalized)) return true;
     if (/:nth(?:-last)?-(?:child|of-type)\s*\([^)]*\sof\s/i.test(masked)) return true;
     return false;
 }
