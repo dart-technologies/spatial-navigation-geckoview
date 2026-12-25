@@ -35,10 +35,13 @@
 // Extension configuration MUST precede the content script's init: content
 // scripts run at document_end, so this parse-time script wins the race.
 // longPressThresholdMs arms the long-press surface for the Xray phase.
-window.spatialNavConfig = { longPressThresholdMs: 500 };
+window.spatialNavConfig = { longPressThresholdMs: 250 };
 </script>
 <script>
-window.__probe = { keys: [], longPresses: [], navEvents: [], started: performance.now() };
+window.__probe = { keys: [], longPresses: [], navEvents: [], focusTrail: [], started: performance.now() };
+document.addEventListener('focusin', (e) => {
+    window.__probe.focusTrail.push({ id: e.target.dataset?.id || e.target.tagName, at: performance.now() });
+}, true);
 
 function post(path, payload) {
     try {
@@ -87,21 +90,29 @@ for (const type of ['navbeforefocus', 'navnotarget', 'spatialNavigationExit']) {
 // silently drops events observed between the last tick and navigation away
 function flush(useBeacon) {
     const p = window.__probe;
-    if (!p.keys.length && !p.longPresses.length && !p.navEvents.length) return;
+    if (!p.keys.length && !p.longPresses.length && !p.navEvents.length && !p.focusTrail.length) return;
     if (useBeacon && navigator.sendBeacon) {
         navigator.sendBeacon('/report', JSON.stringify(p));
     } else {
         post('report', p);
     }
-    window.__probe = { keys: [], longPresses: [], navEvents: [], started: p.started };
+    window.__probe = { keys: [], longPresses: [], navEvents: [], focusTrail: [], started: p.started };
 }
-setInterval(() => flush(false), 1000);
+setInterval(() => {
+    const ae = document.activeElement;
+    const id = ae && ae.dataset ? ae.dataset.id || ae.tagName : 'none';
+    const trail = window.__probe.focusTrail;
+    if (!trail.length || trail[trail.length - 1].id !== id) {
+        trail.push({ id: id + '(poll)', at: performance.now() });
+    }
+    flush(false);
+}, 1000);
 addEventListener('pagehide', () => flush(true));
 document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') flush(true);
 });
 
-post('hello', { ua: navigator.userAgent, at: Date.now() });
+post('hello', { ua: navigator.userAgent, at: Date.now(), wicgNav: typeof window.spatialNavigation, navEnabled: typeof (navigator.spatialNavigationEnabled) });
 document.getElementById('status').textContent = 'probe live';
 document.querySelector('[data-id="p1"]').focus();
 </script>

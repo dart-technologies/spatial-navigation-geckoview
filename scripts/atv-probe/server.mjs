@@ -48,7 +48,7 @@ function sanitizeEvent(e) {
 
 function sanitizeReport(parsed) {
     const clean = {};
-    for (const field of ['keys', 'longPresses', 'navEvents']) {
+    for (const field of ['keys', 'longPresses', 'navEvents', 'focusTrail']) {
         const list = parsed[field];
         if (!Array.isArray(list)) continue;
         const sanitized = list.slice(0, MAX_EVENTS_PER_POST).map(sanitizeEvent).filter(Boolean);
@@ -92,7 +92,7 @@ const server = createServer((req, res) => {
             const record =
                 path === '/report'
                     ? sanitizeReport(parsed)
-                    : { ua: scrub(String(parsed.ua ?? '')).slice(0, 200), at: Date.now() };
+                    : Object.fromEntries(Object.entries(parsed).filter(([, v]) => ["string", "number", "boolean"].includes(typeof v)).map(([k, v]) => [scrub(k), typeof v === "string" ? scrub(v) : v]));
             const line = JSON.stringify({ at: new Date().toISOString(), path, ...record });
             appendFileSync(outFile, line + '\n');
             if (path === '/hello') console.log('probe connected:', record.ua?.slice(0, 80));

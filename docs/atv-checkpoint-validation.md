@@ -107,3 +107,62 @@ primes spaced ~0.5–1.5s apart produced clean delivery in this lane.
 Raw observations for this record: 22 key events, 12 downs, 3 repeat-downs,
 100% trusted — preserved in `scripts/atv-probe/observations.jsonl` at lane
 time (the file resets per server run; this narrative is the durable record).
+
+---
+
+## Second execution (2026-12-25, afternoon) — extension-install lane
+
+**Host**: react-native-geckoview example rebuilt with the spatial-navigation
+extension bundled (`assets/spatial_navigation/`, artifacts from current main)
+and a startup `installWebExtension('spatial_navigation')` call — branch
+`feat/spatial-nav-soak` in the host repo, committed locally.
+
+### Established
+
+1. **WebExtension install pipeline works end-to-end on ATV**: the example's
+   event log shows `webExtMessage spatialNavInit` — the content script
+   injected, initialized, and messaged the native host through the bridge.
+   The library's first-class `ensureBuiltIn` path needs nothing beyond the
+   asset bundle and one ref call.
+2. **Loopback binding is compatible with the emulator lane**: the collector
+   bound to `127.0.0.1` remains reachable as `10.0.2.2` from the guest —
+   the hardening costs nothing.
+3. **Android focus choreography is THE driving problem of this lane**:
+   - After url-input navigation, Android focus can sit on native chrome
+     (observed: `reload-button`) — every injected key then drives the native
+     UI, not web content. A `--longpress DPAD_CENTER` in this state activates
+     the focused native button (probably reloaded the page mid-experiment).
+   - Tapping neutral page area blurs focus to `BODY` (focus trail evidence),
+     and tapping a `tabindex` div does not reliably focus it in GeckoView.
+   - When focus sits on BODY, directional presses produced no navigation and
+     no recovery in this probe shape (lazy recovery is keyed to the
+     extension's own invalidation tracking — see below).
+4. **Key visibility asymmetry consistent with extension consumption**:
+   DPAD_RIGHT events never appeared at document listeners while DPAD_DOWN
+   events did — exactly the shape of an extension consuming keys it acts on
+   and passing keys with no candidate (nothing below the pad row). Focus
+   movement was not observed in the same window, so this is consistent-with,
+   not proof-of.
+
+### Open — the precise discriminator for next session
+
+Navigation on-device is **unproven either way**. Two hypotheses remain:
+(a) keys never reached the extension in the states tested (focus-choreography
+noise), or (b) keys arrive and are consumed but navigation genuinely fails.
+One cheap test discriminates: inject a key the extension never consumes
+(e.g. `KEYCODE_A`). If it arrives at the probe's document listener, keys flow
+into the page in that state — meaning the invisible arrows WERE consumed —
+and frozen focus is a real navigation defect. If it doesn't arrive, the
+states were choreography noise and the lane needs eval-driven focus control
+(`document.querySelector('[data-id=p1]').focus()` through the devtools eval
+bridge) before any behavioral verdict. The eval bridge is proven driving
+infrastructure in the host's own e2e lanes (`evalOnce` in
+`example/e2e/helpers.ts`); raw adb driving of it is possible but fragile —
+the host's detox harness is the right tool when this lane resumes.
+
+### Probe/server hardening landed in the same lane
+
+Review-driven (PR #77 round 1): loopback-only bind, no truncate-at-startup
+(failed second bind cannot erase a live collector), size-capped and
+shape-validated writes, control-character scrubbing, beacon flush on
+pagehide, activeElement polling oracle, focus-trail evidence channel.
