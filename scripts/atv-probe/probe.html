@@ -32,6 +32,12 @@
 </div>
 <div id="status">probe</div>
 <script>
+// Extension configuration MUST precede the content script's init: content
+// scripts run at document_end, so this parse-time script wins the race.
+// longPressThresholdMs arms the long-press surface for the Xray phase.
+window.spatialNavConfig = { longPressThresholdMs: 500 };
+</script>
+<script>
 window.__probe = { keys: [], longPresses: [], navEvents: [], started: performance.now() };
 
 function post(path, payload) {
@@ -77,14 +83,23 @@ for (const type of ['navbeforefocus', 'navnotarget', 'spatialNavigationExit']) {
     }, true);
 }
 
-// flush observations to the server every second
-setInterval(() => {
+// flush observations every second AND on page exit — the interval alone
+// silently drops events observed between the last tick and navigation away
+function flush(useBeacon) {
     const p = window.__probe;
-    if (p.keys.length || p.longPresses.length || p.navEvents.length) {
+    if (!p.keys.length && !p.longPresses.length && !p.navEvents.length) return;
+    if (useBeacon && navigator.sendBeacon) {
+        navigator.sendBeacon('/report', JSON.stringify(p));
+    } else {
         post('report', p);
-        window.__probe = { keys: [], longPresses: [], navEvents: [], started: p.started };
     }
-}, 1000);
+    window.__probe = { keys: [], longPresses: [], navEvents: [], started: p.started };
+}
+setInterval(() => flush(false), 1000);
+addEventListener('pagehide', () => flush(true));
+document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flush(true);
+});
 
 post('hello', { ua: navigator.userAgent, at: Date.now() });
 document.getElementById('status').textContent = 'probe live';
