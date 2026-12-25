@@ -734,6 +734,50 @@ describe('moveInDirection: boundary', () => {
         assert.equal(scrolled, false, 'no adjustment — the plain scroller intercepts snap ownership');
     });
 
+    test('display:contents wrapper does not intercept snap ownership', async () => {
+        // Regression (Devin Review PR#70 round 5): a boxless wrapper generates
+        // no scroll container — its computed overflow is inert. The outer
+        // snapping carousel still owns the target's snap positions.
+        const outer = createElement({
+            tagName: 'div',
+            id: 'outer-snap-dc',
+            rect: { x: 0, y: 0, width: 300, height: 30 },
+        });
+        outer.style.scrollSnapType = 'x mandatory';
+        outer.style.overflowX = 'auto';
+        attachElement(outer);
+        const wrapper = createElement({
+            tagName: 'div',
+            id: 'dc-wrap',
+            rect: { x: 0, y: 0, width: 300, height: 30 },
+        });
+        wrapper.style.display = 'contents';
+        wrapper.style.overflowX = 'hidden';
+        (outer as unknown as { appendChild: (n: unknown) => void }).appendChild(wrapper);
+        const current = attachElement(
+            createElement({ tagName: 'button', id: 'dc-cur', rect: { x: 200, y: 0, width: 100, height: 30 } })
+        );
+        const target = createElement({
+            tagName: 'button',
+            id: 'dc-tgt',
+            rect: { x: 400, y: 0, width: 100, height: 30 },
+        });
+        target.style.scrollSnapAlign = 'none center';
+        (wrapper as unknown as { appendChild: (n: unknown) => void }).appendChild(target);
+        setActiveElement(current);
+        const state = createTestState([current, target]);
+        target.scrollIntoView = function (): void {};
+        let scrolled: { left?: number } | null = null;
+        outer.scrollBy = function (o?: ScrollToOptions | number): void {
+            scrolled = o as { left?: number };
+        } as typeof outer.scrollBy;
+        const moved = moveInDirection({ axis: 'x', sign: 1, name: 'right' }, null, state);
+        assert.equal(moved, true, 'control: the move itself succeeds');
+        await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
+        assert.ok(scrolled, 'outer carousel receives the adjustment through the boxless wrapper');
+        assert.equal((scrolled as unknown as { left: number }).left, 300);
+    });
+
     test('transform-scaled snapport converts viewport deltas to local scroll pixels', async () => {
         // Regression (Devin Review PR#70 round 4): getBoundingClientRect is in
         // scaled viewport pixels, scroll offsets in local unscaled CSS pixels.

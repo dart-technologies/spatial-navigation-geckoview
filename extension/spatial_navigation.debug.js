@@ -8406,7 +8406,14 @@ body *:focus, body *:focus-visible {
                     const scrollsY = style.overflowY === 'auto' ||
                         style.overflowY === 'scroll' ||
                         style.overflowY === 'hidden';
-                    if (scrollsX || scrollsY) {
+                    // display:contents/none generate NO layout box — overflow on
+                    // them is inert computed noise, not a scroll boundary. Treating
+                    // a boxless component wrapper as the owning scroller would
+                    // intercept snap positions that genuinely belong to the outer
+                    // carousel (css-display + css-scroll-snap interplay, Devin
+                    // Review PR#70 round 5).
+                    const boxless = style.display === 'contents' || style.display === 'none';
+                    if (!boxless && (scrollsX || scrollsY)) {
                         // The nearest scroll container owns the snap positions,
                         // for better or worse — snapping applies only when it
                         // declares a snap type.
