@@ -21,7 +21,13 @@ import { clearOverlaySuppression, suppressOverlay } from '../utils/focus-helpers
 import { intrinsicNow } from '../utils/intrinsic';
 import { createLogger, DEBUG, debugLog, infoLog, warnThrottled } from '../utils/logger';
 import { isCurrentInstall } from '../utils/installation';
-import { containsShadowAware, walkElementsFlatBounded, closestShadowAware } from '../utils/dom-walk';
+import {
+    containsShadowAware,
+    walkElementsFlatBounded,
+    closestShadowAware,
+    getShadowAwareParent,
+} from '../utils/dom-walk';
+import { parseScrollSnapAlign } from '../utils/css-properties';
 import { markInternalAttributeMutation } from '../utils/observer';
 import type {
     SpatialNavState,
@@ -50,6 +56,185 @@ interface FocusTrapInfo {
  * @param config - Configuration object
  * @returns Trap info or null
  */
+const MAX_SNAP_CONTAINER_ANCESTORS = 32;
+
+/**
+ * The scroll container that OWNS the element's snap positions, walking the
+ * FLAT tree (slotted carousel items must find the carousel they render
+ * into). Per css-scroll-snap, snap positions are captured only by the
+ * element's NEAREST scroll-container ancestor — and only if that container
+ * has a non-none scroll-snap-type. An intervening non-snapping scroller
+ * therefore INTERCEPTS: the target contributes no snap positions to any
+ * outer snap container, and adjusting that outer one would introduce
+ * movement after the ordinary reveal already exposed the target.
+ * (Devin Review PR#70 round 4.)
+ *
+ * Overflow computation rule: once either axis computes to anything but
+ * visible/clip the element is a scroll container on BOTH axes (the other
+ * axis computes to auto), so reading the computed values directly is
+ * sufficient — no manual visible/auto promotion needed.
+ */
+function findSnapScrollContainer(el: Element): HTMLElement | null {
+    let current: Element | null = getShadowAwareParent(el);
+    for (let depth = 0; current && depth < MAX_SNAP_CONTAINER_ANCESTORS; depth++) {
+        if (current instanceof HTMLElement) {
+            try {
+                const style = window.getComputedStyle(current);
+                const scrollsX =
+                    style.overflowX === 'auto' ||
+                    style.overflowX === 'scroll' ||
+                    style.overflowX === 'hidden';
+                const scrollsY =
+                    style.overflowY === 'auto' ||
+                    style.overflowY === 'scroll' ||
+                    style.overflowY === 'hidden';
+                // display:contents/none generate NO layout box — overflow on
+                // them is inert computed noise, not a scroll boundary. Treating
+                // a boxless component wrapper as the owning scroller would
+                // intercept snap positions that genuinely belong to the outer
+                // carousel (css-display + css-scroll-snap interplay, Devin
+                // Review PR#70 round 5).
+                const boxless = style.display === 'contents' || style.display === 'none';
+                if (!boxless && (scrollsX || scrollsY)) {
+                    // The nearest scroll container owns the snap positions,
+                    // for better or worse — snapping applies only when it
+                    // declares a snap type.
+                    const snapType = style.scrollSnapType;
+                    return snapType && snapType !== 'none' ? current : null;
+                }
+            } catch {
+                // unreadable style — treat as no scroll boundary at this level
+            }
+        }
+        current = getShadowAwareParent(current);
+    }
+    return null;
+}
+
+/**
+ * Apply a scroll-snap-align component to the snap container ONLY, in
+ * physical pixel space.
+ *
+ * Why not pass the alignment through scrollIntoView: `block`/`inline`
+ * options are interpreted by EVERY scrolling ancestor in ITS OWN writing
+ * mode. An alignment intended for a vertical-rl carousel (`block:center`,
+ * horizontal there) is simultaneously read by the horizontal-tb page as
+ * vertical centering — horizontal rail steps yank the page vertically.
+ * scrollIntoView cannot scope logical alignment to one scroll box, so the
+ * ancestor reveal uses nearest/nearest (mode-neutral) and the snap
+ * alignment is applied here by direct container scroll adjustment.
+ *
+ * The axis and edge mapping is resolved against the CONTAINER's writing
+ * mode and direction (the snapport is what interprets snap-align), then
+ * executed in physical coordinates via rect arithmetic, so no per-engine
+ * scrollLeft sign conventions are involved. Residual: scroll-padding and
+ * per-item scroll-margin are not included in the manual math — mandatory
+ * snap strictness re-snaps small residuals exactly; proximity/none may
+ * rest a few pixels off in padded containers.
+ */
+function applySnapAlignmentInContainer(
+    el: HTMLElement,
+    container: HTMLElement,
+    directionName: string,
+    blockAlign: string,
+    inlineAlign: string
+): void {
+    const cs = window.getComputedStyle(container);
+    const wm = cs.writingMode || 'horizontal-tb';
+    const dir = cs.direction || 'ltr';
+    const moveIsHorizontal = directionName === 'left' || directionName === 'right';
+    const inlineIsHorizontal = wm === 'horizontal-tb';
+    // scroll-snap-type controls which axes PARTICIPATE in snapping: an
+    // x-only snapport never snaps vertically even when snap-align supplies
+    // a block component, and adjusting the unsnapped axis would recenter
+    // already-visible controls for no reason. Axes resolve logically: x/y
+    // are physical, block/inline follow the container's writing mode.
+    const snapAxis = (cs.scrollSnapType || '').split(/\s+/)[0] || 'none';
+    const snapsHorizontal =
+        snapAxis === 'x' ||
+        snapAxis === 'both' ||
+        (inlineIsHorizontal ? snapAxis === 'inline' : snapAxis === 'block');
+    const snapsVertical =
+        snapAxis === 'y' ||
+        snapAxis === 'both' ||
+        (inlineIsHorizontal ? snapAxis === 'block' : snapAxis === 'inline');
+    if (moveIsHorizontal ? !snapsHorizontal : !snapsVertical) return;
+
+    const horizontalAlign = inlineIsHorizontal ? inlineAlign : blockAlign;
+    const verticalAlign = inlineIsHorizontal ? blockAlign : inlineAlign;
+    const align = moveIsHorizontal ? horizontalAlign : verticalAlign;
+    if (!align || align === 'none') return;
+
+    // Which physical edge is the logical start of the move axis. In
+    // horizontal-tb the horizontal axis is inline (start depends on
+    // direction) and the vertical axis is block (always top-first); in
+    // vertical-rl the horizontal axis is block flowing right-to-left, in
+    // vertical-lr left-to-right; the vertical axis there is inline.
+    let startEdge: 'left' | 'right' | 'top' | 'bottom';
+    if (moveIsHorizontal) {
+        if (wm === 'horizontal-tb') startEdge = dir === 'rtl' ? 'right' : 'left';
+        else if (wm === 'vertical-lr' || wm === 'sideways-lr') startEdge = 'left';
+        else startEdge = 'right';
+    } else {
+        if (wm === 'horizontal-tb') startEdge = 'top';
+        else if (wm === 'sideways-lr') startEdge = dir === 'rtl' ? 'top' : 'bottom';
+        else startEdge = dir === 'rtl' ? 'bottom' : 'top';
+    }
+
+    let cRect: DOMRect;
+    let tRect: DOMRect;
+    try {
+        cRect = container.getBoundingClientRect();
+        tRect = el.getBoundingClientRect();
+    } catch {
+        return;
+    }
+
+    const horizontal = moveIsHorizontal;
+    // Positive delta means the target sits past the alignment point along
+    // the positive physical axis — scrolling the container by exactly that
+    // physical amount brings it to rest at the aligned position.
+    let deltaAlignStartEdges: number;
+    let deltaAlignEndEdges: number;
+    let deltaCenter: number;
+    if (horizontal) {
+        deltaAlignStartEdges = startEdge === 'left' ? tRect.left - cRect.left : tRect.right - cRect.right;
+        deltaAlignEndEdges = startEdge === 'left' ? tRect.right - cRect.right : tRect.left - cRect.left;
+        deltaCenter = tRect.left + tRect.width / 2 - (cRect.left + cRect.width / 2);
+    } else {
+        deltaAlignStartEdges = startEdge === 'top' ? tRect.top - cRect.top : tRect.bottom - cRect.bottom;
+        deltaAlignEndEdges = startEdge === 'top' ? tRect.bottom - cRect.bottom : tRect.top - cRect.top;
+        deltaCenter = tRect.top + tRect.height / 2 - (cRect.top + cRect.height / 2);
+    }
+
+    const rawDelta =
+        align === 'center' ? deltaCenter : align === 'start' ? deltaAlignStartEdges : deltaAlignEndEdges;
+    if (!Number.isFinite(rawDelta) || Math.abs(rawDelta) < 1) return;
+
+    // Bounding rects are in VIEWPORT pixels — CSS transforms on the
+    // container or any ancestor scale them — while scroll offsets are in
+    // the container's LOCAL (unscaled) CSS pixels. Convert by the measured
+    // axis scale, derived as border-box rect size over layout size
+    // (offsetWidth/Height are unaffected by transforms). Degenerate
+    // zero-layout containers (detached/hidden) skip the correction.
+    let delta = rawDelta;
+    const layoutSize = horizontal ? container.offsetWidth : container.offsetHeight;
+    const rectSize = horizontal ? cRect.width : cRect.height;
+    if (layoutSize > 0 && rectSize > 0) {
+        const scale = rectSize / layoutSize;
+        if (Number.isFinite(scale) && scale > 0 && Math.abs(scale - 1) > 0.001) {
+            delta = rawDelta / scale;
+        }
+    }
+
+    try {
+        if (horizontal) container.scrollBy({ left: delta });
+        else container.scrollBy({ top: delta });
+    } catch {
+        // ignore scroll failures — the reveal already happened
+    }
+}
+
 export function detectFocusTrap(element: Element, config: Partial<SpatialNavConfig>): FocusTrapInfo | null {
     if (!config || !config.focusTrapDetection) {
         return null;
@@ -173,9 +358,16 @@ export function precomputeCandidates(state: SpatialNavState): void {
 
         // PrecomputedTargets interface in state.ts is strict with keys; the
         // runtime targets shape always covers all four directions.
-        state.precomputedTargets = targets as unknown as PrecomputedTargets_State;
-        state.precomputedForIndex = currentIndex;
-        state.precomputedTimestamp = intrinsicNow() ?? 0;
+        // Clockless writes are skipped rather than epoch-stamped: a zero
+        // stamp reads as freshly written once the clock recovers at a small
+        // positive reading, serving stale candidates as current. See the
+        // preview.ts write path for the mirrored guard.
+        const precomputeNow = intrinsicNow();
+        if (precomputeNow !== null) {
+            state.precomputedTargets = targets as unknown as PrecomputedTargets_State;
+            state.precomputedForIndex = currentIndex;
+            state.precomputedTimestamp = precomputeNow;
+        }
         // Candidate computation is not a DOM scan. `dirty` remains owned by
         // refreshFocusables so a mutation cannot be hidden by an idle cache fill.
         debugLog(log, `pre-computed candidates for index ${currentIndex}`);
@@ -577,18 +769,29 @@ export function moveInDirection(
         try {
             const style = window.getComputedStyle(target.data.element);
             const snapAlign = style.scrollSnapAlign;
-            let block: ScrollLogicalPosition = 'nearest';
-            let inline: ScrollLogicalPosition = 'nearest';
+            const el0 = target.data.element as HTMLElement;
 
+            // scroll-snap-align is [block inline] per spec (single value
+            // both axes) — parseScrollSnapAlign handles the two-value
+            // syntax the substring checks used to misread (both axes ended
+            // up equal, so 'end start' parsed as start/start).
+            //
+            // scrollIntoView deliberately receives nearest/nearest ALWAYS:
+            // its logical block/inline options are interpreted by EVERY
+            // scrolling ancestor in that ancestor's OWN writing mode, so an
+            // alignment intended for the snap container leaks onto outer
+            // scrollers — in mixed writing modes with axes inverted, but
+            // even in uniform modes where a carousel's inline alignment
+            // applies to the page. Snap alignment applies ONLY on the
+            // navigation axis and ONLY inside the snap container: the
+            // reveal is mode-neutral here, and the alignment is applied
+            // scoped in physical coordinates below.
+            let snapBlockAlign = 'none';
+            let snapInlineAlign = 'none';
             if (snapAlign && snapAlign !== 'none') {
-                if (snapAlign.includes('start')) block = 'start';
-                else if (snapAlign.includes('center')) block = 'center';
-                else if (snapAlign.includes('end')) block = 'end';
-
-                // Also handle inline/x-axis if needed, but usually block is primary for vertical lists
-                if (snapAlign.includes('start')) inline = 'start';
-                else if (snapAlign.includes('center')) inline = 'center';
-                else if (snapAlign.includes('end')) inline = 'end';
+                const parsed = parseScrollSnapAlign(snapAlign);
+                snapBlockAlign = parsed.blockAlign;
+                snapInlineAlign = parsed.inlineAlign;
             }
 
             // Add visual breathing room so the focus ring's outer halo
@@ -611,27 +814,55 @@ export function moveInDirection(
             const el = target.data.element;
             const SCROLL_BUFFER = '16px';
             const prevScrollMargin = el.style.scrollMargin;
+            // An author inline scroll-margin is deliberate layout information —
+            // respect it as-is instead of clobbering it with the generic halo
+            // buffer (also sparing two mutation-observer records per move).
+            const applyBuffer = prevScrollMargin === '';
             try {
                 // This temporary implementation detail is not a page-driven
                 // visibility mutation. Mark it before assignment so the
                 // extension's own observer does not turn every successful
                 // move into a trailing full DOM rescan.
-                markInternalAttributeMutation(el, 'style');
-                el.style.scrollMargin = SCROLL_BUFFER;
-                el.scrollIntoView({ block: block, inline: inline });
+                if (applyBuffer) {
+                    markInternalAttributeMutation(el, 'style');
+                    el.style.scrollMargin = SCROLL_BUFFER;
+                }
+                el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+                // Scoped snap alignment: manual physical-axis adjustment of
+                // the snap container alone (see applySnapAlignmentInContainer
+                // for why scrollIntoView cannot carry this). Runs after the
+                // reveal so the rects reflect the settled position.
+                if (snapBlockAlign !== 'none' || snapInlineAlign !== 'none') {
+                    const snapContainer = findSnapScrollContainer(el0);
+                    if (snapContainer) {
+                        applySnapAlignmentInContainer(
+                            el0,
+                            snapContainer,
+                            direction.name,
+                            snapBlockAlign,
+                            snapInlineAlign
+                        );
+                    }
+                }
             } finally {
                 // Restore on the next microtask so the scroll math runs
                 // with the buffer applied, then the inline style is
                 // cleared. We do NOT restore synchronously because some
                 // browsers schedule the scroll computation off the main
-                // thread and might re-read style mid-scroll.
-                queueMicrotask(() => {
-                    try {
-                        el.style.scrollMargin = prevScrollMargin;
-                    } catch {
-                        // ignore
-                    }
-                });
+                // thread and might re-read style mid-scroll. The restore is
+                // marked internal for the same reason as the write — an
+                // unmarked restore is indistinguishable from a page style
+                // mutation and escalates container tiles into full rescans.
+                if (applyBuffer) {
+                    queueMicrotask(() => {
+                        try {
+                            markInternalAttributeMutation(el, 'style');
+                            el.style.scrollMargin = prevScrollMargin;
+                        } catch {
+                            // ignore
+                        }
+                    });
+                }
             }
         } catch {
             // ignore scroll failures

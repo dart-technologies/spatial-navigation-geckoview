@@ -1934,7 +1934,19 @@ export function refreshAttributes(state: SpatialNavState, mutationList: Mutation
             // the record degrades to a no-op.
             try {
                 const el = mutation.target as Element;
-                const idx = state.focusableElements.indexOf(el as HTMLElement);
+                // O(1) WeakMap lookup instead of a linear scan per record —
+                // mutation-heavy flushes against large focusable lists are
+                // otherwise O(K·N) per flush. The entry index is verified
+                // against the array before use; a violated invariant falls
+                // back to the linear scan rather than trusting a stale slot.
+                const indexedEntry = state.focusableEntryByElement.get(el);
+                let idx =
+                    indexedEntry && state.focusables[indexedEntry.index]?.element === el
+                        ? indexedEntry.index
+                        : -1;
+                if (idx === -1 && indexedEntry) {
+                    idx = state.focusableElements.indexOf(el as HTMLElement);
+                }
 
                 // FIX (MEDIUM): Check both selector AND visibility/disabled state
                 const matchesSelector = el.matches && el.matches(focusableSelector);

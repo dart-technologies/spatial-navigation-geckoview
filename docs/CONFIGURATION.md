@@ -38,6 +38,8 @@ or from setting observer debounces / cache timeouts to hostile extremes.
 | `precomputeCacheTimeout` | `0` | `60000` | `500`   |
 | `intersectionThreshold`  | `0` | `1`     | `0`     |
 
+`scrollThreshold` is **deprecated and a no-op**: retained for config compatibility only — scroll handling no longer consults it (see `navigation/handlers.ts`). It will be removed in the next major version.
+
 ### Scoring _(3.1+)_
 
 | Option                   | Min | Max    | Default |

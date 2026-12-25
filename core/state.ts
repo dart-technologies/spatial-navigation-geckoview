@@ -150,7 +150,13 @@ export interface SpatialNavState {
      * anything the page can write. Each installation sees the same global key
      * stream, so per-installation tracking preserves the original semantics.
      */
-    lastRepeatKeyTime: number;
+    // Null sentinel, not zero (R30-01 discipline): 0 is a VALID clock reading
+    // — the epoch of the monotonic domain — so a zero-initialized record is
+    // indistinguishable from "a press genuinely happened at t=0". The defect
+    // chain: a null-clock press records the key but not the time; if the
+    // field is 0 and the clock recovers at t=1..49ms, the next genuine press
+    // measures dt=1..49 and is wrongly suppressed as a rapid repeat.
+    lastRepeatKeyTime: number | null;
     lastRepeatKey: string;
     focusableCount: number;
 
@@ -288,7 +294,7 @@ export function getState(config: SpatialNavConfig): SpatialNavState {
     // every keypress. A prototype-less map makes such keys resolve to undefined.
     state.focusGroups = state.focusGroups || Object.create(null);
     state.lastRefreshTime = state.lastRefreshTime || 0;
-    state.lastRepeatKeyTime = state.lastRepeatKeyTime || 0;
+    state.lastRepeatKeyTime = state.lastRepeatKeyTime ?? null;
     state.lastRepeatKey = state.lastRepeatKey || '';
     state.focusableCount = state.focusableCount || 0;
 

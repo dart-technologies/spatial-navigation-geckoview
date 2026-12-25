@@ -13,7 +13,7 @@ import assert from 'node:assert/strict';
 
 import { setupDomEnv, teardownDomEnv } from './helpers/dom_env';
 import { walkElementsBounded, MAX_SCAN_NODES } from '../utils/dom';
-import { getBoundedTextContent } from '../utils/dom-walk';
+import { getBoundedTextContent, walkElementsFlatBounded } from '../utils/dom-walk';
 
 describe('walkElementsBounded', () => {
     beforeEach(() => setupDomEnv());
@@ -114,5 +114,115 @@ describe('getBoundedTextContent', () => {
             2,
             'element and text nodes both consume the bounded visit budget'
         );
+    });
+});
+
+describe('walkElementsFlatBounded', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => teardownDomEnv());
+
+    test('an open shadow host with an EMPTY shadow root yields no light children', () => {
+        // Flat-tree truth: light children render only through slots in the
+        // shadow tree. An empty shadow tree renders nothing, so the walk must
+        // not fall through to the host's light DOM — those nodes are
+        // unrendered, and yielding them misreports hidden content as visible
+        // (the close-control search's load-bearing correctness property).
+        const host = document.createElement('div');
+        host.attachShadow({ mode: 'open' });
+        const lightChild = document.createElement('button');
+        lightChild.id = 'unrendered-light';
+        host.appendChild(lightChild);
+        document.body.appendChild(host);
+
+        const seen: string[] = [];
+        walkElementsFlatBounded(host, { nodes: 100 }, (el) => seen.push(el.id));
+        assert.equal(seen.includes('unrendered-light'), false, 'unrendered light child must not be walked');
+    });
+
+    test('shadow tree without slots still hides all light children', () => {
+        const host = document.createElement('div');
+        const shadow = host.attachShadow({ mode: 'open' });
+        const shadowContent = document.createElement('div');
+        shadowContent.id = 'shadow-content';
+        shadow.appendChild(shadowContent);
+        const lightChild = document.createElement('button');
+        lightChild.id = 'unslotted-light';
+        host.appendChild(lightChild);
+        document.body.appendChild(host);
+
+        const seen: string[] = [];
+        walkElementsFlatBounded(host, { nodes: 100 }, (el) => seen.push(el.id));
+        assert.deepEqual(seen.sort(), ['shadow-content'], 'only rendered shadow content is walked');
+    });
+
+    test('an own-patched assignedNodes cannot hide slotted nodes from the walk', () => {
+        // Non-vacuity probe verified against the harness: own-patching returns
+        // [] while the prototype method still reports the real distribution.
+        // The walk must use the intrinsic capture, so the patch is inert.
+        const host = document.createElement('div');
+        const shadow = host.attachShadow({ mode: 'open' });
+        const slot = document.createElement('slot');
+        shadow.appendChild(slot);
+        const slotted = document.createElement('button');
+        slotted.id = 'slotted-real';
+        host.appendChild(slotted);
+        document.body.appendChild(host);
+
+        const control: string[] = [];
+        walkElementsFlatBounded(host, { nodes: 100 }, (el) => control.push(el.id));
+        assert.equal(
+            control.includes('slotted-real'),
+            true,
+            'control: unpatched walk reaches the slotted node'
+        );
+
+        (slot as HTMLSlotElement).assignedNodes = () => [];
+        const seen: string[] = [];
+        walkElementsFlatBounded(host, { nodes: 100 }, (el) => seen.push(el.id));
+        assert.equal(
+            seen.includes('slotted-real'),
+            true,
+            'own patch must not steer the intrinsic-captured walk'
+        );
+    });
+
+    test('text nodes in a slot distribution are not yielded as elements', () => {
+        const host = document.createElement('div');
+        const shadow = host.attachShadow({ mode: 'open' });
+        const slot = document.createElement('slot');
+        shadow.appendChild(slot);
+        host.appendChild(document.createTextNode('plain text'));
+        const slotted = document.createElement('button');
+        slotted.id = 'slotted-el';
+        host.appendChild(slotted);
+        document.body.appendChild(host);
+
+        const seen: string[] = [];
+        walkElementsFlatBounded(host, { nodes: 100 }, (el) => {
+            assert.equal(el.nodeType, 1, 'visitor contract is elements only');
+            seen.push(el.id || el.tagName);
+        });
+        // The slot itself is an element and yields in pre-order; the text node
+        // in the distribution must never appear, the slotted element must.
+        assert.deepEqual(seen, ['SLOT', 'slotted-el']);
+    });
+
+    test('wide hostile child lists still truncate exactly at the budget', () => {
+        // The materialization cap is semantics-preserving: in-budget trees are
+        // unaffected, and a single parent with a huge child list cannot force
+        // enumeration past the budget.
+        const root = document.createElement('div');
+        for (let i = 0; i < 200; i++) {
+            const c = document.createElement('span');
+            c.id = `w${i}`;
+            root.appendChild(c);
+        }
+        document.body.appendChild(root);
+
+        const seen: string[] = [];
+        const budget = { nodes: 7 };
+        walkElementsFlatBounded(root, budget, (el) => seen.push(el.id));
+        assert.equal(seen.length, 7, 'visited exactly the budget');
+        assert.deepEqual(seen, ['w0', 'w1', 'w2', 'w3', 'w4', 'w5', 'w6'], 'document order preserved');
     });
 });
