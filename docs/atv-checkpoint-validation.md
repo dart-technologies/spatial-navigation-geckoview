@@ -1,0 +1,109 @@
+# ATV emulator checkpoint — live validation record
+
+First live execution of the scripted/manual ATV validation lane against a real
+Android TV emulator and a real GeckoView host. Empirical results below replace
+every assumption the v3.3.0 design phase had to make about pipeline delivery.
+
+**Date**: 2026-12-25
+**Device**: `ATV_36` AVD — `system-images;android-36;google-tv;arm64-v8a`, device
+definition `tv_1080p`, software rendering (`-gpu swiftshader_indirect`)
+**Host**: react-native-geckoview example, release APK built 2026-12-24,
+`com.reactnative.geckoview.example`
+**Engine**: GeckoView rv162 (`Mozilla/5.0 (X11; Linux x86_64; rv:162.0) Gecko/20100101 Firefox/162.0`)
+**Probe**: `scripts/atv-probe/probe.html` served by `scripts/atv-probe/server.mjs`;
+page-side listeners record what web content actually receives and POST
+observations back to the server (`observations.jsonl`). No host instrumentation.
+
+## Established empirically
+
+### 1. Repeat flags propagate honestly to web content (R1 design premise: HOLDS)
+
+`input keyevent --longpress KEYCODE_DPAD_*` produces trusted repeat sequences
+visible to page listeners:
+
+```
+down ArrowLeft  repeat=false  ts=64897   ← initial press
+down ArrowLeft  repeat=true   ts=65297   ← exactly +400ms (framework initial repeat delay)
+up   ArrowLeft  repeat=false  ts=65305
+```
+
+- **All 22 observed key events carry `isTrusted=true`** — adb framework-level
+  injection is indistinguishable from physical input at the page layer. The
+  threat-model consequence stands as documented: injected input is a trusted
+  input channel, not a forgery surface.
+- **Initial repeat delay: exactly 400ms** on both measured long presses —
+  consistent with the framework default key-repeat configuration.
+- **`--longpress` holds ~400ms** — sufficient for exactly ONE repeat event.
+  Multi-repeat cadence (repeat *rate* after the initial delay) cannot be
+  measured through this lane: see injection-path limits below.
+- Distinct press cycles in rapid succession all carry `repeat=false` — the
+  framework does not conflate separate presses with autorepeat.
+
+### 2. Timestamps: ms-granular, ordered, shared clock domain
+
+- `event.timeStamp` values are whole milliseconds — inherent to the Android
+  pipeline (`KeyEvent.getEventTime()` is a millisecond `long` by platform API
+  contract), not privacy coarsening. `performance.now()` in Gecko is likewise
+  ms-rounded by default (Spectre-era mitigation), so both clocks sit at the
+  same granularity.
+- `timeStamp` and `performance.now()` share one time origin — deltas between
+  the two at handler time are single-digit-to-tens of ms (delivery latency),
+  never a domain offset. Repeat-cadence arithmetic on `timeStamp` is valid.
+- Down/up pairs order correctly at 1–2ms spacing; no inversion or collapse.
+
+### 3. Touch-mode absorption is real — first press after touch loses its DOWN
+
+Confirmed the host-repo-documented platform behavior independently: after a
+touch interaction, the first injected DPAD press is partially absorbed by the
+system's touch-mode exit — the initial `down` never reaches web content while
+a later repeat (or the up) does. Observed directly: a first-of-sequence
+`repeat=true` down arriving with NO preceding `repeat=false` down for that key.
+
+**Design consequence for R1's repeat discrimination**: repeat sequences can
+be first observable mid-stream (a `repeat=true` with no witnessed sequence
+start). Sequence-start logic must treat a bare `repeat=true` as a valid
+continuation, never as an anomaly class of its own. Mitigation in driving:
+sacrificial priming presses — but one prime is not always sufficient; two
+primes spaced ~0.5–1.5s apart produced clean delivery in this lane.
+
+### 4. Injection-path limits on unrooted production TV images
+
+- Framework-level (`adb shell input keyevent`): works, trusted, but no
+  duration control — `--longpress` is a fixed ~400ms hold.
+- Kernel-level (`sendevent /dev/input/eventN`): **permission denied** — the
+  device nodes are `root:input` and shell is not in the input group on the
+  production google-tv image; `adb root` is refused ("cannot run as root in
+  production builds"). Consumer TV hardware is also production — so
+  kernel-level injection is unavailable in exactly the lane that matters.
+  Full repeat-rate cadence measurement therefore requires one of: a physical
+  device with a real remote (the reference measurement), an eng/userdebug
+  image, or host-app-injected keys.
+
+## Not yet measured — open checkpoint items
+
+- **Phase 3 (Gecko Xray visibility of CustomEvent detail)**: requires the
+  spatial-navigation extension installed as a real WebExtension in the host —
+  same-world script inclusion cannot exercise the cross-world boundary. The
+  example app does not auto-install it; `installWebExtension` exists in the
+  host library. This is the same integration the soak gate needs, so the
+  lanes unify: example-app extension install → phase 3 + soak in one build.
+- **Media-key surface** (TV form-factor routing vs AAOS SystemUI) — not part
+  of the scripted checkpoint phases but flagged in the Q1 inventory.
+
+## Reproducing this lane
+
+1. `node scripts/atv-probe/server.mjs` (port 8799 — the cleartext-permitted
+   hermetic port the example's network security config already allows)
+2. Boot: `~/Library/Android/sdk/emulator/emulator -avd ATV_36 -gpu swiftshader_indirect`
+   (bootstrap commands in `scripts/atv-emulator-checkpoint.mjs` failure output)
+3. `adb install -r` the example release APK; `adb shell am start -n
+   com.reactnative.geckoview.example/.MainActivity`
+4. Drive the url-input: tap its center (~850,40 on tv_1080p), **clear the
+   field first** (repeated KEYCODE_DEL — text appends otherwise), then
+   `input text` the probe URL, ENTER. Field clearing is mandatory — learned
+   the hard way: uncleared text concatenated into an invalid URL.
+5. Inject keys per phase; read `scripts/atv-probe/observations.jsonl`.
+
+Raw observations for this record: 22 key events, 12 downs, 3 repeat-downs,
+100% trusted — preserved in `scripts/atv-probe/observations.jsonl` at lane
+time (the file resets per server run; this narrative is the durable record).
