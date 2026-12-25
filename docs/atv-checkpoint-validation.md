@@ -271,3 +271,61 @@ Xray value-wrapping nuance; instrumentational, not fundamental.
 
 Long-press end-to-end remains unproven — blocked behind the keymapping
 investigation, since hold-arming requires a recognized activation key.
+
+---
+
+## Fifth execution (2026-12-25, final) — NAVIGATION PROVEN; keymapping "anomaly" was artifact; config-invisibility defect identified
+
+### PROVEN: directional navigation works end-to-end on-device
+
+Controlled single-direction series with per-run diffing (backup-then-inject,
+never trust cumulative interpretation): focus moved **p1 → p2** on RIGHT,
+visible directly in the poll trail. The full event lifecycle fired correctly:
+`navnotarget` ×2 for upward presses with no candidate, `spatialNavigationExit`
+at the downward boundary (exit-behavior default), `navbeforefocus` preceding
+the successful move. Translation verdict correct for all directions:
+DOWN→ArrowDown, LEFT→ArrowLeft, RIGHT→ArrowRight.
+
+**The keymapping "anomaly" from the fourth execution was an analysis
+artifact**: the append-only observations file accumulates across sessions,
+and keyups from earlier DOWN presses were misattributed to later RIGHT
+presses. Lesson encoded in the lane method: always diff against a pre-run
+backup. No image-comparison lane is needed — the premise evaporated.
+
+### DEFECT (integration, high-confidence): extension-world config invisibility
+
+Evidence chain:
+1. `spatialNavConfig = { longPressThresholdMs: 250 }` is set by the probe at
+   parse time, before the content script can run.
+2. Injected `--longpress DPAD_CENTER` produces correct Enter keyups — but
+   they PASS THROUGH to document listeners unconsumed.
+3. In keyup-migration mode (threshold > 0), `handleKeyUp` consumes the keyup
+   whenever a hold existed. Passthrough = no hold was armed = threshold
+   never loaded.
+4. The codebase reads config via `globalScope.spatialNavConfig` and contains
+   **no `wrappedJSObject` usage anywhere**. In Gecko, content scripts see the
+   page window through Xray vision, which hides page-defined expandos — the
+   host page's config object is invisible to the extension-world reader.
+
+Consequence: ALL page-provided configuration silently no-ops when the
+extension runs as a real WebExtension — long-press, focusRestingElement,
+presets, everything. Same-world injection (Chromium lanes, flutter host's
+JS-injection shape) never exposed this because there is no world boundary.
+This is exactly the defect class the soak gate exists to catch, and it
+affects AAOS and ATV identically (engine-level, not surface-level).
+Probable fix shape: read through `window.wrappedJSObject` where present
+(Gecko), plain window otherwise — plus an extension-install e2e lane so the
+regression surface is permanent. Filed for v3.3.1 triage; the v3.3.0 release
+correctly remains gated.
+
+### Input-support documentation verdict (owner question)
+
+README claims Android TV + AAOS + D-pad/keyboard support. Empirically on
+ATV: the core input contract holds — directional keys arrive trusted,
+correctly translated, are consumed and reasoned over. No doc currently
+specifies the expected keycode→key translation contract per surface, and
+the config-invisibility defect means documented configuration does not
+reach the extension in the WebExtension-install shape that the AAOS/ATV
+host integrations use. Docs should gain: (1) the translation contract
+expectation, (2) the delivery preconditions (Android-view focus discipline
+documented here), (3) config-channel requirements per install shape.
