@@ -294,6 +294,25 @@ const globalScope: typeof globalThis & {
     flutterSpatialNavConfig?: PartialSpatialNavConfig | undefined;
 } = typeof window !== 'undefined' ? window : globalThis;
 
+type ConfigScope = typeof globalScope;
+
+/**
+ * Resolve the scope through which page-provided configuration is actually
+ * visible. Gecko content scripts see the page window through Xray vision,
+ * which hides page-defined expandos: a host page writing
+ * `window.spatialNavConfig` produces NO readable property on the
+ * extension-world `window`, and every page-provided option silently no-ops
+ * in a real WebExtension install (ATV soak finding, Dec 2026 — long-press
+ * never armed because the threshold never loaded). `wrappedJSObject` is
+ * Gecko's escape hatch; it is undefined in same-world execution (Chromium
+ * lanes, script-injection hosts), where the plain global already IS the
+ * page object.
+ */
+function pageConfigScope(): ConfigScope {
+    const xray = globalScope as ConfigScope & { wrappedJSObject?: ConfigScope };
+    return xray.wrappedJSObject ?? globalScope;
+}
+
 /**
  * Default focus indicator color.
  *
@@ -322,7 +341,7 @@ function clampNumber(value: unknown, min: number, max: number, fallback: number)
  * Merges user-provided config with defaults.
  */
 export function getConfig(): SpatialNavConfig {
-    const rawUserConfig = globalScope.spatialNavConfig || globalScope.flutterSpatialNavConfig || {};
+    const rawUserConfig = pageConfigScope().spatialNavConfig || pageConfigScope().flutterSpatialNavConfig || {};
     const userConfig = validateUserConfig(rawUserConfig as Record<string, unknown>);
 
     return {
@@ -455,7 +474,7 @@ export function getConfig(): SpatialNavConfig {
  */
 export function updateConfig(newConfig: PartialSpatialNavConfig): PartialSpatialNavConfig {
     const validated = validateUserConfig(newConfig as Record<string, unknown>);
-    const existing = globalScope.spatialNavConfig || globalScope.flutterSpatialNavConfig || {};
+    const existing = pageConfigScope().spatialNavConfig || pageConfigScope().flutterSpatialNavConfig || {};
     // Nested objects merge one level deep. This matters for runtime native
     // patches such as { focusGroups: { enabled: true } }: replacing the whole
     // focusGroups object would erase sibling user/default rules.
@@ -463,8 +482,13 @@ export function updateConfig(newConfig: PartialSpatialNavConfig): PartialSpatial
         { ...existing } as PartialSpatialNavConfig,
         validated
     );
-    globalScope.spatialNavConfig = merged;
-    globalScope.flutterSpatialNavConfig = merged;
+    const scope = pageConfigScope();
+    scope.spatialNavConfig = merged;
+    scope.flutterSpatialNavConfig = merged;
+    if (scope !== globalScope) {
+        globalScope.spatialNavConfig = merged;
+        globalScope.flutterSpatialNavConfig = merged;
+    }
     return validated;
 }
 
@@ -1055,10 +1079,15 @@ export function applyPreset(name: PresetName, overrides: PartialSpatialNavConfig
         );
         return;
     }
-    const existing = globalScope.spatialNavConfig || globalScope.flutterSpatialNavConfig || {};
+    const existing = pageConfigScope().spatialNavConfig || pageConfigScope().flutterSpatialNavConfig || {};
     const merged = { ...preset, ...existing, ...overrides } as PartialSpatialNavConfig;
-    globalScope.spatialNavConfig = merged;
-    globalScope.flutterSpatialNavConfig = merged;
+    const scope = pageConfigScope();
+    scope.spatialNavConfig = merged;
+    scope.flutterSpatialNavConfig = merged;
+    if (scope !== globalScope) {
+        globalScope.spatialNavConfig = merged;
+        globalScope.flutterSpatialNavConfig = merged;
+    }
     infoLog(log, `applied preset "${name}"`, merged);
 }
 
