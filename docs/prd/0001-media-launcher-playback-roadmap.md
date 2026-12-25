@@ -29,8 +29,8 @@ treats as edge cases rather than the primary design constraint:
 1. **Held keys are the norm, not the exception.** Users hold Right to
    glide across a rail; they hold Down to scan a list. Genuine key-repeat
    is the dominant input frequency — and today the anti-amplification
-   suppression (50 ms same-key threshold, written for hostile synthetic
-   input) eats genuine hardware repeats whole.
+   suppression (50 ms same-key threshold, written to bound trusted-input
+   amplification) eats genuine hardware repeats whole.
 2. **There are only five buttons that matter** — Up/Down/Left/Right/OK —
    plus a small media-key cluster (play/pause, fast-forward, rewind, stop)
    whose semantics are _positional_, not navigational: play/pause must work
@@ -54,8 +54,8 @@ proven regression tests, real-browser e2e, and the full exit-code gate.
 ### Goals (next sprint)
 
 - **G1.** Held-key navigation is smooth and correct on genuine hardware
-  repeat — without re-opening the synthetic-amplification hole the
-  suppression exists to close.
+  repeat — without weakening the trusted-input cost bound the suppression
+  exists to enforce.
 - **G2.** Long-press is a first-class, distinguishable input gesture for
   both activation keys (context menus on tiles) and directional keys
   (accelerated traversal).
@@ -178,8 +178,10 @@ untrusted at the dispatch level_. The discrimination architecture:
 
 1. Events with `repeat === true` bypass the rapid-repeat suppression —
    they are the platform's own attestation of held-key state.
-2. The suppression continues to apply to `repeat === false` bursts, which
-   is where synthetic amplification actually lives.
+2. The suppression continues to apply to `repeat === false` bursts — the
+   population where trusted-channel amplification actually lives (hardware
+   bounce, host duplicate dispatch, injected-but-trusted streams); synthetic
+   events never reach it, having been dropped upstream as untrusted.
 3. Verify `repeat` semantics in lanes of ascending fidelity: the
    Playwright/Chromium e2e harness first (validates the engine-side
    contract), then the Android TV emulator lane at M3.3.3 (validates the
@@ -208,9 +210,9 @@ untrusted at the dispatch level_. The discrimination architecture:
 - In real Chromium e2e: a simulated held Right key (keydown at 40 ms
   intervals with `repeat: true`) advances focus across ≥ 10 consecutive
   tiles without loss.
-- The synthetic-amplification regression tests (trusted-input rounds)
-  continue to pass unmodified in behavior: `repeat: false` bursts remain
-  suppressed.
+- The rapid-input suppression regression tests (written in the
+  trusted-input rounds) continue to pass unmodified in behavior:
+  `repeat: false` bursts remain suppressed.
 - Written adjudication of the trust analysis lands in the commit message
   and the skill if it generalizes.
 
@@ -333,8 +335,8 @@ should get correct rail behavior from markup patterns, not bespoke wiring.
    the remembered tile (exists via `enterMode=last`); verify under
    virtualization where the remembered tile may have been recycled out
    of the DOM and back — identity must be element-identity, not index
-   memory (document the limitation: full virtualization memory is 4.0
-   territory, see R6 roadmap).
+   memory (document the limitation: position-identity memory under full
+   virtualization is v5.0.0 scope — see the roadmap section).
 
 **Acceptance criteria.**
 
@@ -468,7 +470,7 @@ where the architecture consolidates.
 
 ### v3.3.0 — "Remote ergonomics" (end of next sprint)
 
-Additive minor. Contents: R1–R5 above. No breaking changes; config keys
+Additive minor. Contents: R1–R6 above. No breaking changes; config keys
 are additive; the messaging protocol is untouched. Release gate: full
 factory gate + Devin Review convergence, per policy.
 
