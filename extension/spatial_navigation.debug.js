@@ -4752,8 +4752,32 @@ body *:focus, body *:focus-visible {
         return getCSSNavProperties(element, config).function;
     }
     /**
-     * Find the nearest navigation container for an element.
+     * Find the navigation container for an element.
      * A container is an element with --spatial-navigation-contain: contain.
+     *
+     * CSS custom properties INHERIT: an author who sets
+     * `--spatial-navigation-contain: contain` on a carousel causes every
+     * descendant in that subtree to compute `contain` as well. Returning the
+     * NEAREST matching ancestor therefore misidentifies the container as the
+     * focusable item's own wrapper — focus becomes trapped inside the smallest
+     * nested box and can never reach sibling items (a carousel whose items are
+     * individually wrapped, i.e. essentially all real carousels, navigates
+     * nowhere). The region root is instead the OUTERMOST element of the
+     * contiguous inheritance run: the walk continues past every `contain`
+     * ancestor until the value changes, and the last `contain` element before
+     * the break is where the author actually established the boundary.
+     *
+     * Documented trade-off: when a nested inner element explicitly RE-specifies
+     * `contain` inside an outer containment region, it is indistinguishable
+     * from inheritance through CSSOM (parent and child compute identically),
+     * so the outer region root wins. This fails loose — focus roams the outer
+     * region rather than being confined to the inner one — which is strictly
+     * better than the alternative failure direction (focus trapped in a
+     * wrapper, navigation dead). Note `--spatial-navigation-contain: auto` on
+     * an inner subtree does NOT carve an escape hatch out of an outer region:
+     * containment is a one-way constraint keyed to physical tree containment,
+     * and descendants of a region root remain inside its subtree regardless of
+     * intermediate overrides — `auto` merely establishes no NEW boundary.
      */
     function findNavigationContainer(element, config = getConfig()) {
         // Skip if CSS properties disabled
@@ -4762,13 +4786,18 @@ body *:focus, body *:focus-visible {
         }
         let current = getShadowAwareParent(element);
         const MAX_CSS_ANCESTORS = 64;
+        let outermost = null;
         for (let depth = 0; current && current !== document.documentElement && depth < MAX_CSS_ANCESTORS; depth++) {
             if (getCSSNavContain(current, config) === 'contain') {
-                return current;
+                outermost = current;
+            }
+            else if (outermost) {
+                // The contiguous run is broken — `outermost` is the region root.
+                break;
             }
             current = getShadowAwareParent(current);
         }
-        return null;
+        return outermost;
     }
     /**
      * Get effective scoring mode for an element.
@@ -8784,13 +8813,32 @@ body *:focus, body *:focus-visible {
                     // otherwise yank the viewport on every horizontal step — and
                     // a vertical move must not horizontal-scroll the rail. The
                     // cross axis stays 'nearest'.
+                    //
+                    // D-pad directions are PHYSICAL but block/inline are LOGICAL:
+                    // in horizontal-tb the inline axis is horizontal, while in
+                    // vertical writing modes (vertical-rl/lr, sideways-*) the
+                    // BLOCK axis is horizontal and inline runs vertical. Map the
+                    // move's physical axis to the logical component that actually
+                    // runs along it, or a Right press in a vertical-rl scroller
+                    // would apply (or drop) snap alignment on the wrong axis.
+                    const inlineIsHorizontal = style.writingMode === 'horizontal-tb' || !style.writingMode;
+                    const horizontalAlign = inlineIsHorizontal ? inlineAlign : blockAlign;
+                    const verticalAlign = inlineIsHorizontal ? blockAlign : inlineAlign;
                     if (direction.name === 'left' || direction.name === 'right') {
-                        if (inlineAlign !== 'none')
-                            inline = inlineAlign;
+                        if (horizontalAlign !== 'none') {
+                            if (inlineIsHorizontal)
+                                inline = horizontalAlign;
+                            else
+                                block = horizontalAlign;
+                        }
                     }
                     else {
-                        if (blockAlign !== 'none')
-                            block = blockAlign;
+                        if (verticalAlign !== 'none') {
+                            if (inlineIsHorizontal)
+                                block = verticalAlign;
+                            else
+                                inline = verticalAlign;
+                        }
                     }
                 }
                 // Add visual breathing room so the focus ring's outer halo

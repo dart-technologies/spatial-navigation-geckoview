@@ -312,3 +312,98 @@ test.describe('Behavior: inert-slotted modal and slotted focus group', () => {
         expect(await focusedDataIdDeep(page)).toBe('sfg-second');
     });
 });
+
+// ---------------------------------------------------------------------------
+// CSS containment cascade (stylesheet-defined boundary + inheritance)
+// ---------------------------------------------------------------------------
+
+test.describe('Behavior: CSS containment cascade', () => {
+    test.beforeEach(async ({ page }) => {
+        await page.goto('/behavior.html');
+        await page.waitForFunction(() => !!(window as { spatialNavState?: object }).spatialNavState);
+    });
+
+    test('wrapped sibling items remain reachable inside a stylesheet-contained carousel', async ({
+        page,
+    }) => {
+        // Regression (Devin Review PR#70): custom properties INHERIT — the
+        // boundary set on the carousel makes every descendant compute
+        // 'contain'. Resolving the nearest match trapped focus inside each
+        // item's own wrapper; navigation across wrappers died. The resolver
+        // must identify the region root instead.
+        await page.locator('[data-id="cc-a1"]').focus();
+        await pressAndSettle(page, 'ArrowRight');
+        expect(await focusedDataId(page)).toBe('cc-a2');
+        await pressAndSettle(page, 'ArrowRight');
+        expect(await focusedDataId(page)).toBe('cc-a3');
+    });
+
+    test('containment still confines within the region (positive control)', async ({ page }) => {
+        // The same region must still bind: Down from a carousel item must not
+        // escape to the outside button below. Note the fixture enables
+        // wrapNavigation globally, so the blocked exit degenerates into a
+        // wrap WITHIN the region (single-row region: the wrap lands on a
+        // same-row sibling) — the guarantee under test is confinement, not
+        // stasis: focus must remain one of the carousel items.
+        await page.locator('[data-id="cc-a2"]').focus();
+        await pressAndSettle(page, 'ArrowDown');
+        const focused = await focusedDataId(page);
+        expect(['cc-a1', 'cc-a2', 'cc-a3']).toContain(focused);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// Scroll-snap logical-axis mapping across writing modes
+// ---------------------------------------------------------------------------
+
+test.describe('Behavior: scroll-snap writing-mode axis mapping', () => {
+    test.beforeEach(async ({ page }) => {
+        await page.goto('/behavior.html');
+        await page.waitForFunction(() => !!(window as { spatialNavState?: object }).spatialNavState);
+    });
+
+    async function lastSivCallFor(
+        page: Page,
+        id: string
+    ): Promise<{ block?: string; inline?: string } | null> {
+        await page.waitForFunction(
+            (wanted) =>
+                ((window as unknown as { __sivCalls: Array<{ id: string }> }).__sivCalls || []).some(
+                    (c) => c.id === wanted
+                ),
+            id,
+            { timeout: 2000 }
+        );
+        return page.evaluate((wanted) => {
+            const calls = (
+                window as unknown as { __sivCalls: Array<{ id: string; block?: string; inline?: string }> }
+            ).__sivCalls;
+            const matches = calls.filter((c) => c.id === wanted);
+            return matches.length ? matches[matches.length - 1] : null;
+        }, id);
+    }
+
+    test('horizontal-tb: a horizontal move applies the INLINE snap value (control)', async ({ page }) => {
+        await page.locator('[data-id="sh1"]').focus();
+        await pressAndSettle(page, 'ArrowRight');
+        expect(await focusedDataId(page)).toBe('sh2');
+        const call = await lastSivCallFor(page, 'sh2');
+        // snap-strip-htb items declare `scroll-snap-align: none center` —
+        // [block inline]. In horizontal-tb the inline axis is horizontal, so
+        // the horizontal move must surface the inline value.
+        expect(call?.inline).toBe('center');
+    });
+
+    test('vertical-rl: a horizontal move applies the BLOCK snap value', async ({ page }) => {
+        // Regression (Devin Review PR#70): block/inline are LOGICAL axes. In
+        // vertical-rl the block axis runs horizontally, so a horizontal move
+        // must surface the BLOCK component (`center none` -> block:center).
+        // The pre-fix mapping read the inline component ('none') and snapped
+        // nothing.
+        await page.locator('[data-id="sv1"]').focus();
+        await pressAndSettle(page, 'ArrowLeft');
+        expect(await focusedDataId(page)).toBe('sv2');
+        const call = await lastSivCallFor(page, 'sv2');
+        expect(call?.block).toBe('center');
+    });
+});

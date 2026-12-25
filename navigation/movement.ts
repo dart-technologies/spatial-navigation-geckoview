@@ -600,10 +600,27 @@ export function moveInDirection(
                 // otherwise yank the viewport on every horizontal step — and
                 // a vertical move must not horizontal-scroll the rail. The
                 // cross axis stays 'nearest'.
+                //
+                // D-pad directions are PHYSICAL but block/inline are LOGICAL:
+                // in horizontal-tb the inline axis is horizontal, while in
+                // vertical writing modes (vertical-rl/lr, sideways-*) the
+                // BLOCK axis is horizontal and inline runs vertical. Map the
+                // move's physical axis to the logical component that actually
+                // runs along it, or a Right press in a vertical-rl scroller
+                // would apply (or drop) snap alignment on the wrong axis.
+                const inlineIsHorizontal = style.writingMode === 'horizontal-tb' || !style.writingMode;
+                const horizontalAlign = inlineIsHorizontal ? inlineAlign : blockAlign;
+                const verticalAlign = inlineIsHorizontal ? blockAlign : inlineAlign;
                 if (direction.name === 'left' || direction.name === 'right') {
-                    if (inlineAlign !== 'none') inline = inlineAlign;
+                    if (horizontalAlign !== 'none') {
+                        if (inlineIsHorizontal) inline = horizontalAlign;
+                        else block = horizontalAlign;
+                    }
                 } else {
-                    if (blockAlign !== 'none') block = blockAlign;
+                    if (verticalAlign !== 'none') {
+                        if (inlineIsHorizontal) block = verticalAlign;
+                        else inline = verticalAlign;
+                    }
                 }
             }
 
