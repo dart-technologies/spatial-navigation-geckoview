@@ -25,6 +25,22 @@ The version number appears in **four** source files. They must all be kept in sy
 
 After bumping `package.json`, run `npm run build:all` — that runs the build then sync-manifest, leaving only the two `*.ts` constants for you to update by hand.
 
+## Milestone validation lanes
+
+Some validation is scripted-but-manual and never runs in CI (per the machine
+constraints — one emulator at a time, 8 GB RAM). Before cutting a release whose
+milestone scope includes the Android/GeckoView input pipeline (v3.3.0+), run
+the ATV emulator checkpoint and record observations in the milestone notes:
+
+```bash
+node scripts/atv-emulator-checkpoint.mjs           # all phases
+node scripts/atv-emulator-checkpoint.mjs --phase 1 # repeat flags / timestamps only
+```
+
+The checkpoint validates `event.repeat` delivery, timestamp coarsening behavior,
+and Gecko Xray `CustomEvent.detail` visibility through the real pipeline — none
+of which Chromium lanes can observe.
+
 ## Pre-release checklist
 
 Run from a clean working tree on `main`:
