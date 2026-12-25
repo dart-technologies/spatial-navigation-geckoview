@@ -375,7 +375,10 @@ export class FocusGroup {
     }
 
     updateLastFocused(entry: FocusableEntry): void {
-        if (this.members.includes(entry)) {
+        // Set membership, not array scan — memberElements is maintained in
+        // lockstep with members by addMember/removeMember, and this runs on
+        // every successful move into the group.
+        if (this.memberElements.has(entry.element)) {
             // rememberLast=false means this group deliberately has no memory:
             // enterMode=last falls back to the first member on the next entry.
             if (this.getEffectiveOptions().rememberLast) {

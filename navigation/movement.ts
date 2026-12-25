@@ -22,6 +22,7 @@ import { intrinsicNow } from '../utils/intrinsic';
 import { createLogger, DEBUG, debugLog, infoLog, warnThrottled } from '../utils/logger';
 import { isCurrentInstall } from '../utils/installation';
 import { containsShadowAware, walkElementsFlatBounded, closestShadowAware } from '../utils/dom-walk';
+import { parseScrollSnapAlign } from '../utils/css-properties';
 import { markInternalAttributeMutation } from '../utils/observer';
 import type {
     SpatialNavState,
@@ -173,9 +174,16 @@ export function precomputeCandidates(state: SpatialNavState): void {
 
         // PrecomputedTargets interface in state.ts is strict with keys; the
         // runtime targets shape always covers all four directions.
-        state.precomputedTargets = targets as unknown as PrecomputedTargets_State;
-        state.precomputedForIndex = currentIndex;
-        state.precomputedTimestamp = intrinsicNow() ?? 0;
+        // Clockless writes are skipped rather than epoch-stamped: a zero
+        // stamp reads as freshly written once the clock recovers at a small
+        // positive reading, serving stale candidates as current. See the
+        // preview.ts write path for the mirrored guard.
+        const precomputeNow = intrinsicNow();
+        if (precomputeNow !== null) {
+            state.precomputedTargets = targets as unknown as PrecomputedTargets_State;
+            state.precomputedForIndex = currentIndex;
+            state.precomputedTimestamp = precomputeNow;
+        }
         // Candidate computation is not a DOM scan. `dirty` remains owned by
         // refreshFocusables so a mutation cannot be hidden by an idle cache fill.
         debugLog(log, `pre-computed candidates for index ${currentIndex}`);
@@ -581,14 +589,22 @@ export function moveInDirection(
             let inline: ScrollLogicalPosition = 'nearest';
 
             if (snapAlign && snapAlign !== 'none') {
-                if (snapAlign.includes('start')) block = 'start';
-                else if (snapAlign.includes('center')) block = 'center';
-                else if (snapAlign.includes('end')) block = 'end';
-
-                // Also handle inline/x-axis if needed, but usually block is primary for vertical lists
-                if (snapAlign.includes('start')) inline = 'start';
-                else if (snapAlign.includes('center')) inline = 'center';
-                else if (snapAlign.includes('end')) inline = 'end';
+                // scroll-snap-align is [block inline] per spec (single value
+                // both axes) — parseScrollSnapAlign handles the two-value
+                // syntax the substring checks below used to misread (both
+                // axes ended up equal, so 'end start' parsed as start/start).
+                const { blockAlign, inlineAlign } = parseScrollSnapAlign(snapAlign);
+                // Snap alignment applies ONLY on the navigation axis: a
+                // horizontal move must never vertically re-center the page —
+                // rail navigation in a vertically scrolling launcher would
+                // otherwise yank the viewport on every horizontal step — and
+                // a vertical move must not horizontal-scroll the rail. The
+                // cross axis stays 'nearest'.
+                if (direction.name === 'left' || direction.name === 'right') {
+                    if (inlineAlign !== 'none') inline = inlineAlign;
+                } else {
+                    if (blockAlign !== 'none') block = blockAlign;
+                }
             }
 
             // Add visual breathing room so the focus ring's outer halo
@@ -611,27 +627,39 @@ export function moveInDirection(
             const el = target.data.element;
             const SCROLL_BUFFER = '16px';
             const prevScrollMargin = el.style.scrollMargin;
+            // An author inline scroll-margin is deliberate layout information —
+            // respect it as-is instead of clobbering it with the generic halo
+            // buffer (also sparing two mutation-observer records per move).
+            const applyBuffer = prevScrollMargin === '';
             try {
                 // This temporary implementation detail is not a page-driven
                 // visibility mutation. Mark it before assignment so the
                 // extension's own observer does not turn every successful
                 // move into a trailing full DOM rescan.
-                markInternalAttributeMutation(el, 'style');
-                el.style.scrollMargin = SCROLL_BUFFER;
+                if (applyBuffer) {
+                    markInternalAttributeMutation(el, 'style');
+                    el.style.scrollMargin = SCROLL_BUFFER;
+                }
                 el.scrollIntoView({ block: block, inline: inline });
             } finally {
                 // Restore on the next microtask so the scroll math runs
                 // with the buffer applied, then the inline style is
                 // cleared. We do NOT restore synchronously because some
                 // browsers schedule the scroll computation off the main
-                // thread and might re-read style mid-scroll.
-                queueMicrotask(() => {
-                    try {
-                        el.style.scrollMargin = prevScrollMargin;
-                    } catch {
-                        // ignore
-                    }
-                });
+                // thread and might re-read style mid-scroll. The restore is
+                // marked internal for the same reason as the write — an
+                // unmarked restore is indistinguishable from a page style
+                // mutation and escalates container tiles into full rescans.
+                if (applyBuffer) {
+                    queueMicrotask(() => {
+                        try {
+                            markInternalAttributeMutation(el, 'style');
+                            el.style.scrollMargin = prevScrollMargin;
+                        } catch {
+                            // ignore
+                        }
+                    });
+                }
             }
         } catch {
             // ignore scroll failures

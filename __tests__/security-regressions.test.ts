@@ -4357,4 +4357,49 @@ describe('focus-group scan coherence — body groups and chain registration', ()
         );
         assert.ok(!entryOf(outsideBtn)?.groupId, 'control: the genuinely-outside button stays ungrouped');
     });
+
+    test('null-clock press then clock recovery does not suppress the next genuine press (zero-init polarity)', () => {
+        // Defect chain: a press during a clockless window records the key but
+        // not the time. With lastRepeatKeyTime zero-initialized, the first
+        // honest reading after recovery (small positive t, inside the 50ms
+        // threshold) measured dt = t - 0 and wrongly suppressed a genuine
+        // press. The null sentinel makes unknown time distance measure as
+        // distant.
+        const hookKey = '__spatialTestNowHook';
+        const g = globalThis as unknown as Record<string, unknown>;
+        const el = attachElement(
+            createElement({ tagName: 'a', tabindex: '0', rect: { x: 100, y: 100, width: 100, height: 50 } })
+        );
+        let clickCount = 0;
+        el.click = () => clickCount++;
+        setActiveElement(el);
+        setRootAttr('data-spatnav-handler-id', '1');
+
+        // The suppression state machine is per-installation state — the two
+        // presses MUST share one state object or the test measures nothing
+        // (first mutation-proofing pass caught exactly this vacuity).
+        const state = createTestState([el]);
+        attachHandlers(state);
+
+        g[hookKey] = () => NaN; // intrinsicNow() → null: the clockless window
+        try {
+            const first = createKeyboardEvent({ key: 'Enter', timeStamp: 100 });
+            handleKeyDown(first, state);
+            assert.equal(clickCount, 1, 'control: the clockless press itself activates');
+
+            // Clock recovers at t=10 — inside the 50ms threshold measured
+            // from the zero epoch under the old initialization.
+            g[hookKey] = () => 10;
+            const second = createKeyboardEvent({ key: 'Enter', timeStamp: 200 });
+            handleKeyDown(second, state);
+            assert.equal(
+                clickCount,
+                2,
+                'genuine press after clock recovery must not be suppressed as a rapid repeat'
+            );
+            assert.equal(second.preventDefaultCalled, true, 'activation consumed normally');
+        } finally {
+            delete g[hookKey];
+        }
+    });
 });

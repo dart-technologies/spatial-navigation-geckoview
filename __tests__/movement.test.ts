@@ -454,8 +454,10 @@ describe('moveInDirection: boundary', () => {
                 scrollMarginAtCallTime = this.style.scrollMargin;
             };
 
-            // Prime: target gets an existing inline scroll-margin we'll
-            // need to restore.
+            // Prime: target gets an existing inline scroll-margin. An author
+            // inline margin is deliberate layout information — the buffer
+            // write is skipped entirely rather than clobbered and restored,
+            // which also spares two mutation-observer records per move.
             target.style.scrollMargin = '4px';
 
             const DOWN: Direction = { axis: 'y', sign: 1, name: 'down' };
@@ -470,21 +472,140 @@ describe('moveInDirection: boundary', () => {
 
             assert.equal(
                 scrollMarginAtCallTime,
-                '16px',
-                'scroll-margin must be set to 16px BEFORE scrollIntoView is called'
-            );
-
-            // Drain microtasks so the queueMicrotask restore runs.
-            await Promise.resolve();
-            await Promise.resolve();
-
-            assert.equal(
-                target.style.scrollMargin,
                 '4px',
-                'scroll-margin must be restored to its prior value after the scroll'
+                'author inline scroll-margin must not be clobbered by the halo buffer'
             );
+
+            // Drain microtasks — no restore pass should exist at all.
+            await Promise.resolve();
+            await Promise.resolve();
+
+            assert.equal(target.style.scrollMargin, '4px', 'author margin untouched throughout');
         }
     );
+
+    test(
+        'scrollIntoView halo buffer applies 16px only when no author margin exists, ' +
+            'then restores to empty (regression: buffer contract)',
+        async () => {
+            const current = attachElement(
+                createElement({
+                    tagName: 'button',
+                    id: 'current',
+                    rect: { x: 0, y: 0, width: 100, height: 30 },
+                })
+            );
+            const target = attachElement(
+                createElement({
+                    tagName: 'button',
+                    id: 'target',
+                    rect: { x: 0, y: 100, width: 100, height: 30 },
+                })
+            );
+            setActiveElement(current);
+            const state = createTestState([current, target]);
+
+            let scrollMarginAtCallTime: string | undefined;
+            target.scrollIntoView = function (
+                this: HTMLElement,
+                _opts?: ScrollIntoViewOptions | boolean
+            ): void {
+                scrollMarginAtCallTime = this.style.scrollMargin;
+            };
+
+            const DOWN: Direction = { axis: 'y', sign: 1, name: 'down' };
+            const moved = moveInDirection(DOWN, null, state);
+            assert.equal(moved, true);
+
+            await new Promise((resolve) => {
+                requestAnimationFrame(() => resolve(undefined));
+            });
+
+            assert.equal(
+                scrollMarginAtCallTime,
+                '16px',
+                'halo buffer must be set to 16px BEFORE scrollIntoView when no author margin exists'
+            );
+
+            await Promise.resolve();
+            await Promise.resolve();
+
+            assert.equal(target.style.scrollMargin, '', 'buffer must be restored to empty after the scroll');
+        }
+    );
+
+    async function captureScrollOptions(
+        snapAlign: string,
+        directionName: 'left' | 'right' | 'up' | 'down'
+    ): Promise<ScrollIntoViewOptions | undefined> {
+        const horizontal = directionName === 'left' || directionName === 'right';
+        const sign = directionName === 'left' || directionName === 'up' ? -1 : 1;
+        const currentRect = horizontal
+            ? { x: 200, y: 0, width: 100, height: 30 }
+            : { x: 0, y: 200, width: 100, height: 30 };
+        const targetRect = horizontal
+            ? { x: sign === -1 ? 0 : 400, y: 0, width: 100, height: 30 }
+            : { x: 0, y: sign === -1 ? 0 : 400, width: 100, height: 30 };
+        const current = attachElement(
+            createElement({ tagName: 'button', id: 'snap-current', rect: currentRect })
+        );
+        const target = attachElement(
+            createElement({ tagName: 'button', id: 'snap-target', rect: targetRect })
+        );
+        target.style.scrollSnapAlign = snapAlign;
+        setActiveElement(current);
+        const state = createTestState([current, target]);
+
+        let captured: ScrollIntoViewOptions | undefined;
+        target.scrollIntoView = function (this: HTMLElement, opts?: ScrollIntoViewOptions | boolean): void {
+            captured = opts as ScrollIntoViewOptions;
+        };
+
+        const dir: Direction = {
+            axis: horizontal ? 'x' : 'y',
+            sign: sign as 1 | -1,
+            name: directionName,
+        };
+        const moved = moveInDirection(dir, null, state);
+        assert.equal(moved, true, 'control: the move itself succeeds');
+        await new Promise((resolve) => {
+            requestAnimationFrame(() => resolve(undefined));
+        });
+        return captured;
+    }
+
+    test('two-value scroll-snap-align "end start" on horizontal move: inline start, block nearest', async () => {
+        const opts = await captureScrollOptions('end start', 'right');
+        assert.ok(opts, 'scrollIntoView was called with options');
+        assert.equal(opts?.inline, 'start', 'second value is the inline axis per spec');
+        assert.equal(
+            opts?.block,
+            'nearest',
+            'regression: horizontal move must NEVER vertically re-center the page (rail yank)'
+        );
+    });
+
+    test('single-value scroll-snap-align "center" on horizontal move: inline center, block nearest', async () => {
+        const opts = await captureScrollOptions('center', 'left');
+        assert.equal(opts?.inline, 'center', 'single value applies to the navigation axis');
+        assert.equal(
+            opts?.block,
+            'nearest',
+            'horizontal rail movement must not vertically re-center even for single-value snap'
+        );
+    });
+
+    test('scroll-snap-align "center" on vertical move: block center, inline nearest', async () => {
+        const opts = await captureScrollOptions('center', 'down');
+        assert.equal(opts?.block, 'center', 'vertical snapping still applies on the vertical axis');
+        assert.equal(opts?.inline, 'nearest', 'vertical move must not horizontal-scroll the rail');
+    });
+
+    test('scroll-snap-align "start end" on vertical move: block start (first value), inline nearest', async () => {
+        const opts = await captureScrollOptions('start end', 'up');
+        assert.equal(opts?.block, 'start', 'first value is the block axis per spec');
+        assert.equal(opts?.inline, 'nearest');
+    });
 
     test(
         'boundaryScrollBehavior: "scroll" suppresses focusExit + dispatches ' +

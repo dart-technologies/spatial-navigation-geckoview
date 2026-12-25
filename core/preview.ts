@@ -384,10 +384,15 @@ export function updatePreviewTargets(
         }
         result[direction] = candidate;
     });
-    if (usePrecomputeCache && !cacheValid) {
+    // A cache entry that cannot be honestly timestamped must not be written:
+    // epoch-stamped, it reads as fresh once the clock recovers at a small
+    // positive reading, serving stale candidates as current. Skip the cache
+    // — the next navigation recomputes, which is the safe direction.
+    const cacheWriteNow = intrinsicNow();
+    if (usePrecomputeCache && !cacheValid && cacheWriteNow !== null) {
         state.precomputedTargets = { ...rawCandidates };
         state.precomputedForIndex = currentIndex;
-        state.precomputedTimestamp = intrinsicNow() ?? 0;
+        state.precomputedTimestamp = cacheWriteNow;
         // Do not clear `state.dirty` here: recomputing a cache from the current
         // (possibly stale) focusable list does not constitute a fresh DOM scan.
         // Only refreshFocusables may consume the scan-dirty signal.

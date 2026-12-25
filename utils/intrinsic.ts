@@ -51,6 +51,7 @@ type GetComputedStyleFn = (this: Window, el: Element, pseudo?: string | null) =>
 type CreateElementFn = (this: Document, tag: string) => Element;
 type GetPropertyValueFn = (this: CSSStyleDeclaration, property: string) => string;
 type AssignedSlotGet = (this: Element) => HTMLSlotElement | null;
+type AssignedNodesFn = (this: HTMLSlotElement, options?: { flatten?: boolean }) => Node[];
 
 const moduleLoadTagNameGet: TagNameGet | undefined =
     typeof Element !== 'undefined' ? captureAtLoad<TagNameGet>(Element, 'tagName') : undefined;
@@ -109,6 +110,13 @@ const moduleLoadParentElementGet: ParentElementGet | undefined =
 // light-DOM parent. Element.prototype in browsers.
 const moduleLoadAssignedSlotGet: AssignedSlotGet | undefined =
     typeof Element !== 'undefined' ? captureAtLoad<AssignedSlotGet>(Element, 'assignedSlot') : undefined;
+// assignedNodes is the flat-tree distribution read for slot content — the
+// close-control search walks rendered content, and an own-patched method
+// could hide slotted controls or feed unbounded lists. HTMLSlotElement.prototype.
+const moduleLoadAssignedNodes: AssignedNodesFn | undefined =
+    typeof HTMLSlotElement !== 'undefined'
+        ? captureMethodAtLoad<AssignedNodesFn>(HTMLSlotElement, 'assignedNodes')
+        : undefined;
 
 const moduleLoadDocActiveGet: DocActiveGet | undefined =
     typeof Document !== 'undefined' ? captureAtLoad<DocActiveGet>(Document, 'activeElement') : undefined;
@@ -498,6 +506,20 @@ export function intrinsicAssignedSlotGet(): AssignedSlotGet | undefined {
     return lazyAssignedSlotGet ?? undefined;
 }
 let lazyAssignedSlotGet: AssignedSlotGet | null | undefined = null;
+
+let lazyAssignedNodes: AssignedNodesFn | null | undefined = null;
+
+/** Intrinsic HTMLSlotElement.assignedNodes method — flat-tree distribution read. */
+export function intrinsicAssignedNodes(): AssignedNodesFn | undefined {
+    if (moduleLoadAssignedNodes) return moduleLoadAssignedNodes;
+    if (lazyAssignedNodes == null) {
+        lazyAssignedNodes =
+            typeof HTMLSlotElement !== 'undefined'
+                ? (captureMethodAtLoad<AssignedNodesFn>(HTMLSlotElement, 'assignedNodes') ?? null)
+                : null;
+    }
+    return lazyAssignedNodes ?? undefined;
+}
 
 /** Intrinsic Node.getRootNode method (R23-04). */
 export function intrinsicGetRootNode(): GetRootNodeFn | undefined {

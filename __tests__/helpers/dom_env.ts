@@ -169,6 +169,12 @@ export function setupDomEnv(options: DomEnvOptions = {}): DomEnv {
     (g as { Document?: unknown }).Document = window.Document;
     (g as { DocumentFragment?: unknown }).DocumentFragment = window.DocumentFragment;
     (g as { ShadowRoot?: unknown }).ShadowRoot = (window as unknown as { ShadowRoot?: unknown }).ShadowRoot;
+    // HTMLSlotElement is capture-relevant for the flat-tree walk: production
+    // captures assignedNodes from its prototype at module load / first use,
+    // so the harness must expose the constructor as a global like browsers do.
+    (g as { HTMLSlotElement?: unknown }).HTMLSlotElement = (
+        window as unknown as { HTMLSlotElement?: unknown }
+    ).HTMLSlotElement;
     // CSSStyleDeclaration is capture-relevant (R26-01): production captures
     // getPropertyValue from its prototype at module load / first use.
     (g as { CSSStyleDeclaration?: unknown }).CSSStyleDeclaration = (
@@ -636,6 +642,7 @@ export function createTestState(
             elements.map((el, i) => [el, focusables[i]] as [Element, FocusableEntry])
         ),
         focusGroups: {},
+        lastRepeatKeyTime: null,
         lastRefreshTime: 0,
         focusableCount: focusables.length,
         previewEnabled: false,
@@ -702,6 +709,11 @@ interface KeyboardEventOptions {
     key: string;
     timeStamp?: number;
     bubbles?: boolean;
+    ctrlKey?: boolean;
+    altKey?: boolean;
+    metaKey?: boolean;
+    shiftKey?: boolean;
+    repeat?: boolean;
 }
 
 interface SpyKeyboardEvent extends KeyboardEvent {
@@ -727,6 +739,11 @@ export function createKeyboardEvent(options: KeyboardEventOptions): SpyKeyboardE
         key: options.key,
         bubbles: options.bubbles ?? true,
         cancelable: true,
+        ctrlKey: options.ctrlKey ?? false,
+        altKey: options.altKey ?? false,
+        metaKey: options.metaKey ?? false,
+        shiftKey: options.shiftKey ?? false,
+        repeat: options.repeat ?? false,
     });
 
     // happy-dom's timeStamp isn't writable on the event prototype — patch the instance.

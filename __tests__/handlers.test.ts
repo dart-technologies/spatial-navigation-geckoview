@@ -986,3 +986,92 @@ describe('non-arrow / non-Enter keys', () => {
         assert.equal(sim, undefined);
     });
 });
+
+// ---------------------------------------------------------------------------
+// Modifier-chord pass-through: chorded keys belong to browser/page, not nav
+// ---------------------------------------------------------------------------
+
+describe('handleKeyDown: modifier-chord pass-through', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => {
+        removeBrowserBridge();
+        teardownDomEnv();
+    });
+
+    test('Ctrl+Enter does not activate the focused element', () => {
+        const el = attachElement(
+            createElement({ tagName: 'a', tabindex: '0', rect: { x: 100, y: 100, width: 100, height: 50 } })
+        );
+        let clickCount = 0;
+        el.click = () => clickCount++;
+        setActiveElement(el);
+        setRootAttr('data-spatnav-handler-id', '1');
+
+        // Positive control first: plain Enter activates.
+        const plainEnter = createKeyboardEvent({ key: 'Enter', timeStamp: 1000 });
+        handleKeyDown(plainEnter, createTestState([el], { handlerId: 1 }));
+        assert.equal(clickCount, 1, 'control: plain Enter activates');
+
+        const chorded = createKeyboardEvent({ key: 'Enter', timeStamp: 2000, ctrlKey: true });
+        handleKeyDown(chorded, createTestState([el], { handlerId: 1 }));
+        assert.equal(clickCount, 1, 'Ctrl+Enter must not activate');
+        assert.equal(chorded.preventDefaultCalled, false, 'chorded key must not be consumed');
+        assert.equal(chorded.stopImmediatePropagationCalled, false);
+    });
+
+    test('Alt+ArrowLeft is not consumed as navigation', () => {
+        const el = attachElement(
+            createElement({
+                tagName: 'button',
+                tabindex: '0',
+                rect: { x: 100, y: 100, width: 100, height: 50 },
+            })
+        );
+        setActiveElement(el);
+        setRootAttr('data-spatnav-handler-id', '1');
+
+        const chorded = createKeyboardEvent({ key: 'ArrowLeft', timeStamp: 3000, altKey: true });
+        handleKeyDown(chorded, createTestState([el], { handlerId: 1 }));
+        assert.equal(chorded.preventDefaultCalled, false, 'Alt+ArrowLeft must reach browser/page handlers');
+        assert.equal(chorded.stopImmediatePropagationCalled, false);
+    });
+
+    test('Meta+Space is not consumed as activation', () => {
+        const el = attachElement(
+            createElement({
+                tagName: 'button',
+                tabindex: '0',
+                rect: { x: 100, y: 100, width: 100, height: 50 },
+            })
+        );
+        let clickCount = 0;
+        el.click = () => clickCount++;
+        setActiveElement(el);
+        setRootAttr('data-spatnav-handler-id', '1');
+
+        const chorded = createKeyboardEvent({ key: ' ', timeStamp: 4000, metaKey: true });
+        handleKeyDown(chorded, createTestState([el], { handlerId: 1 }));
+        assert.equal(clickCount, 0);
+        assert.equal(chorded.preventDefaultCalled, false);
+    });
+
+    test('Shift+Arrow is still consumed as navigation (shift deliberately not exempted)', () => {
+        const el = attachElement(
+            createElement({
+                tagName: 'button',
+                tabindex: '0',
+                rect: { x: 100, y: 100, width: 100, height: 50 },
+            })
+        );
+        setActiveElement(el);
+        setRootAttr('data-spatnav-handler-id', '1');
+
+        const shifted = createKeyboardEvent({ key: 'ArrowRight', timeStamp: 5000, shiftKey: true });
+        handleKeyDown(shifted, createTestState([el], { handlerId: 1 }));
+        assert.equal(
+            shifted.stopImmediatePropagationCalled,
+            true,
+            'shift-chorded arrows keep spatial-nav semantics in the directional interface'
+        );
+    });
+});

@@ -266,7 +266,10 @@ function parseScrollSnapType(value: string): { axis: ScrollSnapAxis; strictness:
  * @param value - CSS scroll-snap-align value (e.g., "start", "center end")
  * @returns Parsed block and inline alignment
  */
-function parseScrollSnapAlign(value: string): { blockAlign: ScrollSnapAlign; inlineAlign: ScrollSnapAlign } {
+export function parseScrollSnapAlign(value: string): {
+    blockAlign: ScrollSnapAlign;
+    inlineAlign: ScrollSnapAlign;
+} {
     const normalized = value.toLowerCase().trim();
 
     if (!normalized || normalized === 'none') {
