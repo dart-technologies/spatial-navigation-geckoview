@@ -124,6 +124,14 @@ export function handleKeyDown(event: KeyboardEvent, state: SpatialNavState): voi
         return;
     }
 
+    // Escape/Back is a long-press cancellation trigger (v3.3.0 R2): the user
+    // reaching for dismissal mid-hold aborts the gesture. Runs before every
+    // other consideration so the trigger fires even when the key itself is
+    // not one this handler consumes.
+    if ((event.key === 'Escape' || event.key === 'BrowserBack') && state.longPressHold) {
+        cancelLongPressHold(state);
+    }
+
     // 1. Stale-handler guard — see file header.
     const myHandlerId = state.handlerId;
     // Routed through the type-checking safe helper (R19-03): a throwing or
@@ -188,8 +196,13 @@ export function handleKeyDown(event: KeyboardEvent, state: SpatialNavState): voi
     // "distant", not zero: zero-init would wrongly suppress the first press
     // after a clockless window once the clock recovers (the dt would be the
     // small positive time since the epoch, inside the suppression threshold).
+    // Null sentinel, not zero (v3.3.0 R1): zero is a VALID dt — two events
+    // genuinely inside one coarsened clock tick — so conflating it with
+    // "unknown" is exactly what kept the dt===0 duplicate hole open. The
+    // suppression comparison below treats null as distant and genuine
+    // zero-dt duplicates as suppressible.
     const timeSinceLast =
-        repeatNow !== null && state.lastRepeatKeyTime !== null ? repeatNow - state.lastRepeatKeyTime : 0;
+        repeatNow !== null && state.lastRepeatKeyTime !== null ? repeatNow - state.lastRepeatKeyTime : null;
 
     debugLog(log, `keydown #${callCount} key="${event.key}" handler=${myHandlerId} since=${timeSinceLast}ms`);
 
@@ -202,10 +215,34 @@ export function handleKeyDown(event: KeyboardEvent, state: SpatialNavState): voi
     // a text field; ordinary typing must always continue to the page.
     const isNavigationOrActivationKey =
         directionByKey[event.key] !== undefined || event.key === 'Enter' || event.key === ' ';
+    // v3.3.0 R1 — repeat discrimination. `event.repeat === true` is the
+    // platform's own attestation of held-key auto-repeat; hostile pages
+    // cannot forge it into a trusted event chain because synthetic dispatch
+    // is already dropped upstream as untrusted. Genuine held-key repeats
+    // (the dominant input frequency of a handheld remote — Android fires
+    // every 25–50ms, inside the 50ms threshold) must survive, or rail
+    // gliding is eaten whole. Trust adjudication: the suppression's residual
+    // purpose is bounding cost amplification from TRUSTED input (hardware
+    // bounce, host duplicate dispatch, injected-but-trusted streams), all of
+    // which arrive repeat:false — so the bypass surrenders nothing the layer
+    // actually defended. Held activation keys repeating into repeated
+    // activation matches platform semantics (KEYCODE_DPAD_CENTER repeats in
+    // Android; native buttons repeat-click on hold).
+    //
+    // dt===0 closure (lands WITH the discrimination per the PRD sequencing
+    // constraint — never before it, or genuine repeats on coarsened clocks
+    // would have been suppressed harder): two events reading the same
+    // coarsened-clock tick are inside the threshold just as surely as a 1ms
+    // gap. Genuine same-tick distinct presses are indistinguishable from
+    // duplicate dispatch on such clocks — the accepted cost of the
+    // threshold, unchanged in kind, and repeat:true input is immune either
+    // way now.
     if (
         isNavigationOrActivationKey &&
         event.key === state.lastRepeatKey &&
-        (repeatNow === null || (timeSinceLast < RAPID_REPEAT_THRESHOLD_MS && timeSinceLast > 0))
+        event.repeat !== true &&
+        (repeatNow === null ||
+            (timeSinceLast !== null && timeSinceLast >= 0 && timeSinceLast < RAPID_REPEAT_THRESHOLD_MS))
     ) {
         debugLog(log, `rapid repeat blocked: "${event.key}" within ${timeSinceLast}ms`);
         // R30-03: bound the null-clock policy — rotate the record so it can
@@ -241,6 +278,27 @@ export function handleKeyDown(event: KeyboardEvent, state: SpatialNavState): voi
             // typing keys must continue to propagate to the page.
             state.lastReportedModality = 'hardware-nav';
             event.stopImmediatePropagation();
+            const longPressThreshold = state.config.longPressThresholdMs;
+            if (longPressThreshold > 0 && activeElement) {
+                // Keyup-migration mode (v3.3.0 R2): activation resolves at
+                // keyup, never here. Repeat keydowns of an in-progress hold
+                // are swallowed whole — they carry no gesture information and
+                // their native repeat-activation must not fire.
+                if (event.repeat === true) {
+                    event.preventDefault();
+                    return;
+                }
+                // Null-clock polarity: when no honest monotonic reading exists
+                // the hold cannot be measured, so detection fails toward
+                // ordinary activation — exactly as if migration were off —
+                // rather than bricking the only activation path the user has.
+                if (intrinsicNow() === null) {
+                    handleActivationKey(event, state, myHandlerId);
+                    return;
+                }
+                beginLongPressHold(event, state, activeElement, myHandlerId);
+                return;
+            }
             handleActivationKey(event, state, myHandlerId);
         }
         return;
@@ -447,6 +505,153 @@ function isSafeToggleEscalation(toggle: Element, focused: Element): boolean {
     // controls, so budget exhaustion fails closed like a positive match.
     if (budget.nodes <= 0) return false;
     return safe;
+}
+
+// ---------------------------------------------------------------------------
+// Long-press gesture surface (v3.3.0 R2)
+// ---------------------------------------------------------------------------
+// Keyup-migration mode is active when `config.longPressThresholdMs > 0`:
+// activation moves from keydown to keyup so a hold can be measured. The
+// machine is purely event-driven — the threshold is measured by the timer
+// itself, never by comparing clock readings — so there is no writer/reader
+// clock-coherence surface beyond the informational `duration` detail field.
+// Cancellation triggers (each regression-tested): focus moving for any
+// reason, blur of the held element, visibilitychange, Escape/Back keydown,
+// DOM disconnect of the target, installation supersession, and hold
+// supersession by a new activation keydown. A cancelled hold is simply
+// cleared: the orphaned keyup then passes through harmlessly because the
+// keydown's preventDefault already disarmed native activation.
+
+/**
+ * Clear any active hold: cancel the pending timer and drop the record.
+ * Idempotent — safe to call from every cancellation trigger.
+ */
+function cancelLongPressHold(state: SpatialNavState): void {
+    const hold = state.longPressHold;
+    if (!hold) return;
+    if (hold.timerId !== null) {
+        clearTimeout(hold.timerId);
+    }
+    state.longPressHold = null;
+}
+
+/**
+ * Timer callback at threshold crossing. Validates every cancellation
+ * invariant that can change asynchronously, then dispatches the cancellable
+ * `spatialNavigationLongPress` event at the held element. A preventDefaulted
+ * event means the page owns the outcome — keyup must not activate.
+ */
+function fireLongPress(state: SpatialNavState, handlerId: number): void {
+    const hold = state.longPressHold;
+    if (!hold) return;
+    hold.timerId = null;
+    // Decision-point validation covers the asynchronous cancellation shapes:
+    // superseded installation, target disconnected, focus stolen without a
+    // focusin this listener world observed.
+    if (!isCurrentInstall(handlerId)) {
+        state.longPressHold = null;
+        return;
+    }
+    if (!hold.target.isConnected || getActiveElement() !== hold.target) {
+        state.longPressHold = null;
+        return;
+    }
+    const now = intrinsicNow();
+    const duration = now !== null && hold.startTime !== null ? Math.round(now - hold.startTime) : null;
+    hold.fired = true;
+    let event: CustomEvent;
+    try {
+        event = new CustomEvent('spatialNavigationLongPress', {
+            cancelable: true,
+            bubbles: true,
+            detail: { key: hold.key, duration, target: hold.target },
+        });
+    } catch {
+        // Hostile CustomEvent constructor — the gesture surface degrades to
+        // ordinary activation rather than throwing inside a timer.
+        return;
+    }
+    try {
+        hold.target.dispatchEvent(event);
+    } catch {
+        return;
+    }
+    if (event.defaultPrevented) {
+        hold.suppressActivation = true;
+    }
+}
+
+/**
+ * Begin hold tracking for an activation keydown in keyup-migration mode.
+ * The keydown is fully consumed (preventDefault disarms native activation,
+ * which Chromium arms at keydown for Enter and at keyup for Space) and no
+ * activation happens here — activation resolves at keyup.
+ */
+function beginLongPressHold(
+    event: KeyboardEvent,
+    state: SpatialNavState,
+    target: Element,
+    handlerId: number
+): void {
+    event.preventDefault();
+    // Supersede any existing hold — two activation keys cannot hold at once;
+    // the newer press owns the gesture surface.
+    cancelLongPressHold(state);
+    const now = intrinsicNow();
+    const hold = {
+        key: event.key,
+        target,
+        timerId: null as ReturnType<typeof setTimeout> | null,
+        fired: false,
+        suppressActivation: false,
+        startTime: now,
+    };
+    state.longPressHold = hold;
+    const threshold = state.config.longPressThresholdMs;
+    hold.timerId = setTimeout(() => {
+        // The timer only fires while this record is still the active hold —
+        // cancellation clears the timer, and supersession replaces the record.
+        if (state.longPressHold !== hold) return;
+        fireLongPress(state, handlerId);
+    }, threshold);
+}
+
+/**
+ * Keyup resolution of an active hold. Consumes the keyup whenever a hold
+ * existed (the gesture lifecycle is ours end-to-end); passes through
+ * untouched when none did, so non-migration behavior is bit-identical.
+ */
+export function handleKeyUp(event: KeyboardEvent, state: SpatialNavState, handlerId: number): void {
+    if (event.isTrusted === false) {
+        return;
+    }
+    const hold = state.longPressHold;
+    if (!hold || event.key !== hold.key) {
+        return;
+    }
+    if (!isCurrentInstall(handlerId)) {
+        state.longPressHold = null;
+        return;
+    }
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    state.longPressHold = null;
+    if (hold.timerId !== null) {
+        clearTimeout(hold.timerId);
+    }
+    // A fired-and-confirmed long-press belongs to the page — no activation.
+    if (hold.fired && hold.suppressActivation) {
+        debugLog(log, `long-press activation suppressed: "${hold.key}" was preventDefaulted`);
+        return;
+    }
+    // Focus or connectivity drift since keydown aborts the gesture rather
+    // than activating whatever context the input has drifted into.
+    if (!hold.target.isConnected || getActiveElement() !== hold.target) {
+        debugLog(log, `long-press keyup aborted: target drifted`);
+        return;
+    }
+    state.lastReportedModality = 'hardware-nav';
+    handleActivationKey(event, state, handlerId);
 }
 
 function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handlerId: number): void {
@@ -1159,6 +1364,42 @@ export function attachHandlers(state: SpatialNavState): void {
         true
     );
 
+    // Long-press keyup resolution (v3.3.0 R2). Attached unconditionally like
+    // keydown; the handler itself no-ops unless a hold is active, so
+    // non-migration installations see bit-identical behavior.
+    window.addEventListener(
+        'keyup',
+        function (e) {
+            if (!isCurrentInstall(capturedHandlerId)) {
+                return;
+            }
+            handleKeyUp(e, state, capturedHandlerId);
+        },
+        true
+    );
+
+    // Long-press cancellation triggers that arrive as their own events:
+    // focus moving anywhere (the 'focus' listener below covers focusin
+    // semantics in capture phase), blur of the held element, and page
+    // visibility loss. Each is cheap and idempotent — cancelLongPressHold
+    // no-ops when no hold exists.
+    window.addEventListener(
+        'blur',
+        function (e) {
+            if (!isCurrentInstall(capturedHandlerId)) return;
+            if (state.longPressHold && e.target === state.longPressHold.target) {
+                cancelLongPressHold(state);
+            }
+        },
+        true
+    );
+    document.addEventListener('visibilitychange', function () {
+        if (!isCurrentInstall(capturedHandlerId)) return;
+        if (document.hidden) {
+            cancelLongPressHold(state);
+        }
+    });
+
     window.addEventListener(
         'focus',
         function (e) {
@@ -1168,6 +1409,11 @@ export function attachHandlers(state: SpatialNavState): void {
             if (!isCurrentInstall(capturedHandlerId)) return;
             const target = e.target;
             if (target === window || target === document) return;
+            // Long-press cancellation: focus moving to anything other than the
+            // held element aborts the gesture (v3.3.0 R2 trigger).
+            if (state.longPressHold && target !== state.longPressHold.target) {
+                cancelLongPressHold(state);
+            }
             // Focus movement alone does not change selector eligibility, and
             // mutation observations already cover DOM changes. Only rescan when
             // focus lands on an element outside the cached list, and throttle

@@ -580,6 +580,7 @@ export function createTestState(
         visibilityMode: 'always',
         enableFocusPulse: false,
         boundaryScrollBehavior: 'scroll',
+        longPressThresholdMs: 0,
         observeMutations: true,
         observeScroll: true,
         mutationDebounce: 100,
@@ -643,6 +644,7 @@ export function createTestState(
         ),
         focusGroups: {},
         lastRepeatKeyTime: null,
+        longPressHold: null,
         lastRefreshTime: 0,
         focusableCount: focusables.length,
         previewEnabled: false,
@@ -707,6 +709,7 @@ export function createTestState(
 
 interface KeyboardEventOptions {
     key: string;
+    type?: 'keydown' | 'keyup';
     timeStamp?: number;
     bubbles?: boolean;
     ctrlKey?: boolean;
@@ -735,7 +738,7 @@ export function createKeyboardEvent(options: KeyboardEventOptions): SpyKeyboardE
         type: string,
         init?: KeyboardEventInit
     ) => KeyboardEvent;
-    const event = new Ctor('keydown', {
+    const event = new Ctor(options.type ?? 'keydown', {
         key: options.key,
         bubbles: options.bubbles ?? true,
         cancelable: true,

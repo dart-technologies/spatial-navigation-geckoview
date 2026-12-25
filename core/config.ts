@@ -124,6 +124,15 @@ export interface SpatialNavConfig {
      * legacy 3.0.x focus-exit-on-boundary behaviour.
      */
     boundaryScrollBehavior: BoundaryScrollBehavior;
+    /**
+     * Long-press detection threshold for activation keys, in milliseconds.
+     * `0` (default) disables the gesture surface entirely and preserves
+     * keydown activation exactly as v3.2.x. Any positive value enables
+     * keyup-migration mode: activation moves from keydown to keyup so a hold
+     * can be measured, values in (0, 200) clamp up to 200, and the ceiling
+     * is 3000. See PRD 0001 R2 for the activation-timing decision record.
+     */
+    longPressThresholdMs: number;
 
     // Dynamic content observation
     observeMutations: boolean;
@@ -340,6 +349,7 @@ export function getConfig(): SpatialNavConfig {
         observeMutations: userConfig.observeMutations !== false,
         observeScroll: userConfig.observeScroll !== false,
         mutationDebounce: userConfig.mutationDebounce ?? 100,
+        longPressThresholdMs: userConfig.longPressThresholdMs ?? 0,
         scrollThreshold: userConfig.scrollThreshold ?? 8,
 
         // Intersection observer (lazy-load support)
@@ -505,6 +515,7 @@ const NUMBER_KEYS = new Set([
     'overlapThreshold',
     'gridAlignmentTolerance',
     'minElementSize',
+    'longPressThresholdMs',
 ]);
 const BOOLEAN_KEYS = new Set([
     'observeMutations',
@@ -577,6 +588,9 @@ const NUMBER_RANGES: Record<string, { min: number; max: number }> = Object.assig
         overlayInnerGlowOpacity: { min: 0, max: 1 },
         // Observers and timers (DoS guard — caps at 5s except cache timeout at 1min)
         mutationDebounce: { min: 0, max: 5_000 },
+        // 0 is meaningful (disabled) and must survive validation; the
+        // enabled-range floor of 200 is applied in the merge step below.
+        longPressThresholdMs: { min: 0, max: 3_000 },
         scrollThreshold: { min: 0, max: 1_000 },
         virtualScrollDebounce: { min: 0, max: 5_000 },
         precomputeCacheTimeout: { min: 0, max: 60_000 },
@@ -841,9 +855,13 @@ export function validateUserConfig(input: unknown): PartialSpatialNavConfig {
         if (NUMBER_KEYS.has(key)) {
             if (typeof value === 'number' && Number.isFinite(value)) {
                 const range = NUMBER_RANGES[key];
-                (out as Record<string, unknown>)[key] = range
-                    ? Math.min(Math.max(value, range.min), range.max)
-                    : value;
+                let n = range ? Math.min(Math.max(value, range.min), range.max) : value;
+                // longPressThresholdMs enabled-range floor, single-sourced here
+                // so every merge path (init-time and runtime-patch) inherits it:
+                // positive values below 200ms would make every brush of a key a
+                // long-press; 0 means disabled and passes through untouched.
+                if (key === 'longPressThresholdMs' && n > 0 && n < 200) n = 200;
+                (out as Record<string, unknown>)[key] = n;
             } else {
                 log.warn(`config.${logKey}: expected finite number, got ${typeof value} — ignored`);
             }

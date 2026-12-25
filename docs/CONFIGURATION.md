@@ -36,7 +36,22 @@ or from setting observer debounces / cache timeouts to hostile extremes.
 | `scrollThreshold`        | `0` | `1000`  | `8`     |
 | `virtualScrollDebounce`  | `0` | `5000`  | `150`   |
 | `precomputeCacheTimeout` | `0` | `60000` | `500`   |
+| `longPressThresholdMs`   | `0` | `3000`  | `0`     |
 | `intersectionThreshold`  | `0` | `1`     | `0`     |
+
+`longPressThresholdMs` (v3.3.0+) enables the long-press gesture surface. `0`
+(default) disables it and preserves keydown activation exactly as v3.2.x. Any
+positive value enables **keyup-migration mode** — activation moves from keydown
+to keyup so a hold can be measured — with values in `(0, 200)` floored to `200`.
+When a held activation key crosses the threshold, a cancellable
+`spatialNavigationLongPress` CustomEvent (bubbles, `detail: {key, duration,
+target}`) dispatches at the focused element once per hold; a `preventDefault()`
+on that event suppresses keyup activation (the page owns the outcome), while an
+unhandled long-press degrades to ordinary activation. Cancellation triggers —
+focus moving, blur of the held element, `visibilitychange`, Escape/BrowserBack,
+DOM disconnect, installation supersession — abort the gesture without firing or
+activating. See `docs/prd/0001-media-launcher-playback-roadmap.md` R2 for the
+activation-timing decision record.
 
 `scrollThreshold` is **deprecated and a no-op**: retained for config compatibility only — scroll handling no longer consults it (see `navigation/handlers.ts`). It will be removed in the next major version.
 

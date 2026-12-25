@@ -158,6 +158,23 @@ export interface SpatialNavState {
     // measures dt=1..49 and is wrongly suppressed as a rapid repeat.
     lastRepeatKeyTime: number | null;
     lastRepeatKey: string;
+    /**
+     * Active long-press hold (v3.3.0 R2). Non-null only between an activation
+     * keydown in keyup-migration mode and its resolution (keyup, cancellation
+     * trigger, or hold supersession). The shape is deliberately flat and the
+     * state machine purely event-driven — no cross-domain clock comparisons:
+     * the threshold is measured by the timer itself, so there is no
+     * writer/reader coherence surface to audit beyond `startTime`, which
+     * feeds only the informational `duration` detail field.
+     */
+    longPressHold: {
+        key: string;
+        target: Element;
+        timerId: ReturnType<typeof setTimeout> | null;
+        fired: boolean;
+        suppressActivation: boolean;
+        startTime: number | null;
+    } | null;
     focusableCount: number;
 
     // Preview/animation state
@@ -296,6 +313,7 @@ export function getState(config: SpatialNavConfig): SpatialNavState {
     state.lastRefreshTime = state.lastRefreshTime || 0;
     state.lastRepeatKeyTime = state.lastRepeatKeyTime ?? null;
     state.lastRepeatKey = state.lastRepeatKey || '';
+    state.longPressHold = state.longPressHold ?? null;
     state.focusableCount = state.focusableCount || 0;
 
     // Preview/animation state
