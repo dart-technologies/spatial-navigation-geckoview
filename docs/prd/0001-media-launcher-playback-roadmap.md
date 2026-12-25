@@ -553,45 +553,71 @@ this PRD deliberately does not over-commit a two-major horizon.
 
 ## 7. Risks and mitigations
 
-| Risk                                                                                      | Mitigation                                                                                                                                                                       |
-| ----------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `event.repeat` is not faithfully delivered through the Android → GeckoView input pipeline | Verify in the Chromium harness first, then the ATV emulator lane at M3.3.3 (R1 step 3); if absent, the host contract specifies injection flags — do not ship heuristic guesswork |
-| Repeat bypass re-opens amplification costs                                                | Written trust adjudication in R1; the benchmark gate measures scan cost; rate-limiting fallback designed before merge                                                            |
-| Long-press conflicts with existing rapid-repeat suppression and event locking             | The state machine is designed against the locking machinery explicitly; adversarial review round required before merge                                                           |
-| Axis-scoped boundary addition (`contain-x`/`contain-y`) complicates group semantics       | Mini-RFC inside the sprint PR; if semantics fork grows past one new mode, defer to 4.0 config schema                                                                             |
-| Virtualization promises leak into sprint scope                                            | Sprint validates memory under _re-creation_ only; true position-identity memory is explicitly 5.0                                                                                |
-| Automotive input heterogeneity                                                            | AAOS lane is validation-only in this roadmap; unification is a 5.0 theme, not a promise                                                                                          |
+| Risk                                                                                      | Mitigation                                                                                                                                                                                          |
+| ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `event.repeat` is not faithfully delivered through the Android → GeckoView input pipeline | Verify in the Chromium harness first, then the ATV emulator lane at M3.3.3 (R1 step 3); if absent, the host contract specifies injection flags — do not ship heuristic guesswork                    |
+| Repeat bypass re-opens amplification costs                                                | Written trust adjudication in R1; the benchmark gate measures scan cost; rate-limiting fallback designed before merge                                                                               |
+| Long-press conflicts with existing rapid-repeat suppression and event locking             | The state machine is designed against the locking machinery explicitly; adversarial review round required before merge                                                                              |
+| Axis-scoped boundary addition (`contain-x`/`contain-y`) complicates group semantics       | Mini-RFC inside the sprint PR; if semantics fork grows past one new mode, defer to 4.0 config schema                                                                                                |
+| Virtualization promises leak into sprint scope                                            | Sprint validates memory under _re-creation_ only; true position-identity memory is explicitly 5.0                                                                                                   |
+| Automotive input heterogeneity                                                            | AAOS validation coverage and contract correctness pulled forward into v4.0 per owner resolution (open question 3); input-model _unification_ remains a later theme — validate, don't abstract early |
 
 ## 8. Open questions for the owner
 
-1. **Host keycode inventory.** Which Android keycodes do the target hosts
-   actually receive today? The media-key surface depends on what the
-   input pipeline delivers — needs a host-side audit before 4.0 M4.1.
-2. **Reference launcher.** Is there an existing internal launcher app to
-   integrate against for 4.0 M4.4, or is the fixture the reference?
-3. **AAOS priority.** How soon does the automotive passenger-display use
-   case need to be real? It is positioned as 5.0-era here; pull forward
-   if it is revenue-adjacent.
-4. **Breaking-change appetite.** v4.0 as drafted breaks config schema and
-   messaging protocol in the same release — split into two majors if
-   integrator migration cost is a concern.
-   ~~5. **Hardware access.**~~ **Resolved (owner decision):** no physical
-   Android TV rig exists. Validation ceiling is lanes of ascending
-   fidelity: happy-dom unit tests (logic), Playwright Chromium e2e
-   (engine-accurate input semantics), and the **Android TV emulator lane**
-   — which closes most of the hardware gap because the input pipeline code
-   path (Android InputReader → View dispatch → GeckoView injection) is
-   identical in emulator and physical devices; only physical remote/CEC
-   delivery quirks escape, and those are peripheral to the design
-   questions. Per machine constraints (one emulator at a time, 8 GB), the
-   emulator lane is a scripted-but-manual milestone checkpoint at M3.3.3
-   and M4.4 — never a per-PR gate. Consequences already applied in-line:
-   R1's repeat-flag verification uses the emulator lane at M3.3.3 with the
-   rate-limiting fallback mandatory; the transient-user-activation
-   experiment (R2) runs in Chromium + Gecko desktop with no Android
-   dependency; host-injection timestamp behavior becomes an emulator-lane
-   test case (adb-injected rapid keyevents, observed delivered
-   timestamps).
+~~1. **Host keycode inventory.**~~ **Resolved (owner decision, 2026-12-25 —
+audit executed empirically against both host trees).** The inventory is no
+longer hypothetical: `react-native-geckoview` handles DPAD×4/ENTER plus the
+AAOS rotary surface (SYSTEM_NAVIGATION×4, NAVIGATE_PREVIOUS/NEXT, ROTATE)
+and exposes host-configurable media-transport interception
+(`interceptedMediaCommands`); `flutter_geckoview` **consumes DPAD/ENTER/
+HOME natively** and re-injects navigation into JS — keys never reach the
+page as platform keyevents on that host. The load-bearing consequence for
+v4.0: R1's repeat-discrimination assumes trusted `repeat:true` keydowns
+reach the page, which holds only where the host does not consume-and-
+re-inject — and re-injected keys are exactly the "host-pipeline injection"
+residual in the R1 threat model. **The v4.0 input contract must therefore
+specify injection-fidelity requirements per host surface (repeat flags,
+timestamps, trustedness) rather than assuming platform delivery, and the
+contract documentation is surface-aware from v4.0 — AAOS hosts must not
+integrate against assumptions the roadmap later breaks.** The media-key
+routing table (4.0 M4.1) is written against this inventory.
+~~2. **Reference launcher.**~~ **Resolved (owner decision, 2026-12-25):**
+the fixture remains the regression reference — hermetic, mutation-proven,
+CI-runnable, zero-navigation-code proof of API sufficiency. The soak gate
+(RELEASING.md) designates the hosts' real launcher surfaces as the
+integration-fidelity reference. No second synthetic reference is built;
+the two lanes answer the two different questions.
+~~3. **AAOS priority.**~~ **Resolved (owner decision, 2026-12-25): pulled
+forward.** The automotive passenger-display case does not wait for the
+5.0 era. Consequences: AAOS enters the v4.0 validation sequence (emulator
+lane per the machine constraints, with the documented AAOS flake
+mitigations — same-binary control runs, widened assertion windows), and
+the surface-aware input contract of resolution 1 becomes the integration
+surface AAOS hosts build against. Rotary-heterogeneity _unification_
+remains a later design theme; what pulls forward is validation coverage
+and contract correctness, not premature input-model abstraction.
+~~4. **Breaking-change appetite.**~~ **Resolved (owner decision, 2026-12-25):
+single v4.0 major.** Config schema and messaging protocol break together;
+the migration guide is scoped to the two known hosts (the shim investment
+of a split does not pay at n=2, and the atomic break keeps the design
+coherent). Revisit only if a third integrator appears before v4.0 ships.
+~~5. **Hardware access.**~~ **Resolved (owner decision):** no physical
+Android TV rig exists. Validation ceiling is lanes of ascending
+fidelity: happy-dom unit tests (logic), Playwright Chromium e2e
+(engine-accurate input semantics), and the **Android TV emulator lane**
+— which closes most of the hardware gap because the input pipeline code
+path (Android InputReader → View dispatch → GeckoView injection) is
+identical in emulator and physical devices; only physical remote/CEC
+delivery quirks escape, and those are peripheral to the design
+questions. Per machine constraints (one emulator at a time, 8 GB), the
+emulator lane is a scripted-but-manual milestone checkpoint at M3.3.3
+and M4.4 — never a per-PR gate. Consequences already applied in-line:
+R1's repeat-flag verification uses the emulator lane at M3.3.3 with the
+rate-limiting fallback mandatory; the transient-user-activation
+experiment (R2) runs in Chromium + Gecko desktop with no Android
+dependency; host-injection timestamp behavior becomes an emulator-lane
+test case (adb-injected rapid keyevents, observed delivered
+timestamps).
 
 ## 9. Process notes
 
