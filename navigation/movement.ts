@@ -34,6 +34,7 @@ import type {
     FocusableEntry,
     PrecomputedTargets as PrecomputedTargets_State,
 } from '../core/state';
+import { toPageVisibleDetail } from '../utils/events';
 
 const log = createLogger('Movement');
 
@@ -640,11 +641,11 @@ export function moveInDirection(
                 // wrapper-side suppress-on-exit listener fires.
                 try {
                     const exitEvent = new CustomEvent('spatialNavigationExit', {
-                        detail: {
+                        detail: toPageVisibleDetail({
                             direction: direction.name,
                             inTrap: !!trapInfo,
                             trapInfo: trapInfo,
-                        },
+                        }),
                         bubbles: true,
                         cancelable: false,
                     });

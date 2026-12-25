@@ -1398,3 +1398,46 @@ describe('R2 long-press: config validation', () => {
         assert.equal(normal.longPressThresholdMs, 600);
     });
 });
+
+describe('R2 cross-world detail adapter', () => {
+    test('passes through untouched when cloneInto is absent (same-world)', async () => {
+        const { toPageVisibleDetail } = await import('../utils/events');
+        const detail = { key: 'Enter', duration: 300, target: null };
+        assert.equal(toPageVisibleDetail(detail), detail, 'same-world builds pay zero cost');
+    });
+
+    test('cloneInto branch invokes the page-compartment clone with wrapReflectors', async () => {
+        const { toPageVisibleDetail } = await import('../utils/events');
+        const detail = { key: 'Enter', duration: 300 };
+        const cloned = { key: 'Enter', duration: 300 };
+        let sawOptions: unknown = null;
+        (globalThis as { cloneInto?: unknown }).cloneInto = (
+            value: unknown,
+            scope: unknown,
+            options: unknown
+        ) => {
+            sawOptions = options;
+            return cloned;
+        };
+        try {
+            const result = toPageVisibleDetail(detail);
+            assert.equal(result, cloned, 'the page-compartment clone is what gets dispatched');
+            assert.deepEqual(sawOptions, { wrapReflectors: true });
+        } finally {
+            delete (globalThis as { cloneInto?: unknown }).cloneInto;
+        }
+    });
+
+    test('a throwing cloneInto degrades to the unadapted payload — never worse than pre-adapter', async () => {
+        const { toPageVisibleDetail } = await import('../utils/events');
+        const detail = { key: 'Enter' };
+        (globalThis as { cloneInto?: unknown }).cloneInto = () => {
+            throw new Error('unsupported reflector');
+        };
+        try {
+            assert.equal(toPageVisibleDetail(detail), detail);
+        } finally {
+            delete (globalThis as { cloneInto?: unknown }).cloneInto;
+        }
+    });
+});

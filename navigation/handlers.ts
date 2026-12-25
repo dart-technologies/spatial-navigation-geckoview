@@ -52,6 +52,7 @@ import type { BrowserRuntime } from '../globals';
 import type { SimulateClickMessage } from '../messaging/types';
 
 import { scheduleOverlayUpdate, storePositionHint } from '../utils/focus-helpers';
+import { toPageVisibleDetail } from '../utils/events';
 export { scheduleOverlayUpdate, storePositionHint };
 
 const log = createLogger('Handlers');
@@ -564,7 +565,7 @@ function fireLongPress(state: SpatialNavState, handlerId: number): void {
         event = new CustomEvent('spatialNavigationLongPress', {
             cancelable: true,
             bubbles: true,
-            detail: { key: hold.key, duration, target: hold.target },
+            detail: toPageVisibleDetail({ key: hold.key, duration, target: hold.target }),
         });
     } catch {
         // Hostile CustomEvent constructor — the gesture surface degrades to

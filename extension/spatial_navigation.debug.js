@@ -7563,6 +7563,42 @@ body *:focus, body *:focus-visible {
      * Spec: https://drafts.csswg.org/css-nav-1/#events-navigationevent
      */
     /**
+     * Cross-world detail adapter (Gecko isolated-world visibility).
+     *
+     * When the extension runs as a WebExtension content script in Gecko, it lives
+     * in an isolated compartment: plain JavaScript objects it creates reach page
+     * listeners only through Xray vision, which exposes none of their custom
+     * properties. Every page-facing CustomEvent detail — `navbeforefocus`,
+     * `navnotarget`, `spatialNavigationExit`, `spatialNavigationLongPress` — is
+     * such an object, so in that delivery mode page listeners would read
+     * `event.detail.key` (or `.dir`, `.direction`) as undefined and the contract
+     * silently breaks: a cancellable gesture the page cannot inspect can never be
+     * deliberately cancelled. Chromium delivery and direct page-world injection
+     * are single-compartment and unaffected. Both local harnesses are same-world
+     * too, so the defect class is invisible to unit and Chromium e2e — correctness
+     * here is by construction against documented Gecko behavior (MDN Xray vision
+     * / cloneInto), with Gecko verification in the emulator lane.
+     *
+     * `cloneInto` with `wrapReflectors` clones the payload into the page
+     * compartment; DOM element values (target/relatedTarget/escapeElement/
+     * trapElement/trapInfo) cross as reflector wrappers, which is exactly what
+     * page listeners expect. Absent `cloneInto` (same-world builds) the payload
+     * passes through untouched at zero cost. A cloning failure degrades to the
+     * unadapted payload — no worse than the pre-adapter behavior in that engine.
+     */
+    function toPageVisibleDetail(detail) {
+        const cloneInto = globalThis.cloneInto;
+        if (typeof cloneInto !== 'function') {
+            return detail;
+        }
+        try {
+            return cloneInto(detail, window, { wrapReflectors: true });
+        }
+        catch {
+            return detail;
+        }
+    }
+    /**
      * Dispatch a standard navigation event.
      *
      * @param type - Event type ('navbeforefocus' or 'navnotarget')
@@ -7595,7 +7631,7 @@ body *:focus, body *:focus-visible {
         const event = new CustomEvent(type, {
             bubbles: true,
             cancelable: true,
-            detail: detail,
+            detail: toPageVisibleDetail(detail),
         });
         return target.dispatchEvent(event);
     }
@@ -8877,11 +8913,11 @@ body *:focus, body *:focus-visible {
                     // wrapper-side suppress-on-exit listener fires.
                     try {
                         const exitEvent = new CustomEvent('spatialNavigationExit', {
-                            detail: {
+                            detail: toPageVisibleDetail({
                                 direction: direction.name,
                                 inTrap: !!trapInfo,
                                 trapInfo: trapInfo,
-                            },
+                            }),
                             bubbles: true,
                             cancelable: false,
                         });
@@ -10585,7 +10621,7 @@ body *:focus, body *:focus-visible {
             event = new CustomEvent('spatialNavigationLongPress', {
                 cancelable: true,
                 bubbles: true,
-                detail: { key: hold.key, duration, target: hold.target },
+                detail: toPageVisibleDetail({ key: hold.key, duration, target: hold.target }),
             });
         }
         catch {
