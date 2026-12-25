@@ -837,12 +837,17 @@ function boundedLogKey(key: string): string {
 function isValidRestingSelector(value: string): boolean {
     if (value.length > 128) return false;
     // Chrome exclusion — the extension's own nodes must never be the resting
-    // target: focus resting on invisible chrome is focus stranded.
+    // target: focus resting on invisible chrome is focus stranded. NOTE: this
+    // regex is bypassable via CSS escapes/structural selectors; the load-bearing
+    // chrome safety actually comes transitively from the use-time eligibility
+    // check in ensureValidFocus (the resting element must already be a tracked
+    // focusable). Do not rely on this regex alone in future edits.
     if (/spatnav|spatial-navigation|flutter-focus/i.test(value)) return false;
-    // Complexity cap: count combinators + pseudo-classes as a cheap proxy —
-    // deep selector programs are a scan-cost and a smell in config.
-    const complexity = (value.match(/[\s>+~]|::?/g) || []).length;
-    return complexity <= 4;
+    // Complexity cap: reuse the hardened scanner (quote-masking, escape/comment
+    // rejection, nesting depth) rather than a regex approximation — the cheap
+    // proxy both false-rejected legitimate quoted spaces and false-accepted
+    // :has()/escape/comment attacks already defeated elsewhere in this file.
+    return !hasHighComplexitySelector(value);
 }
 
 export function validateUserConfig(input: unknown): PartialSpatialNavConfig {

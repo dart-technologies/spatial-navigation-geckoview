@@ -1467,6 +1467,26 @@ describe('R6 slider pass-through', () => {
         assert.equal(up.stopImmediatePropagationCalled, true, 'cross-axis arrow navigates away');
     });
 
+    test('role=spinbutton passes vertical through (value axis) and horizontal navigates away', () => {
+        const spin = attachElement(
+            createElement({ tagName: 'div', rect: { x: 0, y: 0, width: 100, height: 30 } })
+        );
+        spin.setAttribute('role', 'spinbutton');
+        spin.setAttribute('tabindex', '0');
+        setActiveElement(spin);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const state = createTestState([spin], { handlerId: 1 });
+
+        const up = createKeyboardEvent({ key: 'ArrowUp', timeStamp: 100 });
+        handleKeyDown(up, state);
+        assert.equal(up.stopImmediatePropagationCalled, false, 'vertical is the spinbutton value axis');
+        assert.equal(up.preventDefaultCalled, false);
+
+        const right = createKeyboardEvent({ key: 'ArrowRight', timeStamp: 200 });
+        handleKeyDown(right, state);
+        assert.equal(right.stopImmediatePropagationCalled, true, 'horizontal exits the spinbutton');
+    });
+
     test('aria-orientation=vertical inverts the pass-through axis on role=slider', () => {
         const slider = attachElement(
             createElement({ tagName: 'div', rect: { x: 0, y: 0, width: 30, height: 200 } })
@@ -1562,13 +1582,26 @@ describe('R4 resting-element recovery', () => {
             validateUserConfig({ focusRestingElement: '#spatnav-overlay' }).focusRestingElement,
             undefined
         );
+        // over-complex per the hardened scanner's actual classes — the scanner
+        // deliberately accepts plain descendant chains (cheap for querySelector)
+        // while rejecting the injection/structural attack surface
         assert.equal(
-            validateUserConfig({ focusRestingElement: 'a b c d e f g' }).focusRestingElement,
+            validateUserConfig({ focusRestingElement: ':has(> a b c)' }).focusRestingElement,
             undefined
         );
         assert.equal(
+            validateUserConfig({ focusRestingElement: 'div:nth-child(2 of .x)' }).focusRestingElement,
+            undefined
+        );
+        // quoted spaces are legitimate — the scanner masks quoted segments,
+        // which the count-heuristic it replaced false-rejected
+        assert.equal(
             validateUserConfig({ focusRestingElement: '#player-root' }).focusRestingElement,
             '#player-root'
+        );
+        assert.equal(
+            validateUserConfig({ focusRestingElement: 'div[title="a b c"]' }).focusRestingElement,
+            'div[title="a b c"]'
         );
     });
 });

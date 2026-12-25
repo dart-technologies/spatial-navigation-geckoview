@@ -1026,6 +1026,79 @@ describe('R3 axis-scoped containment', () => {
         assert.equal(findBoundaryScopedGroup(full, boundaryModesForAxis('y', false)), full);
     });
 
+    test('P0 regression: attribute parser accepts contain-x/contain-y — the canonical rail markup', () => {
+        // Review round: parseFocusGroupAttribute silently dropped the axis-scoped
+        // modes, degrading data-focus-group="rail-1; boundary=contain-x;enterMode=last"
+        // to boundary=exit — R3 was dead from declarative markup while direct-
+        // constructor tests passed. This is the wiring test that was missing.
+        const parsed = parseFocusGroupAttribute('rail-1; boundary=contain-x;enterMode=last');
+        assert.ok(parsed, 'canonical markup parses');
+        assert.equal(parsed!.options.boundary, 'contain-x', 'contain-x survives the attribute path');
+        assert.equal(parsed!.options.enterMode, 'last');
+
+        const parsedY = parseFocusGroupAttribute('vlist; boundary=contain-y');
+        assert.equal(parsedY!.options.boundary, 'contain-y', 'contain-y survives the attribute path');
+
+        // invalid values still degrade rather than casting through
+        const bad = parseFocusGroupAttribute('rail; boundary=contain-z');
+        assert.equal(bad!.options.boundary, undefined, 'invalid boundary is dropped, not cast');
+    });
+
+    test('wiring integration: contain-x blocks horizontal escape but vertical navigation succeeds through scoring', () => {
+        // The primitive tests pin findBoundaryScopedGroup/canExit; this one
+        // proves the consumption wiring in findDirectionalCandidate actually
+        // scopes candidates per-axis (review-demanded).
+        const railContainer = attachElement(createElement({ tagName: 'div' }));
+        const m1 = createElement({ tagName: 'button', rect: { x: 100, y: 100, width: 80, height: 30 } });
+        const m2 = createElement({ tagName: 'button', rect: { x: 200, y: 100, width: 80, height: 30 } });
+        railContainer.appendChild(m1);
+        railContainer.appendChild(m2);
+        // escape targets OUTSIDE the rail container: horizontal and vertical
+        const rightOut = attachElement(
+            createElement({ tagName: 'button', rect: { x: 400, y: 100, width: 80, height: 30 } })
+        );
+        const belowOut = attachElement(
+            createElement({ tagName: 'button', rect: { x: 100, y: 300, width: 80, height: 30 } })
+        );
+
+        const state = createTestState([m1, m2, rightOut, belowOut]);
+        state.focusGroups = Object.create(null) as Record<string, FocusGroup>;
+        const rail = new FocusGroup('rail', railContainer, { boundary: 'contain-x' });
+        state.focusGroups.rail = rail;
+        state.focusables[0]!.groupId = 'rail';
+        state.focusables[1]!.groupId = 'rail';
+
+        // horizontal inside the rail still works
+        assert.equal(
+            findDirectionalCandidate(0, directionByName.right, state)?.data.element,
+            m2,
+            'horizontal movement inside the rail is unaffected'
+        );
+        // horizontal escape beyond the rail end is blocked by containment
+        state.currentIndex = 1;
+        const blockedRight = findDirectionalCandidate(1, directionByName.right, state);
+        assert.notEqual(
+            blockedRight?.data.element,
+            rightOut,
+            'horizontal escape to outside the rail container is confined'
+        );
+        // vertical escape from inside the rail succeeds — the axis contract
+        assert.equal(
+            findDirectionalCandidate(0, directionByName.down, state)?.data.element,
+            belowOut,
+            'vertical movement exits freely under contain-x'
+        );
+
+        // inverse check: contain-y must block the vertical escape instead
+        rail.options.boundary = 'contain-y';
+        const blockedDown = findDirectionalCandidate(0, directionByName.down, state);
+        assert.notEqual(
+            blockedDown?.data.element,
+            belowOut,
+            'vertical escape is confined under contain-y (control for axis correctness)'
+        );
+    });
+
     test('invalid boundary values still degrade to exit', async () => {
         const { FocusGroup } = await import('../core/focus_group');
         const group = new FocusGroup('bad', document.createElement('div'), {
