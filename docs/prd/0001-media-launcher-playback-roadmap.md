@@ -6,7 +6,7 @@
 | **Author**   | Devin (Dart Software Factory)                                                                   |
 | **Date**     | 2026-12-19                                                                                      |
 | **Product**  | `@dart-technologies/spatial-navigation-geckoview`                                               |
-| **Baseline** | v3.2.0 + hardening arc (main @ `2619770`)                                                       |
+| **Baseline** | v3.2.0 + hardening arc (main @ `0ffbe70`, incl. the baseline hardening patch)                   |
 | **Scope**    | Next sprint (detailed) + versioning roadmap through two subsequent major releases (directional) |
 
 ---
@@ -160,8 +160,16 @@ keys. Android key-repeat for a held D-pad key typically starts after a
 ~400–500 ms delay and then fires every 25–50 ms — meaning the current
 suppression treats _genuine held-key input as hostile input_ and swallows
 most of it. Rail gliding (UC1) is effectively broken on real hardware
-today. The suppression exists because hostile pages can synthesize
-amplified key streams — the fix must discriminate, not remove.
+today.
+
+**Corrected threat model (amendment).** The suppression does not meaningfully
+defend against synthetic `new KeyboardEvent(...)` amplification — those events
+carry `isTrusted === false` and are dropped upstream of the threshold
+entirely. What it actually bounds is cost amplification from _trusted_ input:
+host-pipeline duplicate dispatch, hardware contact bounce, and injected-but-
+trusted key streams from embedding layers. Any of those can arrive faster
+than navigation costs can absorb. The fix must discriminate genuine held-key
+repeat within the trusted channel, not remove the bound.
 
 **Design.** Browsers and embedded platforms set `KeyboardEvent.repeat =
 true` on genuine auto-repeated key events; hostile synthetic dispatch
@@ -172,14 +180,22 @@ untrusted at the dispatch level_. The discrimination architecture:
    they are the platform's own attestation of held-key state.
 2. The suppression continues to apply to `repeat === false` bursts, which
    is where synthetic amplification actually lives.
-3. Verify `repeat` semantics in both lanes of the input pipeline: the
-   Playwright/Chromium e2e harness (validates the engine-side contract)
-   and, critically, the GeckoView on-device path where Android key events
-   are injected into Gecko — if the embedded input chain drops the flag
-   (a real risk in host pipelines), the host integration contract must
-   specify it, and the fallback heuristic is direction-key rate-limiting
-   at a _navigation-cost_ budget rather than a flat suppression.
-4. The hostile-input analysis must be re-adjudicated in writing: does
+3. Verify `repeat` semantics in lanes of ascending fidelity: the
+   Playwright/Chromium e2e harness first (validates the engine-side
+   contract), then the Android TV emulator lane at M3.3.3 (validates the
+   Android input pipeline → GeckoView injection path, which runs the same
+   input code as physical devices). If the embedded chain drops the flag
+   — unverifiable until the emulator lane runs — the host integration
+   contract must specify injection flags, and **the direction-key
+   rate-limiting fallback design is mandatory, not optional**: the ship
+   decision cannot depend on emulator-unverified assumptions.
+4. **Sequencing constraint (load-bearing).** The residual
+   `timeSinceLast === 0` hole in the coalesced-clock path must be closed
+   only _with or after_ this discrimination lands: closing it first makes
+   genuine held-key input on coarsened-clock embeds suppress _harder_
+   than today. The dt===0 acceptance criterion is part of this
+   requirement precisely because the two changes share a landing order.
+5. The hostile-input analysis must be re-adjudicated in writing: does
    trusting `repeat` re-open anything? (Answer to verify: hostile pages
    cannot set `repeat: true` into a _trusted_ event chain — synthetic
    events are already excluded from privileged behavior wholesale; the
@@ -206,21 +222,56 @@ today integrators must reimplement detection per-page against key events
 the extension partially consumes.
 
 **Design.** Extension-level long-press detection with an event surface,
-not a page-level reinvention:
+not a page-level reinvention. **Corrected premise (amendment): activation
+fires on keyDOWN today, not keyup** — so "keyup before threshold = ordinary
+activation" is not a design option without a migration decision, and the
+two shapes must be adjudicated explicitly:
 
-- The extension already owns keydown/keyup lifecycle for activation keys.
-  Add `longPressThresholdMs` (default 600 ms) config; when an activation
-  key is held past threshold, dispatch a cancellable
-  `spatialNavigationLongPress` CustomEvent at the focused element with
-  the original key identity — once per hold, at threshold crossing, with
-  repeat events in between not re-firing it.
+- **Option (a) — keyup migration:** activation moves from keydown to keyup
+  for activation keys, making pre-threshold keyup the natural ordinary-
+  activation path. Cost: changes the activation timing contract every
+  integrator currently observes; transient user activation state (which
+  gates platform APIs like fullscreen and playback) must be verified to
+  survive the keyup boundary in Chromium _and_ Gecko desktop before this
+  shape is implementable — **that experiment is a blocking task, not a
+  checkbox.**
+- **Option (b) — concurrent gesture:** activation stays on keydown; a
+  long-press that crosses threshold retroactively labels the gesture, and
+  the page learns to ignore the initial activation for held presses. Cost:
+  the activation side effect already happened — acceptable for context
+  menus that replace state, wrong for irreversible actions.
+- **Decision required (owner, §8):** the recommendation is keyup-migration
+  as opt-in via `longPressThresholdMs > 0` (default `0` = off in v3.3.0,
+  preserving keydown activation), evaluating a platform-convergence default
+  for v4.0 pending the experiment. Do not commit the `tv` preset to global
+  keyup activation in this sprint.
+
+Whichever shape: when an activation key is held past threshold, dispatch a
+cancellable `spatialNavigationLongPress` CustomEvent at the focused element
+with the original key identity — once per hold, at threshold crossing, with
+repeat events in between not re-firing it. `longPressThresholdMs` clamps to
+200–3000 ms, default 600 ms when enabled.
+
 - Directional long-press does _not_ emit this event; directional holding
   is accelerated traversal (R1), and conflating the two would misfire
   context menus during rail glides.
-- Keyup before threshold = ordinary activation, unchanged. The detection
-  state machine must respect the existing event-lock ownership machinery
-  (one installation, atomic lock) and the hostile-input rules (synthetic
-  keydown/keyup pairs cannot simulate holds — the existing
+- Cancellation triggers — the timer dies without firing on: `blur` of the
+  held element, `visibilitychange`, focus moving for any reason, Escape/Back
+  keydown, DOM disconnect of the target, or installation supersession. Each
+  is a regression test; a long-press that outlives its context is the
+  gesture equivalent of a stranded write.
+- `preventDefault` semantics are specified: a cancelled long-press event
+  suppresses nothing retroactively under option (b) and suppresses keyup
+  activation under option (a) — the exact contract follows the activation
+  decision and must be written into the implementation PR description.
+- Null-clock polarity: when the intrinsic monotonic clock is unavailable,
+  detection must fail toward ordinary activation (never brick pressing OK)
+  — a timer that cannot measure time does not exist, and the keydown path
+  proceeds exactly as if long-press were disabled. Same polarity class as
+  the null-sentinel migration in the baseline hardening patch.
+- The detection state machine must respect the existing event-lock
+  ownership machinery (one installation, atomic lock) and the hostile-input
+  rules (synthetic keydown/keyup pairs cannot simulate holds — the existing
   trusted-event gates already cover this; extend the regression tests).
 - Timer hygiene: the long-press timer uses the intrinsic monotonic clock
   domain — this is exactly the writer/reader coherence class the factory
@@ -246,18 +297,35 @@ should get correct rail behavior from markup patterns, not bespoke wiring.
 **Design.**
 
 1. **Rail markup contract** — document and validate the canonical
-   pattern: container `data-focus-group="rail-N;boundary=contain;
-remember=true"`, tiles as focusable members, horizontal-only override
-   via group-level axis hints where supported (investigate: boundary
-   behavior already suppresses exits; vertical escape _within_ a rail is
-   desirable — the contract is "contain horizontally, free vertically,"
-   which may need a new boundary mode `contain-axis`).
-2. **Edge behavior verification** — at rail end with `boundary=contain`,
-   focus stays; with wrap, focus wraps to the rail start _without_
-   scrolling the page vertically (scroll-into-view must remain
-   horizontal-only within the rail container — verify `block: 'nearest'`
-   propagation).
-3. **Scroll alignment** — validate the existing CSS snap alignment path
+   pattern. Corrected example (amendment — the original draft was
+   non-functional on two counts): `remember` is inert without
+   `enterMode=last`, and `boundary=contain` is direction-agnostic, so it
+   traps vertical escape — the opposite of rail ergonomics. The contract
+   is "contain horizontally, free vertically," which requires the
+   axis-scoped boundary below:
+
+   ```
+   data-focus-group="rail-N;boundary=contain-x;enterMode=last"
+   ```
+
+   **Axis-scoped containment is elevated from "investigate" to a required
+   mini-RFC for M3.3.1 (amendment).** Recommended shape: extend the
+   `boundary` enum with `contain-x`/`contain-y` (single attribute, minimal
+   parser change) rather than adding `boundaryX=` keys — it composes with
+   the existing chain-walk machinery without a second lookup dimension,
+   and the v4.0 schema can relabel later. The mini-RFC lands inside the
+   sprint PR; if the semantics fork grows past one new mode, defer to the
+   4.0 config schema instead.
+
+2. **Edge behavior verification** — at rail end with `boundary=contain-x`,
+   focus stays horizontally but vertical exit works; with wrap, focus wraps
+   to the rail start. The scroll-integrity half of this concern is already
+   closed: the baseline hardening patch scoped scroll-snap alignment to the
+   snap container with the cross axis pinned `nearest` (horizontal rail
+   steps can no longer vertically re-center the page) — the sprint verifies
+   that behavior end-to-end in launcher geometry rather than assuming it.
+3. **Scroll alignment** — validate the scoped snap-alignment path (post-
+   hardening patch: container-scoped, physical-axis, ownership-aware)
    against real launcher geometry: partially-visible peek tiles must be
    reachable without double-press; the scroll must settle predictably so
    tile N+1 is always the geometric winner of Right.
@@ -285,15 +353,36 @@ should return focus to a defined resting state; and a media-key press
 with hidden overlay should both show it _and_ act.
 
 **Design.** Integrator-facing focus orchestration primitives rather than
-extension-internal magic: the launcher controls its overlay lifecycle;
-what the extension must guarantee is (a) deterministic focus recovery
-when the focused control becomes ineligible, (b) correct modal/trap
-behavior while the overlay is visible, (c) documented sequencing so the
+extension-internal magic: the launcher controls its overlay lifecycle.
+Corrected premises (amendment):
+
+- **`ensureValidFocus` is lazy today** — recovery runs when the next
+  keypress finds focus invalid, not when invalidation happens. The
+  recovery contract must be specified explicitly: lazy recovery means
+  focus can sit invisible between hide and the next input; proactive
+  recovery (on mutation-observer convergence) costs scan work on every
+  overlay cycle. Sprint decision required, with lazy-plus-documented-
+  sequencing as the recommended baseline and proactive as opt-in.
+- **A div-based playback overlay is not trapped.** `focusTrapDetection`
+  is `:modal` enforcement plus heuristic close-control detection — unless
+  the overlay uses `showModal()` or declarative group containment, arrows
+  can navigate out of it onto the dimmed background. The markup contract
+  must say which, and the fixture must use the documented pattern.
+- **`focusRestingElement` needs validation rules**, not just a selector:
+  selector-complexity cap and length cap (the hostile-input discipline
+  applies to config surfaces too), extension-chrome exclusion, and an
+  eligibility check at use time — a resting element that is itself
+  ineligible must degrade to ordinary recovery, not strand focus harder.
+
+What the extension must guarantee is (a) deterministic focus recovery
+when the focused control becomes ineligible under the specified recovery
+contract, (b) correct modal/trap behavior while the overlay is visible
+_given the documented markup pattern_, (c) documented sequencing so the
 launcher's show/hide code triggers scan convergence without racing the
 mutation debounce. Sprint scope is validation + documentation + fixing
-the gaps the validation exposes — with one deliberate feature: a
-`focusRestingElement` config/selector defining where focus rests when
-nothing else is valid (playback surface root).
+the gaps the validation exposes — with one deliberate feature: the
+`focusRestingElement` config defining where focus rests when nothing else
+is valid (playback surface root), validated as above.
 
 **Acceptance criteria.**
 
@@ -309,17 +398,68 @@ nothing else is valid (playback surface root).
 The sprint's regression-proof artifact is a realistic launcher fixture.
 
 **Design.** A new `e2e/fixtures/launcher.html`: three virtualized-ish
-rails, a playback detail page with auto-hiding transport overlay, a seek
-bar, a context-menu long-press surface, remote-key simulation helpers.
-The fixture becomes the permanent home of media-launcher e2e and the
-reference integration Marisol copies.
+rails (one RTL, exercising physical-direction correctness), a playback
+detail page with auto-hiding transport overlay (CSS-hidden cycles _and_
+rapid show/hide cycling, the benign-invalidating stress shape), a native
+range-input seek bar, a context-menu long-press surface, a
+duplicate-group-ID virtualization swap lane (rail re-rendered with the
+same group id and recycled element identities — the memory-under-
+recreation validation), an `Alt+ArrowLeft` pass-through assertion, and
+remote-key simulation helpers. The fixture becomes the permanent home of
+media-launcher e2e and the reference integration Marisol copies. Bundle-
+size headroom note: fixtures are served unminified in the e2e lane and do
+not count against extension bundle budgets, but the _production code_ the
+sprint adds (pass-through, long-press, axis boundaries) does — expect one
+audit-trailed budget bump and pre-announce it in the sprint PR.
 
 **Acceptance criteria.**
 
-- All R1–R4 acceptance tests live in this fixture.
+- All R1–R4 and R6 acceptance tests live in this fixture.
 - Fixture does not geometrically perturb the existing behavior fixture
   (the lesson from the slotted-modal addition — new file, not new
   sections).
+
+### R6 — Slider pass-through and playback-mode input contract (amendment)
+
+**Problem.** UC3's core interaction is impossible today: arrow keys on a
+seek bar are swallowed into spatial navigation, so a native
+`input[type=range]` can never receive the Left/Right that _is_ its seek
+operation. The adjudicated defect shape (from the adversarial review):
+range inputs report editable for activation purposes (correctly killing
+Enter/Space activation) while the arrow path never consults editability
+at all — adding range to the non-editable list fixes nothing; the correct
+fix is an arrow-path pass-through for slider semantics. Additionally:
+media keys (play/pause, FF/RW, stop) and the Back key have no documented
+contract at all.
+
+**Design.**
+
+1. **Slider pass-through** — when the focused element is
+   `input[type=range]`, `role=slider`, or `role=spinbutton`, arrow keys
+   on the control's value axis pass through to the control unconsumed;
+   the cross axis still navigates away. The threat adjudication is
+   written: passing through is safe because the control's own key handling
+   is the platform's, not the page's.
+2. **Media-key non-interception contract** — media keys are positional,
+   not navigational: the extension never consumes them, and the host
+   routing table (4.0 protocol work) documents which keycodes reach the
+   page. Sprint scope: document the non-interception guarantee and verify
+   no handler path touches them.
+3. **Back-key return contract** — Back from playback returns to the
+   origin tile with scroll position intact, relying on rail memory (R3)
+   plus browser-history or host-routing semantics documented per lane.
+   Sprint scope: specify the contract and validate the memory half in the
+   fixture; host routing of the Back keycode itself is 4.0 protocol scope.
+
+**Acceptance criteria.**
+
+- Real-browser fixture: arrows on a range seek bar move the slider value
+  (verify `input` events), cross-axis arrows navigate away normally.
+- Media keys dispatched at the fixture page arrive at page listeners
+  unconsumed in every focus state.
+- Modifier-chord regression (already shipped in the baseline hardening
+  patch): `Alt+ArrowLeft` reaches the page unconsumed — pinned in the
+  fixture.
 
 ## 5. Versioning roadmap
 
@@ -335,7 +475,7 @@ factory gate + Devin Review convergence, per policy.
 **Milestones:**
 
 - M3.3.1 (week 1): R1 + R2 landed with regression proofs.
-- M3.3.2 (week 2): R3 + R4 validation, gaps fixed.
+- M3.3.2 (week 2): R3 + R4 + R6 validation, gaps fixed.
 - M3.3.3 (week 3): R5 fixture complete, review convergence, release.
 
 ### v4.0.0 — "Media input architecture" (following quarter)
@@ -394,9 +534,15 @@ this PRD deliberately does not over-commit a two-major horizon.
 
 - **Remote input fidelity:** zero swallowed genuine held-key repeats in
   the reference fixture at hardware-realistic repeat rates.
-- **Navigation latency:** p95 directional move < 5 ms at 1k focusables
-  (already benchmarked) and < 16 ms (one frame) at catalog density in
-  the 5.0 measurement harness.
+- **Navigation latency:** the existing benchmark proves single-call
+  cost bounds in happy-dom — directional move < 50 ms and refresh < 200
+  ms at 1k focusables (corrected from an earlier p95 claim — the harness
+  measures wall-clock single calls, not distributions, and happy-dom is
+  not a rendering engine). No p95 claim survives honest reading of the
+  current infrastructure. A real-browser latency measurement harness —
+  Playwright-driven keypress-to-focus-paint timing across percentiles —
+  is an R5 fixture deliverable of this sprint; catalog-density targets
+  belong to the 5.0 measurement harness built on it.
 - **Focus correctness:** zero focus-strand events across the playback
   overlay lifecycle fixture in CI.
 - **Integrator effort:** a launcher implementing rails + playback overlay
@@ -405,14 +551,14 @@ this PRD deliberately does not over-commit a two-major horizon.
 
 ## 7. Risks and mitigations
 
-| Risk                                                                            | Mitigation                                                                                                                                                                       |
-| ------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `event.repeat` is not faithfully delivered through the GeckoView input pipeline | Verify in both the Chromium harness and the on-device GeckoView lane first (R1 step 3); if absent, the host contract specifies injection flags — do not ship heuristic guesswork |
-| Repeat bypass re-opens amplification costs                                      | Written trust adjudication in R1; the benchmark gate measures scan cost; rate-limiting fallback designed before merge                                                            |
-| Long-press conflicts with existing rapid-repeat suppression and event locking   | The state machine is designed against the locking machinery explicitly; adversarial review round required before merge                                                           |
-| Rail boundary-mode addition (`contain-axis`) complicates group semantics        | Mini-RFC inside the sprint PR; if semantics fork grows past one new mode, defer to 4.0 config schema                                                                             |
-| Virtualization promises leak into sprint scope                                  | Sprint validates memory under _re-creation_ only; true position-identity memory is explicitly 5.0                                                                                |
-| Automotive input heterogeneity                                                  | AAOS lane is validation-only in this roadmap; unification is a 5.0 theme, not a promise                                                                                          |
+| Risk                                                                                      | Mitigation                                                                                                                                                                       |
+| ----------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `event.repeat` is not faithfully delivered through the Android → GeckoView input pipeline | Verify in the Chromium harness first, then the ATV emulator lane at M3.3.3 (R1 step 3); if absent, the host contract specifies injection flags — do not ship heuristic guesswork |
+| Repeat bypass re-opens amplification costs                                                | Written trust adjudication in R1; the benchmark gate measures scan cost; rate-limiting fallback designed before merge                                                            |
+| Long-press conflicts with existing rapid-repeat suppression and event locking             | The state machine is designed against the locking machinery explicitly; adversarial review round required before merge                                                           |
+| Axis-scoped boundary addition (`contain-x`/`contain-y`) complicates group semantics       | Mini-RFC inside the sprint PR; if semantics fork grows past one new mode, defer to 4.0 config schema                                                                             |
+| Virtualization promises leak into sprint scope                                            | Sprint validates memory under _re-creation_ only; true position-identity memory is explicitly 5.0                                                                                |
+| Automotive input heterogeneity                                                            | AAOS lane is validation-only in this roadmap; unification is a 5.0 theme, not a promise                                                                                          |
 
 ## 8. Open questions for the owner
 
@@ -427,9 +573,23 @@ this PRD deliberately does not over-commit a two-major horizon.
 4. **Breaking-change appetite.** v4.0 as drafted breaks config schema and
    messaging protocol in the same release — split into two majors if
    integrator migration cost is a concern.
-5. **Hardware access.** Is a physical Android TV / remote rig available
-   for manual validation, or is Chromium-simulated input the validation
-   ceiling for now?
+   ~~5. **Hardware access.**~~ **Resolved (owner decision):** no physical
+   Android TV rig exists. Validation ceiling is lanes of ascending
+   fidelity: happy-dom unit tests (logic), Playwright Chromium e2e
+   (engine-accurate input semantics), and the **Android TV emulator lane**
+   — which closes most of the hardware gap because the input pipeline code
+   path (Android InputReader → View dispatch → GeckoView injection) is
+   identical in emulator and physical devices; only physical remote/CEC
+   delivery quirks escape, and those are peripheral to the design
+   questions. Per machine constraints (one emulator at a time, 8 GB), the
+   emulator lane is a scripted-but-manual milestone checkpoint at M3.3.3
+   and M4.4 — never a per-PR gate. Consequences already applied in-line:
+   R1's repeat-flag verification uses the emulator lane at M3.3.3 with the
+   rate-limiting fallback mandatory; the transient-user-activation
+   experiment (R2) runs in Chromium + Gecko desktop with no Android
+   dependency; host-injection timestamp behavior becomes an emulator-lane
+   test case (adb-injected rapid keyevents, observed delivered
+   timestamps).
 
 ## 9. Process notes
 
@@ -442,5 +602,6 @@ this PRD deliberately does not over-commit a two-major horizon.
   polarity, capture realm) applies to R2 by design and any future
   timer-bearing feature.
 - This PRD itself was drafted against the merged post-hardening baseline
-  (`2619770`); version references and state descriptions are accurate as
-  of 2026-12-19.
+  (`2619770`) and amended after the baseline hardening patch (`0ffbe70`)
+  landed the scroll-snap scoping, modifier pass-through, and input-handling
+  corrections referenced throughout; accurate as of 2026-12-25.

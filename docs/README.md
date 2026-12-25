@@ -13,7 +13,8 @@ Start at the [project README](../README.md) for features, install, and usage.
 | [MIGRATION.md](MIGRATION.md)         | Version-to-version upgrade notes, newest first.                                                     |
 | [COMPARISON.md](COMPARISON.md)       | How this extension compares to the WICG polyfill and Pathduck.                                      |
 
-Design decisions are recorded under [`adr/`](adr/).
+Design decisions are recorded under [`adr/`](adr/). Product roadmaps live
+under [`prd/`](prd/) — currently [PRD 0001 — Media Launcher Playback](prd/0001-media-launcher-playback-roadmap.md).
 
 [api]: https://dart-technologies.github.io/spatial-navigation-geckoview/
 
