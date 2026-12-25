@@ -62,6 +62,20 @@ if (onlyPhase === null || onlyPhase === 0) {
         const lines = devices.split('\n').filter((l) => l.includes('\t'));
         if (lines.length === 0) {
             record('emulator present', 'FAIL', 'no adb devices — start the ATV emulator first');
+            console.log(`
+  Bootstrap (one-time, verified 2026-12-25 on this machine — boot to
+  launcher in ~80s, keyevent injection confirmed):
+    ~/Library/Android/sdk/cmdline-tools/latest/bin/sdkmanager "system-images;android-36;google-tv;arm64-v8a"
+    ~/Library/Android/sdk/cmdline-tools/latest/bin/avdmanager create avd -n ATV_36 -k "system-images;android-36;google-tv;arm64-v8a" -d "tv_1080p"
+    ~/Library/Android/sdk/emulator/emulator -avd ATV_36 -gpu swiftshader_indirect
+
+  TRAP: homebrew's sdkmanager/avdmanager (/opt/homebrew/bin) resolves system
+  images against /opt/homebrew/share/android-commandlinetools — NOT the real
+  SDK at ~/Library/Android/sdk. Images installed via the wrong binary land in
+  the wrong root and avdmanager cannot see them. Use the SDK's own binaries:
+  ~/Library/Android/sdk/cmdline-tools/latest/bin/{sdkmanager,avdmanager}
+  Machine rules: one emulator at a time, never -gpu host.
+`);
             process.exit(1);
         }
         if (lines.length > 1) {
