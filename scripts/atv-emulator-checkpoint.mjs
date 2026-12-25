@@ -20,11 +20,23 @@
 import { spawnSync } from 'node:child_process';
 
 const phaseArg = process.argv.indexOf('--phase');
-const onlyPhase = phaseArg >= 0 ? Number(process.argv[phaseArg + 1]) : null;
+const rawPhase = phaseArg >= 0 ? Number(process.argv[phaseArg + 1]) : null;
+if (rawPhase !== null && (!Number.isInteger(rawPhase) || rawPhase < 0 || rawPhase > 3)) {
+    console.error(`Invalid --phase value: ${process.argv[phaseArg + 1]} — expected an integer 0-3.`);
+    process.exit(1);
+}
+const onlyPhase = rawPhase;
 
 function adb(args, capture = true) {
     const r = spawnSync('adb', args.split(' '), { encoding: 'utf8', timeout: 15000 });
     if (r.error) throw new Error(`adb ${args}: ${r.error.message}`);
+    if (r.status !== 0) {
+        // An offline emulator or failed injection must FAIL the checkpoint —
+        // reporting DONE on input that never happened is exactly the false-
+        // validation shape this lane exists to prevent.
+        const detail = r.stderr.trim() || (r.signal ? `signal ${r.signal}` : `exit ${r.status}`);
+        throw new Error(`adb ${args}: ${detail}`);
+    }
     return capture ? r.stdout.trim() : r;
 }
 
@@ -37,7 +49,7 @@ function record(item, status, evidence) {
 console.log('=== ATV emulator checkpoint — v3.3.0 M3.3.3 ===\n');
 
 // ---------- Phase 0: environment ----------
-if (!onlyPhase || onlyPhase === 0) {
+if (onlyPhase === null || onlyPhase === 0) {
     console.log('Phase 0 — environment verification');
     try {
         const devices = adb('devices');
@@ -67,7 +79,7 @@ if (!onlyPhase || onlyPhase === 0) {
 // Validates: repeat flags + timestamps survive Android InputReader → View
 // dispatch → GeckoView injection. The host app must log key events with
 // repeat/timeStamp; this script injects the input side.
-if (!onlyPhase || onlyPhase === 1) {
+if (onlyPhase === null || onlyPhase === 1) {
     console.log('\nPhase 1 — input pipeline probe (repeat flags + timestamps)');
     console.log('  Injecting a HELD dpad-right: long-press keyevent injection.');
     console.log('  OBSERVE in the host key-event log:');
@@ -85,7 +97,7 @@ if (!onlyPhase || onlyPhase === 1) {
 }
 
 // ---------- Phase 2: rapid injection / timestamp coarsening ----------
-if (!onlyPhase || onlyPhase === 2) {
+if (onlyPhase === null || onlyPhase === 2) {
     console.log('\nPhase 2 — rapid adb injection (dt===0 coalesced-clock probe)');
     console.log('  Injecting 10 discrete dpad-right keyevents at maximum adb cadence.');
     console.log('  OBSERVE delivered event.timeStamp deltas in the host log:');
@@ -98,7 +110,7 @@ if (!onlyPhase || onlyPhase === 2) {
 }
 
 // ---------- Phase 3: cross-world CustomEvent detail ----------
-if (!onlyPhase || onlyPhase === 3) {
+if (onlyPhase === null || onlyPhase === 3) {
     console.log('\nPhase 3 — Gecko Xray CustomEvent.detail visibility');
     console.log('  The v3.3.0 page-facing events (navbeforefocus, navnotarget,');
     console.log('  spatialNavigationExit, spatialNavigationLongPress) pass detail through');
@@ -108,8 +120,15 @@ if (!onlyPhase || onlyPhase === 3) {
     console.log('    - event.detail.key / .duration / .target are READABLE (not undefined)');
     console.log('    - no Xray wrapper error in logcat');
     console.log('  Trigger: hold Enter on a focusable with longPressThresholdMs enabled.\n');
+    // HONEST LIMITATION: `input keyevent --longpress` does not parameterize hold
+    // duration, and some images deliver repeat-marked keydowns followed by keyup
+    // without a threshold-length gap — adb exposes no timed-hold primitive for
+    // keys. The observation MUST therefore include the delivered down-to-up
+    // duration in the host key log: if it is under the configured
+    // longPressThresholdMs, this probe is inconclusive and the hold must be
+    // performed with a physical/longer injection method before sign-off.
     adb('shell input keyevent --longpress 66'); // KEYCODE_ENTER
-    record('long-press injection', 'DONE', 'verify detail visibility — MANUAL');
+    record('long-press injection', 'DONE', 'verify detail visibility AND delivered hold duration — MANUAL');
 }
 
 console.log('\n=== checkpoint summary ===');
