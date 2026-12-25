@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <title>Remote ergonomics fixture — v3.3.0 R1+R2</title>
+        <style>
+            body {
+                margin: 0;
+                font-family: sans-serif;
+                background: #111;
+            }
+            #rail {
+                display: flex;
+                gap: 8px;
+                padding: 20px;
+                overflow-x: auto;
+            }
+            .tile {
+                flex: 0 0 auto;
+                width: 120px;
+                height: 80px;
+                background: #29435c;
+                color: #fff;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+            }
+            #activation-row {
+                display: flex;
+                gap: 16px;
+                padding: 20px;
+                margin-top: 20px;
+            }
+            .act {
+                width: 200px;
+                height: 80px;
+                background: #3c2960;
+                color: #fff;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+            }
+        </style>
+    </head>
+    <body>
+        <!-- R1: held-key rail traversal — 12 tiles, enough for the >=10 acceptance -->
+        <div id="rail">
+            <div class="tile" tabindex="0" data-id="r1">r1</div>
+            <div class="tile" tabindex="0" data-id="r2">r2</div>
+            <div class="tile" tabindex="0" data-id="r3">r3</div>
+            <div class="tile" tabindex="0" data-id="r4">r4</div>
+            <div class="tile" tabindex="0" data-id="r5">r5</div>
+            <div class="tile" tabindex="0" data-id="r6">r6</div>
+            <div class="tile" tabindex="0" data-id="r7">r7</div>
+            <div class="tile" tabindex="0" data-id="r8">r8</div>
+            <div class="tile" tabindex="0" data-id="r9">r9</div>
+            <div class="tile" tabindex="0" data-id="r10">r10</div>
+            <div class="tile" tabindex="0" data-id="r11">r11</div>
+            <div class="tile" tabindex="0" data-id="r12">r12</div>
+        </div>
+
+        <!-- R2: activation surface. Counters live on window for direct assertion. -->
+        <div id="activation-row">
+            <div class="act" tabindex="0" data-id="act-a">act-a</div>
+            <div class="act" tabindex="0" data-id="act-b">act-b</div>
+        </div>
+
+        <script src="./spatial-navigation.js"></script>
+        <script>
+            window.spatialNavConfig = {
+                scoringMode: 'geometric',
+                // Keyup-migration mode under test — the floor value keeps tests fast.
+                longPressThresholdMs: 200,
+            };
+            window.__clicks = { 'act-a': 0, 'act-b': 0 };
+            window.__longPresses = { 'act-a': 0, 'act-b': 0 };
+            window.__lpCancelled = { 'act-a': false };
+            for (const id of ['act-a', 'act-b']) {
+                const el = document.querySelector(`[data-id="${id}"]`);
+                el.addEventListener('click', () => window.__clicks[id]++);
+                el.addEventListener('spatialNavigationLongPress', (e) => {
+                    window.__longPresses[id]++;
+                    // act-a cancels the gesture (page owns the outcome);
+                    // act-b leaves it unhandled (degrades to activation).
+                    if (id === 'act-a') e.preventDefault();
+                });
+            }
+        </script>
+    </body>
+</html>

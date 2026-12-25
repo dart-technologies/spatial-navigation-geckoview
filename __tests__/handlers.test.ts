@@ -28,6 +28,7 @@ import {
 } from './helpers/dom_env';
 import {
     handleKeyDown,
+    handleKeyUp,
     scheduleOverlayUpdate,
     attachHandlers,
     attachScrollListener,
@@ -1073,5 +1074,370 @@ describe('handleKeyDown: modifier-chord pass-through', () => {
             true,
             'shift-chorded arrows keep spatial-nav semantics in the directional interface'
         );
+    });
+});
+
+// ---------------------------------------------------------------------------
+// v3.3.0 R1 — repeat discrimination + dt===0 coalesced-clock closure
+// ---------------------------------------------------------------------------
+
+describe('handleKeyDown: R1 repeat discrimination', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => {
+        removeBrowserBridge();
+        teardownDomEnv();
+    });
+
+    function setupActivationTarget() {
+        const el = attachElement(createElement({ tagName: 'a', tabindex: '0' }));
+        setActiveElement(el);
+        mockHitTarget(el);
+        setRootAttr('data-spatnav-handler-id', '1');
+        return el;
+    }
+
+    test('repeat:true bypasses rapid-repeat suppression — platform-attested held key survives', async () => {
+        const el = setupActivationTarget();
+        const capture = installBrowserBridge();
+        const state = createTestState([el], { handlerId: 1 });
+
+        handleKeyDown(createKeyboardEvent({ key: 'Enter', timeStamp: 100 }), state);
+        await new Promise((resolve) => setTimeout(resolve, 2));
+        await Promise.resolve();
+
+        // Second Enter 2ms later — inside the 50ms threshold — but carrying the
+        // platform's held-key attestation. Must NOT be suppressed.
+        const heldRepeat = createKeyboardEvent({ key: 'Enter', timeStamp: 102, repeat: true });
+        handleKeyDown(heldRepeat, state);
+
+        assert.equal(capture.count, 2, 'repeat:true activation must bypass the duplicate suppression');
+        assert.equal(heldRepeat.preventDefaultCalled, true, 'the event is still consumed as ours');
+    });
+
+    test('repeat:false burst inside 50ms remains suppressed — the trusted-amplification bound holds', async () => {
+        const el = setupActivationTarget();
+        const capture = installBrowserBridge();
+        const state = createTestState([el], { handlerId: 1 });
+
+        handleKeyDown(createKeyboardEvent({ key: 'Enter', timeStamp: 100, repeat: false }), state);
+        await new Promise((resolve) => setTimeout(resolve, 2));
+        await Promise.resolve();
+
+        const burst = createKeyboardEvent({ key: 'Enter', timeStamp: 102, repeat: false });
+        handleKeyDown(burst, state);
+
+        assert.equal(capture.count, 1, 'repeat:false burst inside the threshold stays suppressed');
+    });
+
+    test('dt===0 coalesced-clock duplicates are suppressed — the same-tick hole is closed', async () => {
+        const el = setupActivationTarget();
+        const capture = installBrowserBridge();
+        const state = createTestState([el], { handlerId: 1 });
+
+        // Freeze the monotonic clock: both presses read the identical tick, so
+        // dt is genuinely zero — the hole shape this closure exists for.
+        const fakeNow = 5_000_000;
+        (globalThis as unknown as { __spatialTestNowHook?: () => number }).__spatialTestNowHook = () =>
+            fakeNow;
+        try {
+            handleKeyDown(createKeyboardEvent({ key: 'Enter', timeStamp: 100, repeat: false }), state);
+            await Promise.resolve();
+
+            const sameTick = createKeyboardEvent({ key: 'Enter', timeStamp: 100, repeat: false });
+            handleKeyDown(sameTick, state);
+
+            assert.equal(
+                capture.count,
+                1,
+                'a repeat:false duplicate inside one clock tick is duplicate dispatch'
+            );
+        } finally {
+            delete (globalThis as unknown as { __spatialTestNowHook?: unknown }).__spatialTestNowHook;
+        }
+    });
+
+    test('dt===0 closure does not eat repeat:true input on a frozen clock', async () => {
+        const el = setupActivationTarget();
+        const capture = installBrowserBridge();
+        const state = createTestState([el], { handlerId: 1 });
+
+        const fakeNow = 5_000_000;
+        (globalThis as unknown as { __spatialTestNowHook?: () => number }).__spatialTestNowHook = () =>
+            fakeNow;
+        try {
+            handleKeyDown(createKeyboardEvent({ key: 'Enter', timeStamp: 100 }), state);
+            await Promise.resolve();
+
+            // THE sequencing-constraint case: a genuine held-key repeat on a
+            // coarsened clock reads dt===0. If the closure had landed without
+            // the discrimination, this input would be suppressed harder than
+            // before v3.3.0 — exactly what the landing order exists to prevent.
+            handleKeyDown(createKeyboardEvent({ key: 'Enter', timeStamp: 100, repeat: true }), state);
+
+            assert.equal(capture.count, 2, 'held-key repeats survive even when every tick reads zero');
+        } finally {
+            delete (globalThis as unknown as { __spatialTestNowHook?: unknown }).__spatialTestNowHook;
+        }
+    });
+
+    test('first press with no honest prior reading is never suppressed (null sentinel stays distant)', () => {
+        const el = setupActivationTarget();
+        const capture = installBrowserBridge();
+        const state = createTestState([el], { handlerId: 1 });
+
+        // Seed the pre-v3.3.0 defect shape directly: a key recorded with no
+        // honest timestamp (null-clock window). The next press must measure
+        // the distance as unknown → distant, not as a small positive dt.
+        state.lastRepeatKey = 'Enter';
+        state.lastRepeatKeyTime = null;
+
+        handleKeyDown(createKeyboardEvent({ key: 'Enter', timeStamp: 100, repeat: false }), state);
+
+        assert.equal(capture.count, 1, 'unknown time distance must measure as distant, not zero');
+    });
+});
+
+// ---------------------------------------------------------------------------
+// v3.3.0 R2 — long-press gesture surface (keyup-migration mode)
+// ---------------------------------------------------------------------------
+
+describe('R2 long-press: keyup-migration state machine', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => {
+        removeBrowserBridge();
+        teardownDomEnv();
+    });
+
+    function setupMigrationTarget() {
+        const el = attachElement(createElement({ tagName: 'a', tabindex: '0' }));
+        setActiveElement(el);
+        mockHitTarget(el);
+        setRootAttr('data-spatnav-handler-id', '1');
+        return el;
+    }
+
+    function migrationState(el: HTMLElement) {
+        return createTestState([el], { handlerId: 1 }, { longPressThresholdMs: 200 });
+    }
+
+    function keyup(key: string, timeStamp: number) {
+        return createKeyboardEvent({ key, type: 'keyup', timeStamp });
+    }
+
+    test('migration on: keydown does NOT activate — activation waits for keyup', async () => {
+        const el = setupMigrationTarget();
+        const capture = installBrowserBridge();
+        const state = migrationState(el);
+
+        handleKeyDown(createKeyboardEvent({ key: 'Enter', timeStamp: 1000 }), state);
+        assert.equal(capture.count, 0, 'keydown must not activate under migration');
+        assert.ok(state.longPressHold, 'a hold is recorded');
+
+        handleKeyUp(keyup('Enter', 1050), state, 1);
+        assert.equal(capture.count, 1, 'pre-threshold keyup performs ordinary activation');
+        assert.equal(state.longPressHold, null, 'hold resolves');
+    });
+
+    test('migration off (default): keydown activates immediately, no hold exists', () => {
+        const el = setupMigrationTarget();
+        const capture = installBrowserBridge();
+        const state = createTestState([el], { handlerId: 1 });
+
+        handleKeyDown(createKeyboardEvent({ key: 'Enter', timeStamp: 1000 }), state);
+        assert.equal(capture.count, 1, 'keydown activation unchanged when disabled');
+        assert.equal(state.longPressHold, null);
+    });
+
+    test('hold past threshold fires spatialNavigationLongPress exactly once', async () => {
+        const el = setupMigrationTarget();
+        installBrowserBridge();
+        const state = migrationState(el);
+        let fireCount = 0;
+        let detail: { key?: string; duration?: number | null } = {};
+        el.addEventListener('spatialNavigationLongPress', (e) => {
+            fireCount++;
+            detail = (e as CustomEvent).detail;
+        });
+
+        handleKeyDown(createKeyboardEvent({ key: 'Enter', timeStamp: 2000 }), state);
+        await new Promise((resolve) => setTimeout(resolve, 260));
+
+        assert.equal(fireCount, 1, 'threshold crossing fires exactly once per hold');
+        assert.equal(detail.key, 'Enter');
+        // repeat keydowns during the hold must not re-fire or restart anything
+        handleKeyDown(createKeyboardEvent({ key: 'Enter', timeStamp: 2100, repeat: true }), state);
+        handleKeyDown(createKeyboardEvent({ key: 'Enter', timeStamp: 2150, repeat: true }), state);
+        await new Promise((resolve) => setTimeout(resolve, 260));
+        assert.equal(fireCount, 1, 'repeat keydowns never re-fire the gesture');
+    });
+
+    test('preventDefaulted long-press suppresses keyup activation — the page owns the outcome', async () => {
+        const el = setupMigrationTarget();
+        const capture = installBrowserBridge();
+        const state = migrationState(el);
+        el.addEventListener('spatialNavigationLongPress', (e) => e.preventDefault());
+
+        handleKeyDown(createKeyboardEvent({ key: 'Enter', timeStamp: 3000 }), state);
+        await new Promise((resolve) => setTimeout(resolve, 260));
+        handleKeyUp(keyup('Enter', 3300), state, 1);
+
+        assert.equal(capture.count, 0, 'cancelled long-press must not fall through to activation');
+    });
+
+    test('unhandled long-press degrades to ordinary activation at keyup', async () => {
+        const el = setupMigrationTarget();
+        const capture = installBrowserBridge();
+        const state = migrationState(el);
+        // no listener — nobody cancells the event
+        handleKeyDown(createKeyboardEvent({ key: 'Enter', timeStamp: 4000 }), state);
+        await new Promise((resolve) => setTimeout(resolve, 260));
+        handleKeyUp(keyup('Enter', 4300), state, 1);
+
+        assert.equal(capture.count, 1, 'a long-press nobody handled behaves as ordinary activation');
+    });
+
+    test('rapid short presses never fire the gesture and each activates', async () => {
+        const el = setupMigrationTarget();
+        const capture = installBrowserBridge();
+        const state = migrationState(el);
+        let fireCount = 0;
+        el.addEventListener('spatialNavigationLongPress', () => fireCount++);
+
+        for (let i = 0; i < 3; i++) {
+            handleKeyDown(createKeyboardEvent({ key: 'Enter', timeStamp: 5000 + i * 300 }), state);
+            await new Promise((resolve) => setTimeout(resolve, 30));
+            handleKeyUp(keyup('Enter', 5030 + i * 300), state, 1);
+            // Iterations must clear the 50ms rapid-repeat suppression in REAL
+            // time — the suppression is correct production behavior for
+            // repeat:false bursts, and this test is about gesture shape, not
+            // burst timing.
+            await new Promise((resolve) => setTimeout(resolve, 60));
+        }
+
+        assert.equal(fireCount, 0, 'three quick presses are never a hold');
+        assert.equal(capture.count, 3, 'each short press activates ordinarily');
+    });
+
+    test('Escape keydown during a hold cancels — no event, no activation', async () => {
+        const el = setupMigrationTarget();
+        const capture = installBrowserBridge();
+        const state = migrationState(el);
+        let fireCount = 0;
+        el.addEventListener('spatialNavigationLongPress', () => fireCount++);
+
+        handleKeyDown(createKeyboardEvent({ key: 'Enter', timeStamp: 6000 }), state);
+        handleKeyDown(createKeyboardEvent({ key: 'Escape', timeStamp: 6050 }), state);
+        await new Promise((resolve) => setTimeout(resolve, 260));
+        handleKeyUp(keyup('Enter', 6300), state, 1);
+
+        assert.equal(fireCount, 0, 'cancelled hold never fires');
+        assert.equal(capture.count, 0, 'cancelled hold does not activate at keyup');
+    });
+
+    test('focus moving mid-hold cancels the gesture', async () => {
+        const el = setupMigrationTarget();
+        const other = attachElement(
+            createElement({ tagName: 'button', rect: { x: 300, y: 0, width: 50, height: 30 } })
+        );
+        installBrowserBridge();
+        const state = migrationState(el);
+        let fireCount = 0;
+        el.addEventListener('spatialNavigationLongPress', () => fireCount++);
+
+        handleKeyDown(createKeyboardEvent({ key: 'Enter', timeStamp: 7000 }), state);
+        // focus moves away — validated at the timer decision point
+        setActiveElement(other);
+        await new Promise((resolve) => setTimeout(resolve, 260));
+
+        assert.equal(fireCount, 0, 'focus drift kills the timer without firing');
+        assert.equal(state.longPressHold, null, 'the hold record is cleared');
+    });
+
+    test('null clock polarity: migration falls back to immediate keydown activation', () => {
+        const el = setupMigrationTarget();
+        const capture = installBrowserBridge();
+        const state = migrationState(el);
+
+        (globalThis as unknown as { __spatialTestNowHook?: () => number }).__spatialTestNowHook = () => NaN;
+        try {
+            handleKeyDown(createKeyboardEvent({ key: 'Enter', timeStamp: 8000 }), state);
+            assert.equal(capture.count, 1, 'a hold that cannot be measured never bricks activation');
+            assert.equal(state.longPressHold, null, 'no hold is recorded when timing is impossible');
+        } finally {
+            delete (globalThis as unknown as { __spatialTestNowHook?: unknown }).__spatialTestNowHook;
+        }
+    });
+
+    test('repeat keydown during hold is swallowed whole — no native repeat activation', async () => {
+        const el = setupMigrationTarget();
+        installBrowserBridge();
+        const state = migrationState(el);
+
+        handleKeyDown(createKeyboardEvent({ key: 'Enter', timeStamp: 9000 }), state);
+        const repeatKeydown = createKeyboardEvent({ key: 'Enter', timeStamp: 9050, repeat: true });
+        handleKeyDown(repeatKeydown, state);
+
+        assert.equal(repeatKeydown.preventDefaultCalled, true, 'repeat keydowns are consumed');
+        assert.ok(state.longPressHold, 'the original hold survives repeats');
+        assert.equal(state.longPressHold?.startTime !== null, true, 'hold identity unchanged');
+    });
+});
+
+describe('R2 long-press: config validation', () => {
+    test('longPressThresholdMs clamps and floors correctly', async () => {
+        const { validateUserConfig } = await import('../core/config');
+        const zero = validateUserConfig({ longPressThresholdMs: 0 });
+        assert.equal(zero.longPressThresholdMs, 0, 'zero means disabled and survives');
+        const floor = validateUserConfig({ longPressThresholdMs: 150 });
+        assert.equal(floor.longPressThresholdMs, 200, 'positive values floor at 200');
+        const ceil = validateUserConfig({ longPressThresholdMs: 99999 });
+        assert.equal(ceil.longPressThresholdMs, 3000, 'ceiling at 3000');
+        const neg = validateUserConfig({ longPressThresholdMs: -50 });
+        assert.equal(neg.longPressThresholdMs, 0, 'negatives clamp to disabled');
+        const normal = validateUserConfig({ longPressThresholdMs: 600 });
+        assert.equal(normal.longPressThresholdMs, 600);
+    });
+});
+
+describe('R2 cross-world detail adapter', () => {
+    test('passes through untouched when cloneInto is absent (same-world)', async () => {
+        const { toPageVisibleDetail } = await import('../utils/events');
+        const detail = { key: 'Enter', duration: 300, target: null };
+        assert.equal(toPageVisibleDetail(detail), detail, 'same-world builds pay zero cost');
+    });
+
+    test('cloneInto branch invokes the page-compartment clone with wrapReflectors', async () => {
+        const { toPageVisibleDetail } = await import('../utils/events');
+        const detail = { key: 'Enter', duration: 300 };
+        const cloned = { key: 'Enter', duration: 300 };
+        let sawOptions: unknown = null;
+        (globalThis as { cloneInto?: unknown }).cloneInto = (
+            value: unknown,
+            scope: unknown,
+            options: unknown
+        ) => {
+            sawOptions = options;
+            return cloned;
+        };
+        try {
+            const result = toPageVisibleDetail(detail);
+            assert.equal(result, cloned, 'the page-compartment clone is what gets dispatched');
+            assert.deepEqual(sawOptions, { wrapReflectors: true });
+        } finally {
+            delete (globalThis as { cloneInto?: unknown }).cloneInto;
+        }
+    });
+
+    test('a throwing cloneInto degrades to the unadapted payload — never worse than pre-adapter', async () => {
+        const { toPageVisibleDetail } = await import('../utils/events');
+        const detail = { key: 'Enter' };
+        (globalThis as { cloneInto?: unknown }).cloneInto = () => {
+            throw new Error('unsupported reflector');
+        };
+        try {
+            assert.equal(toPageVisibleDetail(detail), detail);
+        } finally {
+            delete (globalThis as { cloneInto?: unknown }).cloneInto;
+        }
     });
 });

@@ -7,7 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Post-3.2.0 hardening, tooling, and documentation. No web-page or messaging API changes.
+Post-3.2.0 hardening, tooling, documentation, and v3.3.0 remote ergonomics (R1+R2, additive and backward-compatible — both features are inert unless input carries `repeat: true` or the host opts into `longPressThresholdMs`).
+
+### Added
+
+- **Repeat discrimination (v3.3.0 R1).** Key events carrying the platform's held-key attestation (`KeyboardEvent.repeat === true`) now bypass the 50ms rapid-repeat suppression. Genuine held-key input — the dominant input frequency of a handheld D-pad remote, firing every 25–50ms — previously stuttered at half rate as the suppression alternately swallowed the stream. The `repeat === false` burst suppression is unchanged: synthetic events never reach it (dropped upstream as untrusted), so the residual bound covers trusted-channel amplification (hardware bounce, host duplicate dispatch, injected-but-trusted streams). The dt===0 coalesced-clock hole is closed in the same change per the PRD sequencing constraint: same-tick duplicates are now suppressible, safe to do only because genuine repeats are immune via the discrimination. See `docs/prd/0001-media-launcher-playback-roadmap.md` R1 for the full trust adjudication.
+- **Long-press gesture surface (v3.3.0 R2).** New `longPressThresholdMs` config (default `0` = disabled; positive values floor at 200, ceiling 3000). When enabled, activation-key handling migrates from keydown to keyup so a hold can be measured; crossing the threshold dispatches a cancellable `spatialNavigationLongPress` CustomEvent (bubbles; `detail: {key, duration, target}`) once per hold at the focused element. A `preventDefault()`ed event suppresses keyup activation (the page owns the outcome); an unhandled long-press degrades to ordinary activation. Cancellation triggers — focus moving, blur of the held element, `visibilitychange`, Escape/BrowserBack keydown, DOM disconnect of the target, installation supersession — abort the gesture without firing or activating. Null-clock polarity: when no honest monotonic reading exists, detection falls back to ordinary keydown activation rather than bricking the input path.
 
 ### Security
 
