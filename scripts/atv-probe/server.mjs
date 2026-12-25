@@ -41,7 +41,8 @@ function sanitizeEvent(e) {
     for (const [k, v] of Object.entries(e)) {
         if (typeof v === 'string') out[scrub(k)] = scrub(v);
         else if (typeof v === 'number' || typeof v === 'boolean' || v === null) out[scrub(k)] = v;
-        else if (Array.isArray(v)) out[scrub(k)] = v.slice(0, 20).map((x) => (typeof x === 'string' ? scrub(x) : x));
+        else if (Array.isArray(v))
+            out[scrub(k)] = v.slice(0, 20).map((x) => (typeof x === 'string' ? scrub(x) : x));
     }
     return out;
 }
@@ -92,7 +93,11 @@ const server = createServer((req, res) => {
             const record =
                 path === '/report'
                     ? sanitizeReport(parsed)
-                    : Object.fromEntries(Object.entries(parsed).filter(([, v]) => ["string", "number", "boolean"].includes(typeof v)).map(([k, v]) => [scrub(k), typeof v === "string" ? scrub(v) : v]));
+                    : Object.fromEntries(
+                          Object.entries(parsed)
+                              .filter(([, v]) => ['string', 'number', 'boolean'].includes(typeof v))
+                              .map(([k, v]) => [scrub(k), typeof v === 'string' ? scrub(v) : v])
+                      );
             const line = JSON.stringify({ at: new Date().toISOString(), path, ...record });
             appendFileSync(outFile, line + '\n');
             if (path === '/hello') console.log('probe connected:', record.ua?.slice(0, 80));
@@ -100,9 +105,11 @@ const server = createServer((req, res) => {
                 const keys = Array.isArray(record.keys) ? record.keys : [];
                 const downs = keys.filter((x) => x.type === 'down');
                 const repeats = downs.filter((x) => x.repeat).length;
-                if (keys.length) console.log(`keys: ${keys.length} (${repeats}/${downs.length} downs repeat:true)`);
+                if (keys.length)
+                    console.log(`keys: ${keys.length} (${repeats}/${downs.length} downs repeat:true)`);
                 if (record.longPresses) console.log('LONG-PRESS detail:', JSON.stringify(record.longPresses));
-                if (record.navEvents) console.log('nav events:', JSON.stringify(record.navEvents).slice(0, 300));
+                if (record.navEvents)
+                    console.log('nav events:', JSON.stringify(record.navEvents).slice(0, 300));
             }
             res.writeHead(204);
             res.end();
@@ -114,12 +121,17 @@ const server = createServer((req, res) => {
 });
 
 server.on('error', (e) => {
-    console.error(`probe server failed to start: ${e.message} — existing observations in ${outFile} are untouched`);
+    console.error(
+        `probe server failed to start: ${e.message} — existing observations in ${outFile} are untouched`
+    );
     process.exit(1);
 });
 
 server.listen(port, '127.0.0.1', () => {
-    appendFileSync(outFile, JSON.stringify({ at: new Date().toISOString(), path: '/run-start', port }) + '\n');
+    appendFileSync(
+        outFile,
+        JSON.stringify({ at: new Date().toISOString(), path: '/run-start', port }) + '\n'
+    );
     console.log(`probe server on http://127.0.0.1:${port} — emulator reaches it as http://10.0.2.2:${port}`);
     console.log(`observations: ${outFile}`);
 });

@@ -341,7 +341,8 @@ function clampNumber(value: unknown, min: number, max: number, fallback: number)
  * Merges user-provided config with defaults.
  */
 export function getConfig(): SpatialNavConfig {
-    const rawUserConfig = pageConfigScope().spatialNavConfig || pageConfigScope().flutterSpatialNavConfig || {};
+    const rawUserConfig =
+        pageConfigScope().spatialNavConfig || pageConfigScope().flutterSpatialNavConfig || {};
     const userConfig = validateUserConfig(rawUserConfig as Record<string, unknown>);
 
     return {
