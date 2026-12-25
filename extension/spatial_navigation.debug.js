@@ -8400,8 +8400,12 @@ body *:focus, body *:focus-visible {
             if (current instanceof HTMLElement) {
                 try {
                     const style = window.getComputedStyle(current);
-                    const scrollsX = style.overflowX === 'auto' || style.overflowX === 'scroll' || style.overflowX === 'hidden';
-                    const scrollsY = style.overflowY === 'auto' || style.overflowY === 'scroll' || style.overflowY === 'hidden';
+                    const scrollsX = style.overflowX === 'auto' ||
+                        style.overflowX === 'scroll' ||
+                        style.overflowX === 'hidden';
+                    const scrollsY = style.overflowY === 'auto' ||
+                        style.overflowY === 'scroll' ||
+                        style.overflowY === 'hidden';
                     if (scrollsX || scrollsY) {
                         // The nearest scroll container owns the snap positions,
                         // for better or worse — snapping applies only when it
@@ -8451,8 +8455,12 @@ body *:focus, body *:focus-visible {
         // already-visible controls for no reason. Axes resolve logically: x/y
         // are physical, block/inline follow the container's writing mode.
         const snapAxis = (cs.scrollSnapType || '').split(/\s+/)[0] || 'none';
-        const snapsHorizontal = snapAxis === 'x' || snapAxis === 'both' || (inlineIsHorizontal ? snapAxis === 'inline' : snapAxis === 'block');
-        const snapsVertical = snapAxis === 'y' || snapAxis === 'both' || (inlineIsHorizontal ? snapAxis === 'block' : snapAxis === 'inline');
+        const snapsHorizontal = snapAxis === 'x' ||
+            snapAxis === 'both' ||
+            (inlineIsHorizontal ? snapAxis === 'inline' : snapAxis === 'block');
+        const snapsVertical = snapAxis === 'y' ||
+            snapAxis === 'both' ||
+            (inlineIsHorizontal ? snapAxis === 'block' : snapAxis === 'inline');
         if (moveIsHorizontal ? !snapsHorizontal : !snapsVertical)
             return;
         const horizontalAlign = inlineIsHorizontal ? inlineAlign : blockAlign;
