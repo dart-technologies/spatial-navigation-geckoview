@@ -856,13 +856,18 @@ var SpatialNavigation = (function (exports) {
         if (value.length > 128)
             return false;
         // Chrome exclusion — the extension's own nodes must never be the resting
-        // target: focus resting on invisible chrome is focus stranded.
+        // target: focus resting on invisible chrome is focus stranded. NOTE: this
+        // regex is bypassable via CSS escapes/structural selectors; the load-bearing
+        // chrome safety actually comes transitively from the use-time eligibility
+        // check in ensureValidFocus (the resting element must already be a tracked
+        // focusable). Do not rely on this regex alone in future edits.
         if (/spatnav|spatial-navigation|flutter-focus/i.test(value))
             return false;
-        // Complexity cap: count combinators + pseudo-classes as a cheap proxy —
-        // deep selector programs are a scan-cost and a smell in config.
-        const complexity = (value.match(/[\s>+~]|::?/g) || []).length;
-        return complexity <= 4;
+        // Complexity cap: reuse the hardened scanner (quote-masking, escape/comment
+        // rejection, nesting depth) rather than a regex approximation — the cheap
+        // proxy both false-rejected legitimate quoted spaces and false-accepted
+        // :has()/escape/comment attacks already defeated elsewhere in this file.
+        return !hasHighComplexitySelector(value);
     }
     function validateUserConfig(input) {
         const out = {};
@@ -4191,6 +4196,20 @@ body *:focus, body *:focus-visible {
      *   </nav>
      */
     /**
+     * Single source of truth for boundary enum validation (review round: the
+     * constructor, the specified-options tracker, and the attribute parser each
+     * carried their own copy, and `contain-x`/`contain-y` silently dropped out of
+     * the parser — making the canonical rail markup degrade to `boundary=exit`).
+     */
+    const VALID_BOUNDARY_MODES = Object.freeze([
+        'exit',
+        'contain',
+        'contain-x',
+        'contain-y',
+        'wrap',
+        'stop',
+    ]);
+    /**
      * Axis-aware boundary resolution (v3.3.0 R3 mini-RFC). `contain` confines
      * every direction; `contain-x` confines only horizontal movement while
      * vertical escape stays free — the rail ergonomics contract "contain
@@ -4288,12 +4307,7 @@ body *:focus, body *:focus-visible {
             this.id = id;
             this.element = element;
             this.members = [];
-            const boundary = options.boundary === 'exit' ||
-                options.boundary === 'contain' ||
-                options.boundary === 'contain-x' ||
-                options.boundary === 'contain-y' ||
-                options.boundary === 'wrap' ||
-                options.boundary === 'stop'
+            const boundary = VALID_BOUNDARY_MODES.includes(options.boundary)
                 ? options.boundary
                 : 'exit';
             const enterMode = options.enterMode === 'default' || options.enterMode === 'last' || options.enterMode === 'first'
@@ -4318,12 +4332,7 @@ body *:focus, body *:focus-visible {
                 // Invalid standard values fall back to local defaults but must not
                 // masquerade as explicit local choices that block inheritance.
                 if (key === 'boundary') {
-                    if (raw === 'exit' ||
-                        raw === 'contain' ||
-                        raw === 'contain-x' ||
-                        raw === 'contain-y' ||
-                        raw === 'wrap' ||
-                        raw === 'stop') {
+                    if (VALID_BOUNDARY_MODES.includes(raw)) {
                         specified.boundary = boundary;
                     }
                     continue;
@@ -4689,10 +4698,7 @@ body *:focus, body *:focus-visible {
         // Map attribute keys to internal options, validating enums instead of
         // casting attacker-controlled strings into the FocusGroupOptions type.
         const mappedOptions = {};
-        if (options.boundary === 'exit' ||
-            options.boundary === 'contain' ||
-            options.boundary === 'wrap' ||
-            options.boundary === 'stop') {
+        if (VALID_BOUNDARY_MODES.includes(options.boundary)) {
             mappedOptions.boundary = options.boundary;
         }
         if (typeof options.remember === 'boolean') {
@@ -9232,18 +9238,23 @@ body *:focus, body *:focus-visible {
                 return bestEntry.element;
             }
         }
-        // 3. Strategy fallback: visible element or first.
-        const strategy = state.config?.refocusStrategy ?? 'closest';
-        const fallbackEntry = strategy === 'first'
-            ? state.focusables[0]
-            : state.focusables.find((entry) => entry.rect && isRectVisible(entry.rect, 0)) ||
-                state.focusables[0];
         // 3. Configured resting element (v3.3.0 R4) — where focus rests when
         // nothing else is valid, e.g. the playback surface root. Consulted before
         // the arbitrary fallback: the contract is deterministic recovery, not
         // nearest-random. Eligibility is checked at use time — a resting element
         // that is itself ineligible degrades to ordinary recovery below rather
         // than stranding focus harder.
+        //
+        // Precedence vs position-hint (step 2), decided and documented: the hint
+        // expires after POSITION_HINT_EXPIRY_MS (2s), while playback overlays
+        // auto-hide on idle timers longer than that — so for UC2 (overlay auto-
+        // hide) the hint has always already expired and this resting step is the
+        // first live candidate. The ordering only matters when focus was lost
+        // within 2s of the last movement, where spatial continuity is the better
+        // answer anyway (that timing is the virtualization-recycling signature
+        // position hints exist for). Light-DOM limitation: querySelector does not
+        // pierce open shadow roots — a resting element inside shadow DOM is not
+        // reachable even with traverseShadowDom enabled.
         const restingSelector = state.config.focusRestingElement;
         if (restingSelector) {
             try {
@@ -9261,6 +9272,13 @@ body *:focus, body *:focus-visible {
                 // degrades to ordinary recovery — config must never brick input.
             }
         }
+        // 4. Strategy fallback: visible element or first. Computed lazily after
+        // resting recovery — the visibility scan is wasted work when resting wins.
+        const strategy = state.config?.refocusStrategy ?? 'closest';
+        const fallbackEntry = strategy === 'first'
+            ? state.focusables[0]
+            : state.focusables.find((entry) => entry.rect && isRectVisible(entry.rect, 0)) ||
+                state.focusables[0];
         if (fallbackEntry?.element && applyFocus(fallbackEntry.element, state)) {
             debugLog(log$8, `fallback recovery: ${describeElement(fallbackEntry.element)}`);
             state.currentIndex = state.focusableElements.indexOf(fallbackEntry.element);

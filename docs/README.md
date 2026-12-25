@@ -15,6 +15,7 @@ Start at the [project README](../README.md) for features, install, and usage.
 
 Design decisions are recorded under [`adr/`](adr/). Product roadmaps live
 under [`prd/`](prd/) — currently [PRD 0001 — Media Launcher Playback](prd/0001-media-launcher-playback-roadmap.md).
+
 - [Rails, sliders, and playback input contracts](rails.md) — canonical rail markup, slider pass-through, media-key and Back-key contracts (v3.3.0+)
 
 [api]: https://dart-technologies.github.io/spatial-navigation-geckoview/
