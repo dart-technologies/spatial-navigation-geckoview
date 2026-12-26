@@ -17,6 +17,7 @@ import { Window } from 'happy-dom';
 import { setLogLevel } from '../../utils/logger';
 import { resetInstallationMemoryForTests } from '../../utils/installation';
 import type { FocusableEntry, SpatialNavState } from '../../core/state';
+import { resetNativeRuntimeConfigPatchForTests } from '../../core/config';
 import type { PartialSpatialNavConfig, SpatialNavConfig } from '../../core/config';
 
 // Silence per-namespace [SpatialNav:*] logs by default — individual tests can
@@ -347,6 +348,7 @@ export function setupDomEnv(options: DomEnvOptions = {}): DomEnv {
     // test process; reset it so one test's stamp observations cannot fail
     // another test's never-stamped library-mode behavior closed.
     resetInstallationMemoryForTests();
+    resetNativeRuntimeConfigPatchForTests();
 
     activeWindow = window;
     return { window, document: window.document as unknown as Document };

@@ -23,7 +23,7 @@ import {
     createTestState,
     setActiveElement,
 } from './helpers/dom_env';
-import { directionByName } from '../core/config';
+import { directionByName, getConfig } from '../core/config';
 import { moveInDirection } from '../navigation/movement';
 
 let initSpatialNavigation: () => void;
@@ -385,6 +385,56 @@ describe('native configUpdate application', () => {
             'sibling default survives nested patch'
         );
         assert.ok(state.perf.refreshCount > before, 'config application performs a bounded rescan');
+    });
+
+    test('native patches never round-trip through page-controlled config slots', () => {
+        const g = globalThis as Record<string, unknown>;
+        const priorWrapped = g.wrappedJSObject;
+        const pageSide: Record<string, unknown> = {};
+        let pageReads = 0;
+        let pageWrites = 0;
+        Object.defineProperty(pageSide, 'spatialNavConfig', {
+            configurable: true,
+            get() {
+                pageReads++;
+                return { wrapNavigation: false };
+            },
+            set() {
+                pageWrites++;
+            },
+        });
+
+        try {
+            g.wrappedJSObject = pageSide;
+            const button = attachElement(
+                createElement({ tagName: 'button', rect: { width: 80, height: 30 } })
+            );
+            const state = createTestState([button], {}, { wrapNavigation: false });
+
+            const validated = applyNativeConfigUpdate({ wrapNavigation: true }, state);
+
+            assert.ok(validated);
+            assert.equal(state.config.wrapNavigation, true, 'host patch reaches authoritative state');
+            assert.equal(pageReads, 0, 'runtime application must not read page-controlled config');
+            assert.equal(pageWrites, 0, 'runtime application must not write page-controlled config');
+
+            assert.equal(
+                getConfig().wrapNavigation,
+                true,
+                'extension-owned native layer survives the initialization-time config reread'
+            );
+
+            applyNativeConfigUpdate({ observeMutations: false }, state);
+            assert.equal(
+                state.config.wrapNavigation,
+                true,
+                'positive control: later patches preserve earlier native config layers'
+            );
+            assert.equal(state.config.observeMutations, false);
+        } finally {
+            if (priorWrapped === undefined) delete g.wrappedJSObject;
+            else g.wrappedJSObject = priorWrapped;
+        }
     });
 });
 
