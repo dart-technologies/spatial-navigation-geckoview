@@ -778,6 +778,77 @@ describe('GeckoViewMessagingAdapter', () => {
         );
     });
 
+    test('a typed rejection in the direct native resolution is surfaced, not mistaken for failure or hidden', async () => {
+        // Post-#82 host contract: unrouted input resolves with a typed error
+        // payload. That is DELIVERY (the host answered — connectivity proven)
+        // plus semantic refusal. The adapter must not throw (no failover —
+        // rejected input must never be replayed) and must not hide it either.
+        const warnings: string[] = [];
+        const originalWarn = console.warn;
+        console.warn = (...args: unknown[]) => {
+            warnings.push(args.map(String).join(' '));
+        };
+        try {
+            await withMockBrowser(
+                {
+                    sendNativeMessage: async () => ({ error: 'unrouted_input' }),
+                },
+                async () => {
+                    const a = new GeckoViewMessagingAdapter();
+                    await a.connect();
+                    assert.equal(a.send(validInit()), true);
+                    await settle();
+                    await settle();
+                    // Resolution with a typed error still proves delivery:
+                    // the backoff counter is legitimately flat.
+                    assert.equal((a as unknown as { reconnectAttempts: number }).reconnectAttempts, 0);
+                }
+            );
+        } finally {
+            console.warn = originalWarn;
+        }
+        assert.ok(
+            warnings.some((w) => w.includes('unrouted_input')),
+            'the typed rejection must be observable in logs'
+        );
+    });
+
+    test('a typed rejection riding the relay nativeUser is surfaced without failover', async () => {
+        const warnings: string[] = [];
+        const originalWarn = console.warn;
+        console.warn = (...args: unknown[]) => {
+            warnings.push(args.map(String).join(' '));
+        };
+        try {
+            await withMockBrowser(
+                {
+                    sendMessage: async () => ({
+                        success: true,
+                        nativeUser: { error: 'unrouted_input' },
+                    }),
+                },
+                async () => {
+                    const a = new GeckoViewMessagingAdapter();
+                    await a.connect();
+                    assert.equal(a.send(validInit()), true);
+                    await settle();
+                    await settle();
+                    assert.equal(
+                        (a as unknown as { reconnectAttempts: number }).reconnectAttempts,
+                        0,
+                        'delivered-but-refused still proves connectivity'
+                    );
+                }
+            );
+        } finally {
+            console.warn = originalWarn;
+        }
+        assert.ok(
+            warnings.some((w) => w.includes('unrouted_input')),
+            'the relay-carried typed rejection must be observable in logs'
+        );
+    });
+
     test('invalid outbound protocol payloads are dropped instead of queued or sent', async () => {
         const nativeSent: unknown[] = [];
         await withMockBrowser(
