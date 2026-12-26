@@ -64,7 +64,7 @@ const controlBehavior: {
 
 interface MockPipe {
     name?: string;
-    sender?: { id?: string };
+    sender?: { id?: string } | undefined;
     sent: unknown[];
     postMessage: (m: unknown) => void;
     onDisconnect: { addListener: (cb: () => void) => void };
