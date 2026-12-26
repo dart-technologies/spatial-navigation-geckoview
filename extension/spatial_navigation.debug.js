@@ -12892,6 +12892,9 @@ body *:focus, body *:focus-visible {
     }
     /**
      * Handle responses from native layer.
+     *
+     * @internal exported for integration tests; production input should arrive
+     * through the validated native messaging port rather than direct calls.
      */
     function handleNativeResponse(message, state) {
         if (!message || !message.type)

@@ -177,6 +177,9 @@ export function applyNativeConfigUpdate(
 
 /**
  * Handle responses from native layer.
+ *
+ * @internal exported for integration tests; production input should arrive
+ * through the validated native messaging port rather than direct calls.
  */
 export function handleNativeResponse(message: InboundMessage, state: SpatialNavState): void {
     if (!message || !message.type) return;

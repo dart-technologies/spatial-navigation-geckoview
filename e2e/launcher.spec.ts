@@ -112,7 +112,8 @@ test.describe('visibility gate: modality-aware overlay', () => {
 
         // Empty viewport chrome, not another focusable: the trusted pointerdown
         // itself must synchronously drive touch/hidden even before focus settles.
-        await page.mouse.click(1260, 700);
+        const viewport = page.viewportSize() ?? { width: 1280, height: 720 };
+        await page.mouse.click(viewport.width - 20, viewport.height - 20);
         await expect
             .poll(async () => (await hostGateState(page)).hostOpacity, {
                 message: 'trusted pointer input must hide the extension-gated overlay',

@@ -126,6 +126,19 @@ describe('native navigate command modality', () => {
             'hardware-nav'
         );
     });
+
+    test('invalid navigate direction does not flip modality', () => {
+        const state = createTestState([], {}, { visibilityMode: 'hardware-nav-only' });
+        state.handlerId = 1;
+        document.documentElement.setAttribute('data-spatnav-handler-id', '1');
+        state.lastReportedModality = 'touch';
+        ensureOverlay(state.config, state);
+
+        handleNativeResponse({ type: 'navigate', direction: 'sideways' }, state);
+
+        assert.equal(state.lastReportedModality, 'touch');
+        assert.equal(document.getElementById('spatnav-focus-host')?.getAttribute('data-modality'), 'touch');
+    });
 });
 
 describe('pageshow re-init debounce', () => {
