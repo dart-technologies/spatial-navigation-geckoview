@@ -417,3 +417,129 @@ reach the extension in the WebExtension-install shape that the AAOS/ATV
 host integrations use. Docs should gain: (1) the translation contract
 expectation, (2) the delivery preconditions (Android-view focus discipline
 documented here), (3) config-channel requirements per install shape.
+
+---
+
+## Seventh execution (2026-12-26) — FULL React Native host soak: every gate behavior in one controlled run
+
+**Purpose**: close the release-gate soak matrix for the RN host end-to-end —
+the sixth execution proved long-press and navigation but pre-dated the probe's
+seek-slider and overlay-visibility channels, so held-key traversal, slider
+pass-through, and overlay lifecycle still lacked on-device RN evidence.
+
+**Probe instrumentation added this run** (same PR as this record): a
+horizontal `input[type=range]` seek control below the pad row, a
+`controlEvents` channel recording `input` events, and an `overlayStates`
+channel polling the extension's shadow-DOM overlay visibility once per second.
+Both channels flow through the existing schema-validated, size-capped
+collector boundary.
+
+**Artifact provenance verified before driving**: the installed APK was pulled
+from the device and its embedded `assets/spatial_navigation/spatial_navigation.js`
+SHA-256 matched the post-hardening upstream artifact exactly
+(`bb007ecdd3066b68…dffe10fb37603`, upstream commit `86cc87b`). No rebuild was
+needed — the evidence measures the exact release-candidate artifact.
+
+### Results — the complete soak matrix
+
+Driving procedure: url-input dance → two-DOWN focus transfer → `KEYCODE_A`
+canary (positive delivery proof) → behavioral sequence. Every observation
+below is diffed against a pre-run backup (append-only file discipline).
+
+1. **Trusted delivery canary**: `a` keydown/up arrived `isTrusted=true` —
+   keys flow into web content and non-spatial keys pass through unconsumed
+   (host input-handling regression oracle).
+2. **Directional navigation with readable detail**: seven `navbeforefocus`
+   events, every one with `hasDetail: true` and readable `dir` +
+   `relatedTarget` keys. Focus trail: p1→p2 (RIGHT), p4→p3→p2 (LEFT×2),
+   p2→seek (DOWN), seek→p2 (UP).
+3. **`navnotarget` correctness**: DOWN from p4 produced readable
+   `navnotarget` (`dir: down`, keys `dir,relatedTarget,inTrap`) — geometrically
+   correct, since p4 (x≈624–792) does not horizontally overlap the 420px-wide
+   slider (x≈12–432). Negative space is navigated honestly.
+4. **Long-press closure**: `spatialNavigationLongPress` with `hasDetail:
+true`, `key: Enter`, `duration: 255` (threshold 250ms), `targetReadable:
+true`. Zero Enter keyups passed to document listeners — keyup-migration
+   consumption correct.
+5. **Held-key traversal**: one `--longpress KEYCODE_DPAD_RIGHT` hold produced
+   TWO `navbeforefocus` right events and a two-step focus trail p2→p3→p4,
+   ~416ms apart — initial press plus framework auto-repeat each navigate,
+   matching the 400ms initial-repeat-delay platform contract.
+6. **Seek pass-through**: with the slider focused, value-axis RIGHT presses
+   surfaced **keydown** at document listeners (unconsumed — consumed keys
+   never appear), the control's own `input` events incremented the value
+   40→41→42, focus stayed on the slider, and no nav events fired.
+7. **Cross-axis exit**: UP from the horizontal slider navigated away to p2 —
+   the control passes its value axis through without trapping focus.
+8. **Overlay lifecycle**: `overlayStates` recorded the shadow-DOM overlay
+   transitioning `visible: false → true` across the Xray boundary as focus
+   navigation began — the overlay renders in the real WebExtension install.
+
+### Verdict
+
+The React Native host soak is **complete against the release-gate definition**:
+held-key traversal, long-press, overlay lifecycle, seek-bar pass-through, and
+host input-handling regression canaries all positive on-device against the
+exact release-candidate artifact. Evidence archive:
+`~/Library/Logs/atv-probe-archive/observations-full-soak-rn-20261226.jsonl`
+(diff: `…-rundiff.jsonl`, machine summary: `summary-full-soak-rn-20261226.json`).
+
+### Lane notes for future operators
+
+- The probe server must be restarted after probe.html edits — kill by port
+  (`lsof -iTCP:8799`), never reuse a zombie: it serves the file fresh per
+  request but schema changes require the new server code. A zombie server
+  from the previous night was found holding the port this run.
+- Geometry matters when interpreting `navnotarget`: the seek slider only
+  overlaps p1/p2 horizontally, so DOWN is a valid move only from those pads.
+  Read `navnotarget` against the layout before treating it as a defect.
+
+---
+
+## Flutter host soak (2026-12-26) — second-host gate closed with a different integration shape
+
+The Flutter host exercises the **consume-and-re-inject** shape the RN host
+does not: `flutter_geckoview`'s platform view consumes physical DPAD keydowns
+to keep Android focus traversal inside the web surface, so the host must
+re-inject keys explicitly. This is the second integration risk the soak gate
+was created for, and it caught a real defect: the host's legacy re-injection
+synthesized page-world `KeyboardEvent`s via a `javascript:` URL — always
+`isTrusted=false`, which the post-hardening extension correctly ignores.
+
+**Host fix** (flutter-geckoview-private, branch `feat/spatial-nav-3-3-soak`,
+commit `b7326e9`): `injectKeyEvent` now dispatches real Android `KeyEvent`s
+directly into GeckoView's `onKeyDown`/`onKeyUp` input pipeline — trusted at
+the DOM layer, no page-world script. The API gained `repeatCount` so held-key
+auto-repeat fidelity survives re-injection; Android Back is translated to
+Escape before entering Gecko (Gecko filters Android Back before content
+dispatch). Bundled artifacts synchronized to upstream `86cc87b` — embedded
+fallback artifact verified character-for-character (128301 chars), all three
+asset copies hash-matched.
+
+**Lane**: `example/integration_test/spatial_nav_injection_test.dart` driving
+`example/assets/test_pages/spatial_nav_probe.html` on the same ATV_36
+emulator over the cleartext-permitted hermetic port. **Result: 3/3 passed.**
+
+Matrix evidence from the lane assertions:
+
+1. Spatial-nav activation on initial HTTP page and re-activation after URL
+   navigation.
+2. Re-injected DPAD_RIGHT navigates p1→p2 — trusted input end-to-end through
+   the consume-and-re-inject host shape.
+3. `navbeforefocus` direction/target detail readable across the Xray boundary.
+4. Enter long-press: readable detail, duration ≥ 200ms evidence, correct
+   target identity, keyup consumed (zero Enter keyups at page listeners).
+5. Zero untrusted page-world keydowns caused by the host re-injection path —
+   the direct regression oracle for the original defect class.
+6. Overlay visibility positive after navigation.
+7. Held-key traversal: repeated ACTION_DOWN with increasing `repeatCount`
+   traverses multiple elements in one held gesture.
+8. Seek-slider pass-through: horizontal arrows on the focused slider
+   increment its value and focus does not leave the control.
+
+**Verdict**: both host soaks are now empirically complete against the
+release-gate definition. The two hosts together cover both integration
+shapes: raw platform delivery (RN) and consume-and-re-inject with
+repeat-count fidelity (Flutter). Host-side contract documentation lives in
+the Flutter repo README ("Host key re-injection contract"); the
+extension-side input contract is in `docs/rails.md`.

@@ -179,7 +179,12 @@ For one-line setup of the most common environments, use `applyPreset()`:
 
 For the loadable WebExtension, install `window.spatialNavConfig` before the
 content script runs or send a native `configUpdate` afterward; the global API
-cannot exist before the extension bundle itself evaluates.
+cannot exist before the extension bundle itself evaluates. Content scripts run
+at `document_end`, so only a synchronous parse-time `<script>` reliably wins
+the race — see
+[`docs/CONFIGURATION.md`](docs/CONFIGURATION.md#config-channel-per-install-shape)
+for the per-install-shape config channel, including how Gecko's Xray boundary
+is handled.
 
 User-set values in `window.spatialNavConfig` always win over preset defaults.
 See [`docs/PRESETS.md`](docs/PRESETS.md) for what each preset configures.
@@ -426,6 +431,7 @@ To report a vulnerability, see [`SECURITY.md`](SECURITY.md). v3.0.1 shipped eigh
 - [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) — safe-range clamping & config validation reference
 - [`docs/SCORING.md`](docs/SCORING.md) — score weights and the design rationale
 - [`docs/PRESETS.md`](docs/PRESETS.md) — TV / phone / tablet / kiosk presets
+- [`docs/rails.md`](docs/rails.md) — rail ergonomics plus the host input contract (keycode translation, trusted-input requirement, delivery preconditions, repeat fidelity)
 - [`docs/MIGRATION.md`](docs/MIGRATION.md) — version migration notes
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — dev setup, testing, PR conventions
 
