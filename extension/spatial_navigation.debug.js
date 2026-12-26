@@ -347,6 +347,17 @@ var SpatialNavigation = (function (exports) {
     };
     const globalScope = typeof window !== 'undefined' ? window : globalThis;
     /**
+     * Trusted runtime configuration supplied through the native messaging layer.
+     *
+     * This layer deliberately lives in module memory, not on `window`: Gecko page
+     * config slots are page-controlled behind `wrappedJSObject`, so storing host
+     * patches there would let page accessors strip or rewrite them. The layer is
+     * folded into `getConfig()` after page-provided pre-init input, preserving
+     * native patches across same-module reinitialization while keeping the native
+     * host authoritative at runtime.
+     */
+    let nativeRuntimeConfigPatch = {};
+    /**
      * Resolve the scope through which page-provided configuration is actually
      * visible. Gecko content scripts see the page window through Xray vision,
      * which hides page-defined expandos: a host page writing
@@ -390,7 +401,7 @@ var SpatialNavigation = (function (exports) {
      */
     function getConfig() {
         const rawUserConfig = pageConfigScope().spatialNavConfig || pageConfigScope().flutterSpatialNavConfig || {};
-        const userConfig = validateUserConfig(rawUserConfig);
+        const userConfig = mergeValidatedConfig(validateUserConfig(rawUserConfig), nativeRuntimeConfigPatch);
         return {
             // Visual styling — numeric values are clamped so malicious config
             // can't produce invisible overlays (negative z-index), paint-thread
@@ -536,6 +547,19 @@ var SpatialNavigation = (function (exports) {
             }
         }
         return target;
+    }
+    /**
+     * Validate and retain a trusted native runtime patch in extension-owned module
+     * memory. Returns the validated patch so the caller can also apply it to the
+     * live state snapshot immediately, without a page-controlled config-slot read.
+     *
+     * @internal production callers should use the native `configUpdate` channel;
+     * this helper is exported only for the content-script orchestrator and tests.
+     */
+    function applyNativeRuntimeConfigPatch(config) {
+        const validated = validateUserConfig(config);
+        nativeRuntimeConfigPatch = mergeValidatedConfig({ ...nativeRuntimeConfigPatch }, validated);
+        return validated;
     }
     // =============================================================================
     // Validation
@@ -12798,10 +12822,15 @@ body *:focus, body *:focus-visible {
     function applyNativeConfigUpdate(config, state) {
         if (!config || typeof config !== 'object' || Array.isArray(config))
             return null;
-        // Re-validate any runtime config push from native, then refresh the
-        // complete state copy consumed by movement/overlay logic.
-        const validated = updateConfig(config);
-        state.config = getConfig();
+        // Re-validate any runtime config push from native, then merge it into
+        // the extension-owned state copy consumed by movement/overlay logic.
+        // Do not round-trip through window config slots here: in a Gecko
+        // WebExtension those slots are page-controlled behind wrappedJSObject,
+        // so a page accessor could intercept the write or the following read and
+        // strip a host patch. After initialization the state config is the
+        // authoritative runtime config; the window slots are pre-init inputs only.
+        const validated = applyNativeRuntimeConfigPatch(config);
+        state.config = mergeValidatedConfig({ ...state.config }, validated);
         refreshOverlayConfig(state.config, state);
         // Observer lifecycle is config-driven too. Refreshing scan membership
         // alone would leave disabled mutation/virtual observers firing forever

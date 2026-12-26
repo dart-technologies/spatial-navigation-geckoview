@@ -297,6 +297,18 @@ const globalScope: typeof globalThis & {
 type ConfigScope = typeof globalScope;
 
 /**
+ * Trusted runtime configuration supplied through the native messaging layer.
+ *
+ * This layer deliberately lives in module memory, not on `window`: Gecko page
+ * config slots are page-controlled behind `wrappedJSObject`, so storing host
+ * patches there would let page accessors strip or rewrite them. The layer is
+ * folded into `getConfig()` after page-provided pre-init input, preserving
+ * native patches across same-module reinitialization while keeping the native
+ * host authoritative at runtime.
+ */
+let nativeRuntimeConfigPatch: PartialSpatialNavConfig = {};
+
+/**
  * Resolve the scope through which page-provided configuration is actually
  * visible. Gecko content scripts see the page window through Xray vision,
  * which hides page-defined expandos: a host page writing
@@ -343,7 +355,10 @@ function clampNumber(value: unknown, min: number, max: number, fallback: number)
 export function getConfig(): SpatialNavConfig {
     const rawUserConfig =
         pageConfigScope().spatialNavConfig || pageConfigScope().flutterSpatialNavConfig || {};
-    const userConfig = validateUserConfig(rawUserConfig as Record<string, unknown>);
+    const userConfig = mergeValidatedConfig(
+        validateUserConfig(rawUserConfig as Record<string, unknown>),
+        nativeRuntimeConfigPatch
+    );
 
     return {
         // Visual styling — numeric values are clamped so malicious config
@@ -517,6 +532,25 @@ export function mergeValidatedConfig<T extends PartialSpatialNavConfig>(
         }
     }
     return target;
+}
+
+/**
+ * Validate and retain a trusted native runtime patch in extension-owned module
+ * memory. Returns the validated patch so the caller can also apply it to the
+ * live state snapshot immediately, without a page-controlled config-slot read.
+ *
+ * @internal production callers should use the native `configUpdate` channel;
+ * this helper is exported only for the content-script orchestrator and tests.
+ */
+export function applyNativeRuntimeConfigPatch(config: unknown): PartialSpatialNavConfig {
+    const validated = validateUserConfig(config);
+    nativeRuntimeConfigPatch = mergeValidatedConfig({ ...nativeRuntimeConfigPatch }, validated);
+    return validated;
+}
+
+/** Reset module-resident native patches between isolated test environments. */
+export function resetNativeRuntimeConfigPatchForTests(): void {
+    nativeRuntimeConfigPatch = {};
 }
 
 // =============================================================================
