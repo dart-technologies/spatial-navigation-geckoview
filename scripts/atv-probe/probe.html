@@ -67,11 +67,14 @@
                 focusTrail: [],
                 started: performance.now(),
             };
+            let lastFocusId = null;
             document.addEventListener(
                 'focusin',
                 (e) => {
+                    const id = e.target.dataset?.id || e.target.tagName;
+                    lastFocusId = id;
                     window.__probe.focusTrail.push({
-                        id: e.target.dataset?.id || e.target.tagName,
+                        id,
                         at: performance.now(),
                     });
                 },
@@ -172,9 +175,9 @@
             setInterval(() => {
                 const ae = document.activeElement;
                 const id = ae && ae.dataset ? ae.dataset.id || ae.tagName : 'none';
-                const trail = window.__probe.focusTrail;
-                if (!trail.length || trail[trail.length - 1].id !== id) {
-                    trail.push({ id: id + '(poll)', at: performance.now() });
+                if (id !== lastFocusId) {
+                    lastFocusId = id;
+                    window.__probe.focusTrail.push({ id: id + '(poll)', at: performance.now() });
                 }
                 flush(false);
             }, 1000);
