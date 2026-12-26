@@ -71,6 +71,9 @@ export interface FocusExitMessage extends OutboundMessage {
  * mode the ring is hidden, in hardware-nav mode it is shown. The
  * extension throttles emission to actual transitions — successive
  * pointer events in the same modality do not produce repeat messages.
+ * Hardware-nav transitions are normally not emitted: the host already
+ * knows it supplied the hardware input; the union keeps that direction
+ * available for hosts whose input arrives out-of-band.
  */
 export interface InputModalityChangeMessage extends OutboundMessage {
     type: 'inputModalityChange';

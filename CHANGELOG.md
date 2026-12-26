@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Fail-safe modality visibility gating.** `visibilityMode` now defaults to `'hardware-nav-only'`; touch input can no longer repaint the spatial-navigation ring or chevrons merely because a wrapper-injected CSS gate was blocked by page CSP. The extension stamps `data-modality`/`data-ring` on its overlay host, gates overlay painting in its own compartment, hides ring/previews on every trusted pointer, and preserves `visibilityMode: 'always'` as the explicit leanback/D-pad-only opt-out. Trusted host-native key input and validated native-port `navigate` commands engage hardware modality; page-synthetic key events remain rejected by the input trust boundary.
+
 ### Fixed
 
 - **Native vertical range inputs no longer have reversed D-pad behavior.** `input[type=range]` orientation detection now follows the engine's rendered axis: Gecko honors physical `orient` values and resolves logical/default axes against vertical/sideways CSS writing modes, while modern engines without the Gecko-only attribute use writing modes (plus legacy `slider-vertical` appearance). No `aria-orientation` is required. Arrows on the native control's real value axis pass through while cross-axis arrows remain spatial navigation; custom `role=slider` controls continue to use `aria-orientation`, and spinbuttons remain vertical by platform convention.

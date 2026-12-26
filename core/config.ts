@@ -57,9 +57,10 @@ export interface FocusGroupsConfig {
  * - `always`: opt-in. The overlay is visible whenever the extension
  *   renders it. Suitable for kiosks / leanback / fixed hardware-nav
  *   devices (dpad surfaces) that never receive touch input.
- * - `hardware-nav-only`: the host writes `data-modality` / `data-ring`
- *   attributes on the shadow host (`#spatnav-focus-host`); the overlay
- *   is hidden unless modality is `hardware-nav` AND ring is `visible`.
+ * - `hardware-nav-only`: the extension stamps `data-modality` /
+ *   `data-ring` attributes on the shadow host (`#spatnav-focus-host`);
+ *   the overlay is hidden unless modality is `hardware-nav` AND ring is
+ *   `visible`.
  *   This is the right default for any host that wants touch-aware
  *   focus rings (browser-style apps).
  */

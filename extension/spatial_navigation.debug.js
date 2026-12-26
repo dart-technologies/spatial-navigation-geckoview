@@ -416,7 +416,14 @@ var SpatialNavigation = (function (exports) {
             overlayGlowOpacity: clampNumber(userConfig.overlayGlowOpacity, 0, 1, 0.35),
             overlayGlowBlur: clampNumber(userConfig.overlayGlowBlur, 0, 64, 14),
             overlayInnerGlowOpacity: clampNumber(userConfig.overlayInnerGlowOpacity, 0, 1, 0.16),
-            visibilityMode: userConfig.visibilityMode === 'hardware-nav-only' ? 'hardware-nav-only' : 'always',
+            // Fail-safe polarity (v3.3.0): default to 'hardware-nav-only' so the
+            // ring/chevron overlay never paints from touch interaction unless a
+            // host explicitly opts into 'always' (leanback/dpad surfaces). The
+            // old 'always' default meant hybrid/touch hosts depended entirely on
+            // a wrapper-injected CSS gate delivered over `javascript:` URLs —
+            // which page CSP (YouTube Trusted-Types) blocks, leaving the overlay
+            // ungated and visible on every tap-to-focus.
+            visibilityMode: userConfig.visibilityMode === 'always' ? 'always' : 'hardware-nav-only',
             enableFocusPulse: userConfig.enableFocusPulse === true,
             // Default to `'scroll'` so a directional press at a viewport
             // boundary on a long page scrolls into view instead of silently
@@ -3227,6 +3234,16 @@ body *:focus, body *:focus-visible {
         // overlay is purely visual chrome and should NOT be announced by AT.
         host.setAttribute('role', 'presentation');
         host.setAttribute('aria-hidden', 'true');
+        // Visibility-gate attributes are EXTENSION-authoritative (v3.3.0): the
+        // `:host([data-modality][data-ring])` reveal in `generateShadowCSS`
+        // used to depend on the WRAPPER writing these via a `javascript:` URL
+        // load, which page CSP (YouTube's Trusted-Types policy) can block —
+        // leaving the gate permanently absent. Stamping them here, from the
+        // extension's own modality state, makes the gate work on every page
+        // with no host round-trip. Wrapper writes of the same attributes stay
+        // harmless: both writers derive from the same physical input events.
+        host.setAttribute('data-modality', state.lastReportedModality || 'touch');
+        host.setAttribute('data-ring', 'hidden');
         document.body.appendChild(host);
         const shadow = host.attachShadow({ mode: 'open' });
         const shadowStyle = document.createElement('style');
@@ -3728,11 +3745,10 @@ body *:focus, body *:focus-visible {
             '}',
             // Visibility gate — when `visibilityMode === 'hardware-nav-only'`,
             // hide the entire shadow subtree (ring + previews + label + HUD)
-            // by default and reveal only when the host writes
+            // by default and reveal only when the extension has stamped
             // `data-modality="hardware-nav" data-ring="visible"` on
-            // `#spatnav-focus-host`. The host is responsible for writing
-            // the attributes; the wrapper (e.g. `FocusStyleManager`) does
-            // this from its touch-aware state machine. Default-hidden so a
+            // `#spatnav-focus-host`. Wrapper writes of the same attributes are
+            // compatible but no longer load-bearing. Default-hidden so a
             // missing attribute keeps the overlay invisible — fail-safe.
             ...(config.visibilityMode === 'hardware-nav-only'
                 ? [
@@ -3801,6 +3817,7 @@ body *:focus, body *:focus-visible {
             if (state.overlay) {
                 state.overlay.classList.remove('visible');
             }
+            setHostRing(state, false);
             const shadow = state.overlayHost?.shadowRoot;
             const label = shadow?.getElementById(overlayLabelId);
             if (label) {
@@ -3809,6 +3826,7 @@ body *:focus, body *:focus-visible {
             updateDebugHud(state);
             return;
         }
+        setHostRing(state, true);
         // Get the visual bounds using our consolidated logic
         const rect = calculateVisualRect(element);
         const overlay = state.overlay;
@@ -3925,12 +3943,38 @@ body *:focus, body *:focus-visible {
         }
     }
     /**
+     * Stamp the current input modality onto the overlay host so the
+     * `:host([data-modality="hardware-nav"][data-ring="visible"])` CSS gate
+     * (see `generateShadowCSS`) tracks the EXTENSION's own modality state —
+     * no wrapper round-trip, so it cannot be lost to page CSP or host
+     * re-creation. Safe no-op before the host exists.
+     */
+    function setHostModality(modality) {
+        const host = document.getElementById(overlayHostId);
+        if (host) {
+            host.setAttribute('data-modality', modality);
+        }
+    }
+    /** Mark trusted hardware navigation in state and on the host CSS gate. */
+    function setHardwareNavModality(state) {
+        state.lastReportedModality = 'hardware-nav';
+        setHostModality('hardware-nav');
+    }
+    /** Stamp ring visibility onto the overlay host (see `setHostModality`). */
+    function setHostRing(state, visible) {
+        const host = state.overlayHost || document.getElementById(overlayHostId);
+        if (host) {
+            host.setAttribute('data-ring', visible ? 'visible' : 'hidden');
+        }
+    }
+    /**
      * Hide the focus overlay.
      */
     function hideOverlay(state) {
         if (state.overlay) {
             state.overlay.classList.remove('visible');
         }
+        setHostRing(state, false);
         if (state.activeResizeObserver) {
             state.activeResizeObserver.disconnect();
             state.activeResizeObserver = null;
@@ -7467,24 +7511,34 @@ body *:focus, body *:focus-visible {
     function scheduleOverlayUpdate(target, state) {
         if (!isCurrentInstall(state.handlerId))
             return;
-        if (state.overlaySuppressed) {
-            // [diag] If "ring vanished" coincides with this branch firing,
-            // the bug is upstream — someone set `overlaySuppressed = true`
-            // before scroll-tracking could re-position. Cross-reference the
-            // adjacent "suppressOverlay(reason=...)" log to identify the
-            // culprit.
-            // Promoted to log.warn so prod traces show when scheduleOverlayUpdate
-            // is gated (this is THE smoking-gun signal for "ring should be
-            // visible but isn`t" reports).
-            // R29-04: same intrinsic-clock migration as warnThrottled — null
-            // stays throttled rather than risking per-event console writes.
-            const now = intrinsicNow();
-            const lastSuppressedWarn = suppressedWarningAt.get(state);
-            if (now !== null &&
-                (lastSuppressedWarn === undefined ||
-                    now - lastSuppressedWarn >= SUPPRESSED_WARNING_MIN_INTERVAL_MS)) {
-                suppressedWarningAt.set(state, now);
-                log$b.warn(`scheduleOverlayUpdate: SKIPPED — overlaySuppressed=true target=${safeTagName(target)}`);
+        // Modality gate (v3.3.0): in 'hardware-nav-only' mode the ring and
+        // chevron previews may only paint while the last observed input was a
+        // hardware key. A tap-to-focus (capture-phase `focus` listener in
+        // handlers.ts) or a touch drag-scroll otherwise repaints them — the
+        // exact leak users saw on Trusted-Types pages where the wrapper's CSS
+        // gate injection is CSP-blocked. Enforced here, in the extension's own
+        // compartment, so no host round-trip can break it.
+        const modalityHidden = state.config?.visibilityMode === 'hardware-nav-only' && state.lastReportedModality !== 'hardware-nav';
+        if (modalityHidden || state.overlaySuppressed) {
+            if (modalityHidden) {
+                hideOverlay(state);
+                hidePreviewElements(state);
+            }
+            else {
+                // [diag] If "ring vanished" coincides with this branch firing,
+                // the bug is upstream — someone set `overlaySuppressed = true`
+                // before scroll-tracking could re-position. Cross-reference the
+                // adjacent "suppressOverlay(reason=...)" log to identify the
+                // culprit. R29-04: same intrinsic-clock migration as warnThrottled
+                // — null stays throttled rather than risking per-event console writes.
+                const now = intrinsicNow();
+                const lastSuppressedWarn = suppressedWarningAt.get(state);
+                if (now !== null &&
+                    (lastSuppressedWarn === undefined ||
+                        now - lastSuppressedWarn >= SUPPRESSED_WARNING_MIN_INTERVAL_MS)) {
+                    suppressedWarningAt.set(state, now);
+                    log$b.warn(`scheduleOverlayUpdate: SKIPPED — overlaySuppressed=true target=${safeTagName(target)}`);
+                }
             }
             // Ensure no pending overlay update re-shows the overlay after an exit.
             if (state.updateTimer) {
@@ -10491,10 +10545,12 @@ body *:focus, body *:focus-visible {
             const activeElement = getActiveElement();
             if (!activeElement || !isEditableElement(activeElement)) {
                 // Mark hardware-nav so the next real pointer event flips us back to
-                // touch (the modality watcher in `main.ts` reads this). Stop same-target
-                // duplicate handlers only now that we know this key is ours; unrelated
-                // typing keys must continue to propagate to the page.
-                state.lastReportedModality = 'hardware-nav';
+                // touch (the modality watcher in `main.ts` reads this). Host-native
+                // injected keys count too: LAN-remote navigation must keep its
+                // visible ring, and the next trusted pointer immediately reverts to
+                // touch. Stop same-target duplicate handlers only now that we know
+                // this key is ours; unrelated typing keys must continue to propagate.
+                setHardwareNavModality(state);
                 event.stopImmediatePropagation();
                 const longPressThreshold = state.config.longPressThresholdMs;
                 if (longPressThreshold > 0 && activeElement) {
@@ -10528,7 +10584,8 @@ body *:focus, body *:focus-visible {
         // We're committed to handling a directional key; mark hardware-nav so the
         // pointer watcher resumes transition reporting, and suppress duplicate
         // same-target handlers without interfering with ordinary typing keys.
-        state.lastReportedModality = 'hardware-nav';
+        // Host-native injected keys count too (see the Enter/Space branch).
+        setHardwareNavModality(state);
         event.stopImmediatePropagation();
         debugLog(log$6, `directional key: ${event.key}`);
         // R28-02: the keypress refresh throttle runs on the intrinsic clock —
@@ -10889,7 +10946,7 @@ body *:focus, body *:focus-visible {
             debugLog(log$6, `long-press keyup aborted: target drifted`);
             return;
         }
-        state.lastReportedModality = 'hardware-nav';
+        setHardwareNavModality(state);
         handleActivationKey(event, state, handlerId);
     }
     function handleActivationKey(event, state, handlerId) {
@@ -12705,27 +12762,19 @@ body *:focus, body *:focus-visible {
                 return;
             if (!isCurrentInstall(state.handlerId))
                 return;
+            // ALWAYS hide on a trusted pointer — even when modality is already
+            // 'touch'. A touch-only session otherwise never ran the hide at all,
+            // so a ring painted by any other path stayed up. Only the modality
+            // transition + postback below are throttled. The synchronous hide is
+            // also the extension-local belt-and-braces for the wrapper-side gate
+            // race: host re-creation and asynchronous wrapper attribute writes
+            // cannot leave chevrons visible after a real touch.
+            hideOverlay(state);
+            hidePreviewElements(state);
             if (state.lastReportedModality === 'touch')
                 return;
             state.lastReportedModality = 'touch';
-            // Belt-and-braces: hide ring + preview chevrons directly via the
-            // extension's own DOM manipulation. The wrapper-side shadow-DOM
-            // `:host { opacity: 0 }` gate normally handles this — but the
-            // wrapper's runJavaScript is async (queued on the platform
-            // channel) and there's a window where:
-            //   - YouTube / similar SPA fires a `pageshow` or re-init event
-            //   - Extension calls `ensureOverlay` → removes old host, creates
-            //     fresh host (no wrapper marker style, no `data-modality`)
-            //   - User touches before the wrapper's next `_writeHostAttributes`
-            //     lands
-            // During that race, the extension's `showOverlay(null)` path
-            // removes the ring's `.visible` class (ring hides via extension
-            // CSS) but the chevrons keep their `.show` class — visible. The
-            // synchronous hide here closes that gap regardless of wrapper
-            // timing. Idempotent: both helpers no-op when their targets are
-            // already hidden.
-            hideOverlay(state);
-            hidePreviewElements(state);
+            setHostModality('touch');
             postback('touch');
         };
         doc.addEventListener('pointerdown', handlePointer, { passive: true, capture: true });
@@ -12864,6 +12913,9 @@ body *:focus, body *:focus-visible {
             case 'navigate': {
                 const dir = message.direction;
                 if (dir && directionByName[dir]) {
+                    // Native port navigation is host hardware input even when the
+                    // host does not dispatch key events through the page.
+                    setHardwareNavModality(state);
                     moveInDirection(directionByName[dir], null, state);
                 }
                 break;
@@ -13407,6 +13459,7 @@ body *:focus, body *:focus-visible {
     exports.applyNativeConfigUpdate = applyNativeConfigUpdate;
     exports.applyPreset = applyPreset;
     exports.getConfig = getConfig;
+    exports.handleNativeResponse = handleNativeResponse;
     exports.initSpatialNavigation = initSpatialNavigation;
     exports.updateConfig = updateConfig;
 

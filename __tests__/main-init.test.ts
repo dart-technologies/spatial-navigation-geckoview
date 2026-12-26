@@ -25,18 +25,24 @@ import {
 } from './helpers/dom_env';
 import { directionByName, getConfig } from '../core/config';
 import { moveInDirection } from '../navigation/movement';
+import { ensureOverlay } from '../core/overlay';
+import type { InboundMessage } from '../messaging/types';
+import type { SpatialNavState } from '../core/state';
 
 let initSpatialNavigation: () => void;
 let applyNativeConfigUpdate: (
     config: unknown,
     state: ReturnType<typeof createTestState>
 ) => Record<string, unknown> | null;
+let handleNativeResponse: (message: InboundMessage, state: SpatialNavState) => void;
 
 before(async () => {
     const mod = await import('../main');
     initSpatialNavigation = (mod as { initSpatialNavigation: () => void }).initSpatialNavigation;
     applyNativeConfigUpdate = (mod as { applyNativeConfigUpdate: typeof applyNativeConfigUpdate })
         .applyNativeConfigUpdate;
+    handleNativeResponse = (mod as { handleNativeResponse: typeof handleNativeResponse })
+        .handleNativeResponse;
 });
 
 describe('initSpatialNavigation — happy-path init', () => {
@@ -98,6 +104,27 @@ describe('initSpatialNavigation — happy-path init', () => {
         assert.equal(typeof elProto.spatialNavigationSearch, 'function');
         assert.equal(typeof elProto.focusableAreas, 'function');
         assert.equal(typeof elProto.getSpatialNavigationContainer, 'function');
+    });
+});
+
+describe('native navigate command modality', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => teardownDomEnv());
+
+    test('navigate marks trusted host hardware input in state and on the overlay host', () => {
+        const state = createTestState([], {}, { visibilityMode: 'hardware-nav-only' });
+        state.handlerId = 1;
+        document.documentElement.setAttribute('data-spatnav-handler-id', '1');
+        state.lastReportedModality = 'touch';
+        ensureOverlay(state.config, state);
+
+        handleNativeResponse({ type: 'navigate', direction: 'down' }, state);
+
+        assert.equal(state.lastReportedModality, 'hardware-nav');
+        assert.equal(
+            document.getElementById('spatnav-focus-host')?.getAttribute('data-modality'),
+            'hardware-nav'
+        );
     });
 });
 

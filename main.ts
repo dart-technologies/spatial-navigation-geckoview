@@ -27,7 +27,13 @@ import {
     type PartialSpatialNavConfig,
 } from './core/config';
 import { getState, type SpatialNavState } from './core/state';
-import { ensureStyles, ensureOverlay, refreshOverlayConfig, showOverlay } from './core/overlay';
+import {
+    ensureStyles,
+    ensureOverlay,
+    refreshOverlayConfig,
+    setHardwareNavModality,
+    showOverlay,
+} from './core/overlay';
 import { updatePreviewVisualsThrottled } from './utils/focus-helpers';
 import { intrinsicNow } from './utils/intrinsic';
 import {
@@ -172,7 +178,7 @@ export function applyNativeConfigUpdate(
 /**
  * Handle responses from native layer.
  */
-function handleNativeResponse(message: InboundMessage, state: SpatialNavState): void {
+export function handleNativeResponse(message: InboundMessage, state: SpatialNavState): void {
     if (!message || !message.type) return;
     // Direct native ports can outlive the content-script world that opened
     // them. Commands are state-changing, so stale installations must not
@@ -192,6 +198,9 @@ function handleNativeResponse(message: InboundMessage, state: SpatialNavState): 
         case 'navigate': {
             const dir = (message as InboundMessage & { direction?: DirectionName }).direction;
             if (dir && directionByName[dir]) {
+                // Native port navigation is host hardware input even when the
+                // host does not dispatch key events through the page.
+                setHardwareNavModality(state);
                 moveInDirection(directionByName[dir], null, state);
             }
             break;

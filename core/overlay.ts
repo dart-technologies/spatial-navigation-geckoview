@@ -710,11 +710,10 @@ export function generateShadowCSS(config: SpatialNavConfig): string {
         '}',
         // Visibility gate — when `visibilityMode === 'hardware-nav-only'`,
         // hide the entire shadow subtree (ring + previews + label + HUD)
-        // by default and reveal only when the host writes
+        // by default and reveal only when the extension has stamped
         // `data-modality="hardware-nav" data-ring="visible"` on
-        // `#spatnav-focus-host`. The host is responsible for writing
-        // the attributes; the wrapper (e.g. `FocusStyleManager`) does
-        // this from its touch-aware state machine. Default-hidden so a
+        // `#spatnav-focus-host`. Wrapper writes of the same attributes are
+        // compatible but no longer load-bearing. Default-hidden so a
         // missing attribute keeps the overlay invisible — fail-safe.
         ...(config.visibilityMode === 'hardware-nav-only'
             ? [
@@ -960,6 +959,12 @@ export function setHostModality(modality: 'touch' | 'hardware-nav'): void {
     if (host) {
         host.setAttribute('data-modality', modality);
     }
+}
+
+/** Mark trusted hardware navigation in state and on the host CSS gate. */
+export function setHardwareNavModality(state: SpatialNavState): void {
+    state.lastReportedModality = 'hardware-nav';
+    setHostModality('hardware-nav');
 }
 
 /** Stamp ring visibility onto the overlay host (see `setHostModality`). */

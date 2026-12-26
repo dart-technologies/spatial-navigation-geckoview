@@ -50,7 +50,7 @@ import {
     intrinsicAttr,
 } from '../utils/intrinsic';
 import { walkComposedElementsBounded } from '../utils/dom-walk';
-import { setHostModality } from '../core/overlay';
+import { setHardwareNavModality } from '../core/overlay';
 import { isMenuToggleElement, tryCloseOpenMenuToggle } from './menu_toggle';
 import type { BrowserRuntime } from '../globals';
 import type { SimulateClickMessage } from '../messaging/types';
@@ -304,8 +304,7 @@ export function handleKeyDown(event: KeyboardEvent, state: SpatialNavState): voi
             // visible ring, and the next trusted pointer immediately reverts to
             // touch. Stop same-target duplicate handlers only now that we know
             // this key is ours; unrelated typing keys must continue to propagate.
-            state.lastReportedModality = 'hardware-nav';
-            setHostModality('hardware-nav');
+            setHardwareNavModality(state);
             event.stopImmediatePropagation();
             const longPressThreshold = state.config.longPressThresholdMs;
             if (longPressThreshold > 0 && activeElement) {
@@ -341,8 +340,7 @@ export function handleKeyDown(event: KeyboardEvent, state: SpatialNavState): voi
     // pointer watcher resumes transition reporting, and suppress duplicate
     // same-target handlers without interfering with ordinary typing keys.
     // Host-native injected keys count too (see the Enter/Space branch).
-    state.lastReportedModality = 'hardware-nav';
-    setHostModality('hardware-nav');
+    setHardwareNavModality(state);
     event.stopImmediatePropagation();
 
     debugLog(log, `directional key: ${event.key}`);
@@ -731,7 +729,7 @@ export function handleKeyUp(event: KeyboardEvent, state: SpatialNavState, handle
         debugLog(log, `long-press keyup aborted: target drifted`);
         return;
     }
-    state.lastReportedModality = 'hardware-nav';
+    setHardwareNavModality(state);
     handleActivationKey(event, state, handlerId);
 }
 

@@ -99,42 +99,31 @@ export function scheduleOverlayUpdate(target: HTMLElement, state: SpatialNavStat
     // exact leak users saw on Trusted-Types pages where the wrapper's CSS
     // gate injection is CSP-blocked. Enforced here, in the extension's own
     // compartment, so no host round-trip can break it.
-    if (
-        state.config?.visibilityMode === 'hardware-nav-only' &&
-        state.lastReportedModality !== 'hardware-nav'
-    ) {
-        if (state.updateTimer) {
-            cancelAnimationFrame(state.updateTimer);
-            state.updateTimer = null;
-        }
-        hideOverlay(state);
-        hidePreviewElements(state);
-        if (target && target.nodeType === 1) {
-            state.lastFocusedElement = target;
-        }
-        return;
-    }
-
-    if (state.overlaySuppressed) {
-        // [diag] If "ring vanished" coincides with this branch firing,
-        // the bug is upstream — someone set `overlaySuppressed = true`
-        // before scroll-tracking could re-position. Cross-reference the
-        // adjacent "suppressOverlay(reason=...)" log to identify the
-        // culprit.
-        // Promoted to log.warn so prod traces show when scheduleOverlayUpdate
-        // is gated (this is THE smoking-gun signal for "ring should be
-        // visible but isn`t" reports).
-        // R29-04: same intrinsic-clock migration as warnThrottled — null
-        // stays throttled rather than risking per-event console writes.
-        const now = intrinsicNow();
-        const lastSuppressedWarn = suppressedWarningAt.get(state);
-        if (
-            now !== null &&
-            (lastSuppressedWarn === undefined ||
-                now - lastSuppressedWarn >= SUPPRESSED_WARNING_MIN_INTERVAL_MS)
-        ) {
-            suppressedWarningAt.set(state, now);
-            log.warn(`scheduleOverlayUpdate: SKIPPED — overlaySuppressed=true target=${safeTagName(target)}`);
+    const modalityHidden =
+        state.config?.visibilityMode === 'hardware-nav-only' && state.lastReportedModality !== 'hardware-nav';
+    if (modalityHidden || state.overlaySuppressed) {
+        if (modalityHidden) {
+            hideOverlay(state);
+            hidePreviewElements(state);
+        } else {
+            // [diag] If "ring vanished" coincides with this branch firing,
+            // the bug is upstream — someone set `overlaySuppressed = true`
+            // before scroll-tracking could re-position. Cross-reference the
+            // adjacent "suppressOverlay(reason=...)" log to identify the
+            // culprit. R29-04: same intrinsic-clock migration as warnThrottled
+            // — null stays throttled rather than risking per-event console writes.
+            const now = intrinsicNow();
+            const lastSuppressedWarn = suppressedWarningAt.get(state);
+            if (
+                now !== null &&
+                (lastSuppressedWarn === undefined ||
+                    now - lastSuppressedWarn >= SUPPRESSED_WARNING_MIN_INTERVAL_MS)
+            ) {
+                suppressedWarningAt.set(state, now);
+                log.warn(
+                    `scheduleOverlayUpdate: SKIPPED — overlaySuppressed=true target=${safeTagName(target)}`
+                );
+            }
         }
         // Ensure no pending overlay update re-shows the overlay after an exit.
         if (state.updateTimer) {

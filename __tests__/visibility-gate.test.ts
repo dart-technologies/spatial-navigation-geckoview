@@ -21,13 +21,10 @@
  *      `data-ring` attributes so the shadow `:host(...)` CSS gate works
  *      with no wrapper round-trip (CSP-immune).
  *
- * Deliberate contract, pinned below: SYNTHETIC keydowns still flip
- * modality to `'hardware-nav'`. The AAOS receiver's LAN-remote D-pad
- * injects `isTrusted:false` keydowns (`_injectRemoteKeyJs`), and remote
- * navigation must keep its visible ring. A page dispatching fake keydowns
- * can therefore show the ring — strictly less exposure than the pre-fix
- * behavior where every tap showed it, and any trusted pointer event
- * immediately reverts to touch/hidden.
+ * Trust contract after the input hardening merge: host-native key injection
+ * is trusted and flips modality to `'hardware-nav'`; page-dispatched
+ * synthetic keydowns are rejected before any navigation or modality state
+ * changes. The positive and negative halves are both pinned below.
  */
 
 import { test, describe, beforeEach, afterEach } from 'node:test';
@@ -82,12 +79,12 @@ function stateWithOverlay(
 describe('visibilityMode default (config)', () => {
     beforeEach(() => setupDomEnv());
     afterEach(() => {
-        delete globalThis.flutterSpatialNavConfig;
+        globalThis.flutterSpatialNavConfig = undefined;
         teardownDomEnv();
     });
 
     test('defaults to hardware-nav-only (fail-safe polarity)', () => {
-        delete globalThis.flutterSpatialNavConfig;
+        globalThis.flutterSpatialNavConfig = undefined;
         assert.equal(getConfig().visibilityMode, 'hardware-nav-only');
     });
 
@@ -244,6 +241,22 @@ describe('keydown modality contract', () => {
             'host-native (trusted) D-pad keys must keep engaging the ring'
         );
         assert.equal(overlayHost().getAttribute('data-modality'), 'hardware-nav');
+    });
+
+    test('modifier-chorded arrows pass through without flipping modality', () => {
+        const btn = createElement({ tagName: 'button', rect: { x: 0, y: 60, width: 100, height: 30 } });
+        const state = stateWithOverlay('touch');
+        state.handlerId = 1;
+        document.documentElement.setAttribute('data-spatnav-handler-id', '1');
+        state.focusables = [];
+        state.focusableElements = [btn];
+
+        const event = createKeyboardEvent({ key: 'ArrowDown', timeStamp: 44, ctrlKey: true });
+        handleKeyDown(event as unknown as KeyboardEvent, state);
+
+        assert.equal(state.lastReportedModality, 'touch');
+        assert.equal(overlayHost().getAttribute('data-modality'), 'touch');
+        assert.equal(event.stopImmediatePropagationCalled, false);
     });
 
     test('page-synthetic ArrowDown cannot flip modality to hardware-nav', () => {
