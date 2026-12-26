@@ -107,6 +107,9 @@ try {
 
         const scheduleControlReconnect = (): void => {
             if (controlReconnectTimer) return;
+            // No audience, no control plane: with zero frame pipes a reconnect
+            // would only hold the non-persistent background awake for nothing.
+            if (framePipes.size === 0) return;
             const delay = controlRetryMs;
             controlRetryMs = Math.min(controlRetryMs * 2, CONTROL_RETRY_MAX_MS);
             controlReconnectTimer = setTimeout(() => {
@@ -115,8 +118,33 @@ try {
             }, delay);
         };
 
+        /**
+         * Deliberate control-plane teardown — the inverse of the disconnect
+         * path. Nulling BEFORE disconnect() turns the port's own disconnect
+         * listener into a no-op through its identity comparison, so teardown
+         * never re-triggers the reconnect it is cancelling.
+         */
+        const teardownControlPort = (): void => {
+            if (controlReconnectTimer) {
+                clearTimeout(controlReconnectTimer);
+                controlReconnectTimer = null;
+            }
+            const port = controlPort;
+            controlPort = null;
+            try {
+                port?.disconnect?.();
+            } catch {
+                // Teardown must never throw — the pipe lifecycle depends on it.
+            }
+        };
+
         function ensureControlPort(): void {
             if (controlPort) return;
+            // Subscriber-scoped invariant: the control port exists only while
+            // at least one frame pipe can receive its broadcasts. Besides being
+            // pointless without an audience, an open native port pins the
+            // non-persistent background in memory (PR #82 review).
+            if (framePipes.size === 0) return;
             // Hoisted function declarations get no use-site narrowing, so
             // re-establish definedness locally.
             const rt = runtime;
@@ -151,7 +179,11 @@ try {
                 broadcastToFrames(inbound);
             });
             port.onDisconnect.addListener(() => {
-                if (controlPort === port) controlPort = null;
+                // Identity comparison doubles as the deliberate-teardown gate:
+                // teardownControlPort nulls before disconnecting, so its fire
+                // returns here without scheduling a reconnect.
+                if (controlPort !== port) return;
+                controlPort = null;
                 scheduleControlReconnect();
             });
             debugLog(log, 'inbound control port open', appId);
@@ -167,8 +199,18 @@ try {
                 return;
             }
             framePipes.add(port);
+            // A subscriber arrived — the control plane has an audience again.
+            // With a retained probe-lock this reopens immediately; without one
+            // the next successful relay send establishes it (the content
+            // script re-sends spatialNavInit on pipe reconnect for exactly
+            // this reason).
+            ensureControlPort();
             port.onDisconnect.addListener(() => {
                 framePipes.delete(port);
+                // Last subscriber gone: nobody can receive native commands, so
+                // release the control port and let the non-persistent
+                // background idle out (PR #82 review).
+                if (framePipes.size === 0) teardownControlPort();
             });
         });
 

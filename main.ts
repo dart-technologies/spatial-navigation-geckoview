@@ -119,7 +119,24 @@ function connectMessaging(state: SpatialNavState): MessagingAdapter {
     // Pick an adapter based on which WebExtension bridge (if any) is available.
     const adapter: MessagingAdapter =
         typeof browser !== 'undefined' && browser?.runtime
-            ? new GeckoViewMessagingAdapter()
+            ? new GeckoViewMessagingAdapter({
+                  // The inbound pipe only reopens after the non-persistent
+                  // background behind it restarted — and a fresh background has
+                  // no probe-lock, so native-initiated commands (engage/
+                  // navigate) silently stop arriving until unrelated outbound
+                  // traffic re-primes it. Re-sending init IS that prime:
+                  // idempotent host-side (every page load sends one), and its
+                  // relay success re-establishes the lock and the control port
+                  // (PR #82 review).
+                  onInboundPipeReconnected: () => {
+                      postToNative({
+                          type: 'spatialNavInit',
+                          version: state.version,
+                          url: location.href,
+                          timestamp: Date.now(),
+                      });
+                  },
+              })
             : new NoopMessagingAdapter();
     messagingAdapter = adapter;
 

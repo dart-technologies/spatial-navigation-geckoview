@@ -12430,9 +12430,12 @@ body *:focus, body *:focus-visible {
             this.reconnectAttempts = 0;
             this.reconnectTimer = null;
             this.manuallyDisconnected = false;
+            /** Distinguishes the first pipe open (no prime needed) from a reopen. */
+            this.pipeHasConnected = false;
             /** Probe-and-lock sender over the hard-coded native-app-id allowlist. */
             this.sendToNative = createNativeSender();
             this.preferDirectNativeTransport = options.preferDirectNativeTransport === true;
+            this.onInboundPipeReconnected = options.onInboundPipeReconnected;
         }
         isAvailable() {
             const b = getBrowser();
@@ -12465,7 +12468,11 @@ body *:focus, body *:focus-visible {
                 // send fails asynchronously; resetting here would make the backoff
                 // cap ineffective and retry forever. Only an opened port or a
                 // successful native/relay response below proves connectivity.
-                if (portOpened)
+                // The pipe is the control-plane transport in the default relay
+                // configuration: a successful open is connectivity proof exactly
+                // like the direct port, and a STABLE pipe must not accumulate
+                // backoff against the next genuine drop (PR #82 review).
+                if (portOpened || pipeOpened)
                     this.reconnectAttempts = 0;
                 this.flushQueue();
                 debugLog(log$3, this.port
@@ -12702,6 +12709,21 @@ body *:focus, body *:focus-visible {
                     }
                 });
                 this.inboundPipe = pipe;
+                // A reopen means the background behind the pipe was restarted —
+                // its probe-lock is empty and the control plane is dead until
+                // outbound traffic re-primes it. The first open needs no prime:
+                // page init sends spatialNavInit on its own. Firing for every
+                // reopen (not only proven restarts) is safe because init is
+                // idempotent host-side by construction.
+                if (this.pipeHasConnected) {
+                    try {
+                        this.onInboundPipeReconnected?.();
+                    }
+                    catch {
+                        // A subscriber exception must not break the transport open.
+                    }
+                }
+                this.pipeHasConnected = true;
                 debugLog(log$3, 'inbound relay pipe open');
                 return true;
             }
@@ -13059,7 +13081,24 @@ body *:focus, body *:focus-visible {
             return messagingAdapter;
         // Pick an adapter based on which WebExtension bridge (if any) is available.
         const adapter = typeof browser !== 'undefined' && browser?.runtime
-            ? new GeckoViewMessagingAdapter()
+            ? new GeckoViewMessagingAdapter({
+                // The inbound pipe only reopens after the non-persistent
+                // background behind it restarted — and a fresh background has
+                // no probe-lock, so native-initiated commands (engage/
+                // navigate) silently stop arriving until unrelated outbound
+                // traffic re-primes it. Re-sending init IS that prime:
+                // idempotent host-side (every page load sends one), and its
+                // relay success re-establishes the lock and the control port
+                // (PR #82 review).
+                onInboundPipeReconnected: () => {
+                    postToNative({
+                        type: 'spatialNavInit',
+                        version: state.version,
+                        url: location.href,
+                        timestamp: Date.now(),
+                    });
+                },
+            })
             : new NoopMessagingAdapter();
         messagingAdapter = adapter;
         adapter.onMessage((message) => handleNativeResponse(message, state));

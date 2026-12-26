@@ -599,6 +599,69 @@ describe('GeckoViewMessagingAdapter', () => {
         );
     });
 
+    test('a reopened inbound pipe fires onInboundPipeReconnected — never the first open', async () => {
+        // PR #82 round-3: the pipe only reopens after the non-persistent
+        // background behind it restarted, and a fresh background has no
+        // probe-lock. This callback is main.ts's cue to re-send spatialNavInit
+        // and re-prime the control plane; firing on the FIRST open would be a
+        // duplicate init every page load.
+        const pipe = makePort('spatial-nav-inbound-v1');
+        let reconnects = 0;
+        await withMockBrowser(
+            {
+                sendMessage: async () => ({ success: true }),
+                connect: () => pipe,
+            },
+            async () => {
+                const a = new GeckoViewMessagingAdapter({
+                    onInboundPipeReconnected: () => {
+                        reconnects++;
+                    },
+                });
+                await a.connect();
+                assert.equal(reconnects, 0, 'the first pipe open is not a reconnect');
+
+                pipe.onDisconnect.fire();
+                await a.connect();
+                assert.equal(reconnects, 1, 'a pipe reopen after a drop must fire exactly once');
+
+                // A further connect with the pipe already open must not re-fire:
+                // openInboundPipe returns early for a live pipe.
+                await a.connect();
+                assert.equal(reconnects, 1, 'a live pipe re-connect is not a reconnect');
+                a.disconnect();
+            }
+        );
+    });
+
+    test('a successful pipe reopen resets the reconnect backoff', async () => {
+        // PR #82 round-3: in the relay-first configuration the direct port
+        // never opens, so pipe-open is the ONLY connectivity proof — without
+        // it resetting the counter a stable pipe still accumulated backoff
+        // against the next genuine drop.
+        const pipe = makePort('spatial-nav-inbound-v1');
+        await withMockBrowser(
+            {
+                sendMessage: async () => ({ success: true }),
+                connect: () => pipe,
+            },
+            async () => {
+                const a = new GeckoViewMessagingAdapter();
+                await a.connect();
+                pipe.onDisconnect.fire();
+                assert.equal((a as unknown as { reconnectAttempts: number }).reconnectAttempts, 1);
+
+                await a.connect();
+                assert.equal(
+                    (a as unknown as { reconnectAttempts: number }).reconnectAttempts,
+                    0,
+                    'a reopened pipe is connectivity proof and must flatten the backoff'
+                );
+                a.disconnect();
+            }
+        );
+    });
+
     test('invalid outbound protocol payloads are dropped instead of queued or sent', async () => {
         const nativeSent: unknown[] = [];
         await withMockBrowser(

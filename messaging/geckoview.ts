@@ -113,9 +113,25 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
      */
     private readonly preferDirectNativeTransport: boolean;
 
-    constructor(options: { preferDirectNativeTransport?: boolean } = {}) {
+    /**
+     * Fired when the inbound relay pipe reopens after a drop. The pipe only
+     * drops when the non-persistent background died — and a fresh background
+     * has no probe-lock, so native-initiated commands silently stop arriving
+     * until outbound traffic re-primes it. The subscriber (main.ts) re-sends
+     * spatialNavInit here: idempotent host-side (every page load sends one),
+     * and its relay success re-establishes lock AND control port (PR #82 review).
+     */
+    private readonly onInboundPipeReconnected: (() => void) | undefined;
+
+    /** Distinguishes the first pipe open (no prime needed) from a reopen. */
+    private pipeHasConnected = false;
+
+    constructor(
+        options: { preferDirectNativeTransport?: boolean; onInboundPipeReconnected?: () => void } = {}
+    ) {
         super();
         this.preferDirectNativeTransport = options.preferDirectNativeTransport === true;
+        this.onInboundPipeReconnected = options.onInboundPipeReconnected;
     }
 
     /** Probe-and-lock sender over the hard-coded native-app-id allowlist. */
@@ -157,7 +173,11 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
             // send fails asynchronously; resetting here would make the backoff
             // cap ineffective and retry forever. Only an opened port or a
             // successful native/relay response below proves connectivity.
-            if (portOpened) this.reconnectAttempts = 0;
+            // The pipe is the control-plane transport in the default relay
+            // configuration: a successful open is connectivity proof exactly
+            // like the direct port, and a STABLE pipe must not accumulate
+            // backoff against the next genuine drop (PR #82 review).
+            if (portOpened || pipeOpened) this.reconnectAttempts = 0;
             this.flushQueue();
             debugLog(
                 log,
@@ -427,6 +447,20 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
             });
 
             this.inboundPipe = pipe;
+            // A reopen means the background behind the pipe was restarted —
+            // its probe-lock is empty and the control plane is dead until
+            // outbound traffic re-primes it. The first open needs no prime:
+            // page init sends spatialNavInit on its own. Firing for every
+            // reopen (not only proven restarts) is safe because init is
+            // idempotent host-side by construction.
+            if (this.pipeHasConnected) {
+                try {
+                    this.onInboundPipeReconnected?.();
+                } catch {
+                    // A subscriber exception must not break the transport open.
+                }
+            }
+            this.pipeHasConnected = true;
             debugLog(log, 'inbound relay pipe open');
             return true;
         } catch (error) {

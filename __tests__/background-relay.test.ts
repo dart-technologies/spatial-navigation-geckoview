@@ -24,9 +24,11 @@ const nativeBehavior: {
 // mirroring hosts/runtimes where the API does not exist at all.
 interface MockControlPort {
     sent: unknown[];
+    disconnectCount: number;
     onMessage: { addListener: (cb: (m: unknown) => void) => void; fire: (m: unknown) => void };
     onDisconnect: { addListener: (cb: () => void) => void; fire: () => void };
     postMessage: (m: unknown) => void;
+    disconnect: () => void;
 }
 
 function makeControlPort(): MockControlPort {
@@ -34,6 +36,10 @@ function makeControlPort(): MockControlPort {
     const disconnectHandlers: (() => void)[] = [];
     return {
         sent: [],
+        disconnectCount: 0,
+        disconnect() {
+            this.disconnectCount++;
+        },
         onMessage: {
             addListener: (cb) => {
                 messageHandlers.push(cb);
@@ -68,11 +74,16 @@ interface MockPipe {
     sent: unknown[];
     postMessage: (m: unknown) => void;
     onDisconnect: { addListener: (cb: () => void) => void };
+    fireDisconnect: () => void;
 }
+
+// Every pipe ever created — the lifecycle tests drain the broadcast set
+// deterministically no matter what earlier tests left connected.
+const allPipes: MockPipe[] = [];
 
 function makePipe(name: string, senderId: string | undefined): MockPipe {
     const disconnectHandlers: (() => void)[] = [];
-    return {
+    const pipe: MockPipe = {
         name,
         sender: senderId === undefined ? undefined : { id: senderId },
         sent: [],
@@ -84,7 +95,12 @@ function makePipe(name: string, senderId: string | undefined): MockPipe {
                 disconnectHandlers.push(cb);
             },
         },
+        fireDisconnect() {
+            for (const h of [...disconnectHandlers]) h();
+        },
     };
+    allPipes.push(pipe);
+    return pipe;
 }
 
 const pipeConnectCapture: { listener: ((port: unknown) => void) | null } = { listener: null };
@@ -449,6 +465,13 @@ describe('background inbound control plane', () => {
     test('a successful relay bootstraps the connectNative control port to the probe-locked host', async () => {
         controlBehavior.available = true;
         nativeBehavior.impl = () => Promise.resolve('ok');
+        // Production ordering: the content script opens its inbound pipe in
+        // connect() BEFORE the first outbound send flushes, so a subscriber
+        // already exists when the relay response bootstraps the control port.
+        // (Even in the reverse race the pipe-connect handler re-runs
+        // ensureControlPort with the lock then present — self-healing either way.)
+        const pipe = makePipe('spatial-nav-inbound-v1', 'self-ext');
+        pipeConnectCapture.listener!(pipe);
         let resp: unknown;
         recorded.listener!(validInit(), { id: 'self-ext' }, (r) => {
             resp = r;
@@ -512,5 +535,63 @@ describe('background inbound control plane', () => {
         assert.deepEqual(foreign.sent, [], 'foreign pipe must receive nothing');
         assert.deepEqual(wrongName.sent, [], 'wrongly-named pipe must receive nothing');
         assert.equal(own.sent.length, 1, 'same-extension inbound pipe receives the command');
+    });
+
+    // --- PR #82 round-3 regressions: the control plane is subscriber-scoped ---
+
+    test('the control port survives while any frame pipe remains', async () => {
+        assert.ok(controlBehavior.port, 'control port open from earlier tests');
+        const extra = makePipe('spatial-nav-inbound-v1', 'self-ext');
+        pipeConnectCapture.listener!(extra);
+
+        // One pipe leaving while others remain must NOT tear anything down.
+        extra.fireDisconnect();
+        assert.equal(
+            controlBehavior.port!.disconnectCount,
+            0,
+            'a surviving subscriber must keep the control port open'
+        );
+    });
+
+    test('losing the last frame pipe tears down the control port and schedules no reconnect', async () => {
+        // Drain every pipe any test has ever connected — only then is the
+        // broadcast set empty.
+        for (const pipe of allPipes) pipe.fireDisconnect();
+        assert.equal(
+            controlBehavior.port!.disconnectCount,
+            1,
+            'the last subscriber leaving must disconnect the native control port'
+        );
+
+        // 500ms is the first reconnect backoff step: had the deliberate close
+        // re-triggered the reconnect loop (the identity-gate defect class), a
+        // fresh connectNative would land within this window.
+        const callsBefore = controlBehavior.connectCalls.length;
+        await new Promise((r) => setTimeout(r, 650));
+        assert.equal(
+            controlBehavior.connectCalls.length,
+            callsBefore,
+            'deliberate teardown must not respawn the control plane with no audience'
+        );
+    });
+
+    test('a new frame pipe reopens the control port from the retained probe-lock', async () => {
+        const before = controlBehavior.connectCalls.length;
+        const fresh = makePipe('spatial-nav-inbound-v1', 'self-ext');
+        pipeConnectCapture.listener!(fresh);
+        assert.equal(
+            controlBehavior.connectCalls.length,
+            before + 1,
+            'a subscriber arriving must reopen the control port immediately'
+        );
+        assert.equal(
+            controlBehavior.connectCalls[controlBehavior.connectCalls.length - 1],
+            'flutter_geckoview',
+            'the reopen targets the same probe-locked host'
+        );
+
+        // Leave the world as the broadcast tests expect: port open, pipe live.
+        controlBehavior.port!.onMessage.fire({ type: 'engage' });
+        assert.deepEqual(fresh.sent, [{ type: 'engage' }], 'the reopened control plane delivers');
     });
 });
