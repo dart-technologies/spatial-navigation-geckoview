@@ -224,6 +224,49 @@ test.describe('R6: slider pass-through + media-key contract', () => {
         expect(await focusedDataId(page)).not.toBe('seek-bar');
     });
 
+    test('vertical-writing native range owns vertical arrows in a real browser', async ({ page }) => {
+        const cdp = await page.context().newCDPSession(page);
+        await page.evaluate(() => {
+            const input = document.createElement('input');
+            input.type = 'range';
+            input.id = 'vertical-seek';
+            input.dataset.id = 'vertical-seek';
+            input.min = '0';
+            input.max = '100';
+            input.value = '50';
+            input.style.writingMode = 'vertical-lr';
+            input.style.position = 'fixed';
+            input.style.right = '8px';
+            input.style.bottom = '8px';
+            input.style.width = '24px';
+            input.style.height = '160px';
+            input.style.zIndex = '9999';
+            input.addEventListener('input', () => {
+                const w = window as { __verticalSeekInputEvents?: number };
+                w.__verticalSeekInputEvents = (w.__verticalSeekInputEvents ?? 0) + 1;
+            });
+            document.body.appendChild(input);
+        });
+        // Let the mutation observer rescan so the control is genuinely part of
+        // the spatial graph before cross-axis assertions depend on moving away.
+        await page.waitForTimeout(150);
+        await page.focus('#vertical-seek');
+        expect(await focusedDataId(page)).toBe('vertical-seek');
+
+        await pressArrow(page, cdp, 'ArrowUp');
+        await pressArrow(page, cdp, 'ArrowDown');
+        const inputEvents = await page.evaluate(
+            () => (window as { __verticalSeekInputEvents?: number }).__verticalSeekInputEvents ?? 0
+        );
+        expect(inputEvents, 'vertical arrows must reach the native range control').toBeGreaterThanOrEqual(1);
+        expect(await focusedDataId(page)).toBe('vertical-seek');
+
+        await pressArrow(page, cdp, 'ArrowLeft');
+        expect(await focusedDataId(page), 'cross-axis input must remain spatial navigation').not.toBe(
+            'vertical-seek'
+        );
+    });
+
     test('media keys arrive at page listeners unconsumed in every focus state', async ({ page }) => {
         const cdp = await page.context().newCDPSession(page);
         const mediaKeys = [

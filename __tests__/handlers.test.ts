@@ -1467,6 +1467,114 @@ describe('R6 slider pass-through', () => {
         assert.equal(up.stopImmediatePropagationCalled, true, 'cross-axis arrow navigates away');
     });
 
+    test('native orient=vertical range owns vertical arrows; horizontal navigates away', () => {
+        const slider = attachElement(
+            createElement({
+                tagName: 'input',
+                type: 'range',
+                attrs: { orient: 'vertical' },
+                rect: { x: 0, y: 0, width: 30, height: 200 },
+            })
+        );
+        setActiveElement(slider);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const state = createTestState([slider], { handlerId: 1 });
+
+        const up = createKeyboardEvent({ key: 'ArrowUp', timeStamp: 100 });
+        handleKeyDown(up, state);
+        assert.equal(
+            up.stopImmediatePropagationCalled,
+            false,
+            'orient=vertical makes vertical the value axis'
+        );
+        assert.equal(up.preventDefaultCalled, false);
+
+        const right = createKeyboardEvent({ key: 'ArrowRight', timeStamp: 200 });
+        handleKeyDown(right, state);
+        assert.equal(right.stopImmediatePropagationCalled, true, 'horizontal exits a vertical native range');
+    });
+
+    test('native range in a vertical writing mode owns vertical arrows', () => {
+        const slider = attachElement(
+            createElement({
+                tagName: 'input',
+                type: 'range',
+                attrs: { style: 'writing-mode: vertical-lr' },
+                rect: { x: 0, y: 0, width: 30, height: 200 },
+            })
+        );
+        setActiveElement(slider);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const state = createTestState([slider], { handlerId: 1 });
+
+        const up = createKeyboardEvent({ key: 'ArrowUp', timeStamp: 300 });
+        handleKeyDown(up, state);
+        assert.equal(
+            up.stopImmediatePropagationCalled,
+            false,
+            'vertical writing-mode makes vertical the value axis'
+        );
+        assert.equal(up.preventDefaultCalled, false);
+
+        const right = createKeyboardEvent({ key: 'ArrowRight', timeStamp: 400 });
+        handleKeyDown(right, state);
+        assert.equal(
+            right.stopImmediatePropagationCalled,
+            true,
+            'horizontal exits a vertical-writing native range'
+        );
+    });
+
+    test('orient=horizontal keeps horizontal the value axis even in a vertical writing mode', () => {
+        const slider = attachElement(
+            createElement({
+                tagName: 'input',
+                type: 'range',
+                attrs: { orient: 'horizontal', style: 'writing-mode: vertical-lr' },
+                rect: { x: 0, y: 0, width: 200, height: 30 },
+            })
+        );
+        setActiveElement(slider);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const state = createTestState([slider], { handlerId: 1 });
+
+        const right = createKeyboardEvent({ key: 'ArrowRight', timeStamp: 500 });
+        handleKeyDown(right, state);
+        assert.equal(right.stopImmediatePropagationCalled, false, 'physical orient overrides writing mode');
+        assert.equal(right.preventDefaultCalled, false);
+
+        const up = createKeyboardEvent({ key: 'ArrowUp', timeStamp: 600 });
+        handleKeyDown(up, state);
+        assert.equal(up.stopImmediatePropagationCalled, true, 'vertical exits a physically horizontal range');
+    });
+
+    test('orient=block uses the block axis as the value axis', () => {
+        const slider = attachElement(
+            createElement({
+                tagName: 'input',
+                type: 'range',
+                attrs: { orient: 'block' },
+                rect: { x: 0, y: 0, width: 30, height: 200 },
+            })
+        );
+        setActiveElement(slider);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const state = createTestState([slider], { handlerId: 1 });
+
+        const up = createKeyboardEvent({ key: 'ArrowUp', timeStamp: 700 });
+        handleKeyDown(up, state);
+        assert.equal(up.stopImmediatePropagationCalled, false, 'horizontal-tb block axis is vertical');
+        assert.equal(up.preventDefaultCalled, false);
+
+        const right = createKeyboardEvent({ key: 'ArrowRight', timeStamp: 800 });
+        handleKeyDown(right, state);
+        assert.equal(
+            right.stopImmediatePropagationCalled,
+            true,
+            'horizontal exits a block-axis vertical range'
+        );
+    });
+
     test('role=spinbutton passes vertical through (value axis) and horizontal navigates away', () => {
         const spin = attachElement(
             createElement({ tagName: 'div', rect: { x: 0, y: 0, width: 100, height: 30 } })
@@ -1485,6 +1593,29 @@ describe('R6 slider pass-through', () => {
         const right = createKeyboardEvent({ key: 'ArrowRight', timeStamp: 200 });
         handleKeyDown(right, state);
         assert.equal(right.stopImmediatePropagationCalled, true, 'horizontal exits the spinbutton');
+    });
+
+    test('orient=block in a vertical writing mode uses the horizontal block axis', () => {
+        const slider = attachElement(
+            createElement({
+                tagName: 'input',
+                type: 'range',
+                attrs: { orient: 'block', style: 'writing-mode: vertical-lr' },
+                rect: { x: 0, y: 0, width: 200, height: 30 },
+            })
+        );
+        setActiveElement(slider);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const state = createTestState([slider], { handlerId: 1 });
+
+        const right = createKeyboardEvent({ key: 'ArrowRight', timeStamp: 900 });
+        handleKeyDown(right, state);
+        assert.equal(right.stopImmediatePropagationCalled, false, 'vertical-lr block axis is horizontal');
+        assert.equal(right.preventDefaultCalled, false);
+
+        const up = createKeyboardEvent({ key: 'ArrowUp', timeStamp: 1000 });
+        handleKeyDown(up, state);
+        assert.equal(up.stopImmediatePropagationCalled, true, 'vertical exits a horizontal block-axis range');
     });
 
     test('aria-orientation=vertical inverts the pass-through axis on role=slider', () => {

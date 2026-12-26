@@ -36,7 +36,12 @@ of the Back keycode (v4.0 protocol scope).
 On `input[type=range]`, `role=slider`, and `role=spinbutton`, value-axis arrows
 pass through to the control unconsumed (seeking is the control's own
 operation); cross-axis arrows navigate away. `aria-orientation="vertical"`
-inverts the value axis; spinbuttons are vertical by convention.
+inverts the value axis on custom slider controls; spinbuttons are vertical by
+platform convention. Native range inputs follow Gecko's orientation resolution
+instead:
+`orient="horizontal"`/`"vertical"` force the physical axis, while the default
+inline axis (or explicit `orient="block"` block axis) is resolved against
+vertical/sideways CSS writing modes — no ARIA orientation is required.
 
 ## Input contract (v3.3.0, empirically validated on ATV)
 

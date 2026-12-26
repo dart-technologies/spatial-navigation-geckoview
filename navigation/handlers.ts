@@ -221,9 +221,10 @@ export function handleKeyDown(event: KeyboardEvent, state: SpatialNavState): voi
     // navigate away normally (handled downstream as ordinary directionals).
     if (directionByKey[event.key] !== undefined) {
         const sliderActive = getActiveElement();
-        if (sliderActive && isSliderControl(sliderActive)) {
+        const sliderKind = sliderActive ? sliderControlKind(sliderActive) : null;
+        if (sliderActive && sliderKind !== null) {
             const horizontalKey = event.key === 'ArrowLeft' || event.key === 'ArrowRight';
-            if (sliderValueAxisIsHorizontal(sliderActive) === horizontalKey) {
+            if (sliderValueAxisIsHorizontal(sliderActive, sliderKind) === horizontalKey) {
                 debugLog(log, `slider pass-through: ${event.key}`);
                 return;
             }
@@ -543,30 +544,39 @@ function isSafeToggleEscalation(toggle: Element, focused: Element): boolean {
 // cleared: the orphaned keyup then passes through harmlessly because the
 // keydown's preventDefault already disarmed native activation.
 
+type SliderControlKind = 'range' | 'slider' | 'spinbutton';
+
 /**
- * Slider-semantics controls (v3.3.0 R6): native range inputs and ARIA
- * slider/spinbutton roles. Spinbuttons are vertical-value by platform
- * convention; sliders default horizontal unless aria-orientation says
- * otherwise.
+ * Slider-semantics controls (v3.3.0 R6). Native ranges follow their rendered
+ * orient/writing-mode axis; custom sliders use aria-orientation, and
+ * spinbuttons are vertical by platform convention.
  */
-function isSliderControl(el: Element): boolean {
+function sliderControlKind(el: Element): SliderControlKind | null {
     try {
         const tag = typeof el.tagName === 'string' ? el.tagName.toLowerCase() : '';
         // tag+type detection rather than instanceof: constructor identity is
         // realm-fragile (and absent in test harnesses), while the attribute
         // reflection is the platform contract the control itself honors.
-        if (tag === 'input' && (el as HTMLInputElement).type === 'range') return true;
+        if (tag === 'input' && (el as HTMLInputElement).type === 'range') return 'range';
         const role = el.getAttribute('role');
-        return role === 'slider' || role === 'spinbutton';
+        return role === 'slider' || role === 'spinbutton' ? role : null;
     } catch {
-        return false;
+        return null;
     }
 }
 
-function sliderValueAxisIsHorizontal(el: Element): boolean {
+function sliderValueAxisIsHorizontal(el: Element, kind: SliderControlKind): boolean {
     try {
-        const role = el.getAttribute('role');
-        if (role === 'spinbutton') return false;
+        if (kind === 'spinbutton') return false;
+        if (kind === 'range') {
+            // Mirror nsRangeFrame::IsHorizontal: physical orient values win;
+            // logical/default axes follow vertical or sideways writing modes.
+            const orient = el.getAttribute('orient');
+            if (orient === 'vertical') return false;
+            if (orient === 'horizontal') return true;
+            const verticalWriting = /^(vertical|sideways)-/.test(window.getComputedStyle(el).writingMode);
+            return verticalWriting === (orient === 'block');
+        }
         return el.getAttribute('aria-orientation') !== 'vertical';
     } catch {
         return true;
