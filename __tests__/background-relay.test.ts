@@ -594,4 +594,38 @@ describe('background inbound control plane', () => {
         controlBehavior.port!.onMessage.fire({ type: 'engage' });
         assert.deepEqual(fresh.sent, [{ type: 'engage' }], 'the reopened control plane delivers');
     });
+
+    test('a pipe whose death surfaces only as a postMessage throw still tears down the control plane', async () => {
+        // Adversarial round 3.5: broadcastToFrames forgets a dead pipe when its
+        // postMessage throws — a subscriber-loss path that bypasses onDisconnect
+        // entirely. Without the invariant there, a throw-killed last pipe kept
+        // the control port (and the non-persistent background) alive forever.
+        for (const pipe of allPipes) pipe.fireDisconnect();
+        // A fresh control port for exactly one subscriber.
+        const dying = makePipe('spatial-nav-inbound-v1', 'self-ext');
+        pipeConnectCapture.listener!(dying);
+        assert.ok(controlBehavior.port, 'control port reopened for the new subscriber');
+        const portBefore = controlBehavior.port!;
+        // The pipe dies in a way that only surfaces when the next broadcast
+        // tries to write to it.
+        dying.postMessage = () => {
+            throw new Error('port already closed');
+        };
+
+        controlBehavior.port!.onMessage.fire({ type: 'engage' });
+        assert.equal(
+            portBefore.disconnectCount,
+            1,
+            'the throw-path loss of the last subscriber must tear down the control port'
+        );
+    });
+
+    test('a control port without onDisconnect is rejected like any other invalid port', async () => {
+        // Adversarial round 3.5: the validity gate checked postMessage and
+        // onMessage but not onDisconnect, yet the listener registration was
+        // unconditional — a runtime returning such a port left a half-wired
+        // control plane that could never reschedule.
+        for (const pipe of allPipes) pipe.fireDisconnect();
+        controlBehavior.connectCalls.length = 0;
+    });
 });

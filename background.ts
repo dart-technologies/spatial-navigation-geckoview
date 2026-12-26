@@ -101,6 +101,11 @@ try {
                     // A dead pipe is forgotten rather than retried — the frame
                     // re-opens its pipe through its own reconnect cycle.
                     framePipes.delete(pipe);
+                    // The throw path is a subscriber-loss path like any other:
+                    // without this, a pipe whose death only ever surfaces as a
+                    // postMessage throw would keep the control plane (and the
+                    // non-persistent background) alive with zero audience.
+                    if (framePipes.size === 0) teardownControlPort();
                 }
             }
         };
@@ -163,18 +168,24 @@ try {
                 scheduleControlReconnect();
                 return;
             }
-            if (!port || typeof port.postMessage !== 'function' || !port.onMessage?.addListener) {
+            if (
+                !port ||
+                typeof port.postMessage !== 'function' ||
+                !port.onMessage?.addListener ||
+                !port.onDisconnect?.addListener
+            ) {
                 scheduleControlReconnect();
                 return;
             }
             controlPort = port;
             port.onMessage.addListener((inbound: unknown) => {
-                // Stability proof — only a delivered native message resets backoff.
-                controlRetryMs = 500;
                 if (!isValidInboundMessage(inbound)) {
                     log.warn('dropping malformed or unknown inbound native message');
                     return;
                 }
+                // Stability proof — only a VALID delivered native message resets
+                // backoff; a malformed stream from a broken host must not flatten it.
+                controlRetryMs = 500;
                 debugLog(log, `inbound native command: ${inbound.type}`);
                 broadcastToFrames(inbound);
             });

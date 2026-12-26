@@ -82,6 +82,16 @@ const INITIAL_RECONNECT_DELAY_MS = 1_000;
 /** Maximum reconnect attempts before giving up entirely. */
 const MAX_RECONNECT_ATTEMPTS = 6;
 
+/**
+ * How long a freshly opened inbound pipe must survive before it counts as
+ * connectivity proof. `runtime.connect` returns a port object synchronously
+ * even when the background behind it is dying — the failure only arrives as an
+ * async disconnect — so the open alone proves nothing. Without a dwell, a
+ * crash-looping background would reset the backoff every cycle: unbounded 1s
+ * retries with an init resend attached to each (adversarial-review round 3.5).
+ */
+const PIPE_STABILITY_DWELL_MS = 5_000;
+
 /** Outbound queue size — drops oldest message past this. */
 const MAX_QUEUE_SIZE = 100;
 
@@ -102,6 +112,8 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
     private messageQueue: OutboundMessage[] = [];
     private reconnectAttempts = 0;
     private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    private pipeStabilityTimer: ReturnType<typeof setTimeout> | null = null;
+    private portStabilityTimer: ReturnType<typeof setTimeout> | null = null;
     private manuallyDisconnected = false;
 
     /**
@@ -159,7 +171,7 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
             // If an earlier one-shot send already locked the native host, open
             // the bidirectional port now. Otherwise the first successful send
             // establishes the lock and opens the port from its `.then` handler.
-            const portOpened = this.establishNativePort();
+            this.establishNativePort();
             // Inbound control-plane pipe to the background relay. This is the
             // channel native-initiated commands actually arrive on in the
             // default (relay-first) configuration: the background owns the
@@ -171,13 +183,13 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
             // Do not reset the retry counter merely because the local connect()
             // call completed. When no native host is registered the first queued
             // send fails asynchronously; resetting here would make the backoff
-            // cap ineffective and retry forever. Only an opened port or a
-            // successful native/relay response below proves connectivity.
-            // The pipe is the control-plane transport in the default relay
-            // configuration: a successful open is connectivity proof exactly
-            // like the direct port, and a STABLE pipe must not accumulate
-            // backoff against the next genuine drop (PR #82 review).
-            if (portOpened || pipeOpened) this.reconnectAttempts = 0;
+            // cap ineffective and retry forever. Proof comes from exactly two
+            // sources: a successful native/relay response (the send paths), or
+            // a port/pipe SURVIVING the stability dwell — never the open alone,
+            // because both runtime.connect and runtime.connectNative return
+            // their port synchronously regardless of peer health. Each arm
+            // lives inside the genuinely-new-open path of its own establish
+            // method, so repeated connect() cycles cannot extend probation.
             this.flushQueue();
             debugLog(
                 log,
@@ -198,6 +210,14 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
         if (this.reconnectTimer) {
             clearTimeout(this.reconnectTimer);
             this.reconnectTimer = null;
+        }
+        if (this.pipeStabilityTimer) {
+            clearTimeout(this.pipeStabilityTimer);
+            this.pipeStabilityTimer = null;
+        }
+        if (this.portStabilityTimer) {
+            clearTimeout(this.portStabilityTimer);
+            this.portStabilityTimer = null;
         }
         const port = this.port;
         this.port = null;
@@ -395,11 +415,53 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
             });
 
             this.port = port;
+            // Same probationary proof as the pipe: the open alone is synchronous
+            // bookkeeping, not peer health. Only a port that survives the dwell
+            // flattens the backoff.
+            this.armStabilityReset('nativePort');
             debugLog(log, 'connected native port', appId);
             return true;
         } catch (error) {
             debugLog(log, 'connectNative unavailable for locked host', error);
             return false;
+        }
+    }
+
+    /**
+     * Probationary connectivity proof: reset the reconnect backoff only if the
+     * port/pipe that just opened is still this adapter's live one when the
+     * dwell elapses. A flap (open → rapid drop) cancels the reset by identity,
+     * so a crash-looping peer converges to MAX_RECONNECT_ATTEMPTS instead of
+     * retrying at minimum delay forever. BOTH connect-returning objects need
+     * this — `runtime.connect` AND `runtime.connectNative` return a port
+     * synchronously regardless of peer health, so neither open proves anything
+     * by itself (adversarial-review rounds 3.5).
+     */
+    private armStabilityReset(kind: 'pipe' | 'nativePort'): void {
+        const isPipe = kind === 'pipe';
+        if (isPipe && this.pipeStabilityTimer) {
+            clearTimeout(this.pipeStabilityTimer);
+            this.pipeStabilityTimer = null;
+        }
+        if (!isPipe && this.portStabilityTimer) {
+            clearTimeout(this.portStabilityTimer);
+            this.portStabilityTimer = null;
+        }
+        const subject = isPipe ? this.inboundPipe : this.port;
+        if (!subject) return;
+        const timer = setTimeout(() => {
+            if (isPipe) {
+                this.pipeStabilityTimer = null;
+            } else {
+                this.portStabilityTimer = null;
+            }
+            const live = isPipe ? this.inboundPipe : this.port;
+            if (live === subject) this.reconnectAttempts = 0;
+        }, PIPE_STABILITY_DWELL_MS);
+        if (isPipe) {
+            this.pipeStabilityTimer = timer;
+        } else {
+            this.portStabilityTimer = timer;
         }
     }
 
@@ -447,6 +509,13 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
             });
 
             this.inboundPipe = pipe;
+            // Probationary connectivity proof: a STABLE pipe must not accumulate
+            // backoff against the next genuine drop (PR #82 review), but the
+            // open alone proves nothing (see PIPE_STABILITY_DWELL_MS) — the
+            // reset lands only if this pipe survives the dwell. Arming here,
+            // only on a genuinely new open, keeps repeated connect() cycles
+            // from extending the probation indefinitely.
+            this.armStabilityReset('pipe');
             // A reopen means the background behind the pipe was restarted —
             // its probe-lock is empty and the control plane is dead until
             // outbound traffic re-primes it. The first open needs no prime:
