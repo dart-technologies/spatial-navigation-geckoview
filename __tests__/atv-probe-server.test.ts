@@ -44,6 +44,8 @@ test('sanitizeReport preserves valid probe evidence', () => {
             { type: 'navbeforefocus', hasDetail: true, dir: 'right', keys: ['dir', 'relatedTarget'] },
         ],
         focusTrail: [{ id: 'p2(poll)', at: 42 }],
+        controlEvents: [{ control: 'seek', value: 41, at: 43 }],
+        overlayStates: [{ visible: true, at: 44 }],
     });
 
     assert.deepEqual(clean, {
@@ -53,6 +55,8 @@ test('sanitizeReport preserves valid probe evidence', () => {
             { type: 'navbeforefocus', hasDetail: true, dir: 'right', keys: ['dir', 'relatedTarget'] },
         ],
         focusTrail: [{ id: 'p2(poll)', at: 42 }],
+        controlEvents: [{ control: 'seek', value: 41, at: 43 }],
+        overlayStates: [{ visible: true, at: 44 }],
     });
 });
 

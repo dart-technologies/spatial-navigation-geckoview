@@ -100,3 +100,38 @@ initialized state config, and followed by a bounded focusables rescan. Mutating
 `window.spatialNavConfig` after initialization is not the authoritative runtime
 path for scoring/CSS-navigation decisions; set the global before the content
 script initializes instead.
+
+## Config channel per install shape
+
+The configuration path depends on how the extension is loaded — this matrix is
+empirically validated (the Gecko Xray defect behind it cost a full
+investigation; see `docs/atv-checkpoint-validation.md`):
+
+| Install shape                                            | Pre-init `window.spatialNavConfig`                                                              | Runtime `configUpdate` channel                     |
+| -------------------------------------------------------- | ----------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| Same-world script inclusion (`<script src>` bundle)      | Visible directly                                                                                | Available                                          |
+| **Real WebExtension in GeckoView** (the supported shape) | Visible **only through `wrappedJSObject`** — the extension handles this internally since v3.3.0 | Available, and authoritative for post-init changes |
+
+In a real WebExtension install, the content script runs in an isolated world
+behind Gecko's Xray vision: page-defined expandos are hidden from the
+extension-global object. The extension reads initial configuration through
+`window.wrappedJSObject` where present (and writes merged values back to both
+worlds). Host and page authors do not need to do anything differently — set
+`window.spatialNavConfig` (or the legacy `window.flutterSpatialNavConfig`)
+from a parse-time page script before the content script runs — but two
+consequences matter when debugging:
+
+1. **Timing is strict**: WebExtension content scripts run at `document_end`.
+   Configuration must be installed by a synchronous parse-time `<script>` in
+   the page `<head>`; deferred/async scripts race the content script and lose.
+2. **You cannot inspect extension state from page-world evaluation.** A host
+   evaluating `window.spatialNavConfig` through the page world sees the page
+   object — which is what the extension reads — but extension-internal
+   validated state is not page-visible at all. `spatialNavInit` and the
+   native messaging channel are the authoritative observability path.
+
+A silently invisible config was the exact failure shape before the v3.3.0
+Xray fix: long-press never armed, `focusRestingElement` never applied, and
+nothing warned. If configuration appears inert in a WebExtension install,
+verify the artifact version first — pre-fix artifacts cannot see page config
+at all.

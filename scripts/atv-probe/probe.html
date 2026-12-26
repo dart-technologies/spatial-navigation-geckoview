@@ -24,6 +24,11 @@
             .pad:focus {
                 outline: 4px solid #ffd166;
             }
+            #seek {
+                display: block;
+                width: 420px;
+                margin: 28px 12px;
+            }
             #status {
                 position: fixed;
                 top: 4px;
@@ -45,6 +50,8 @@
     LP — spatialNavigationLongPress arrivals with FULL detail field readback
          (the Gecko Xray visibility test: undefined fields = adapter broken)
     NAV— navbeforefocus/navnotarget/spatialNavigationExit detail readback
+    CTL— seek-control input events (slider pass-through proof)
+    OV — shadow-overlay visibility transitions
 -->
         <div id="pads">
             <div class="pad" tabindex="0" data-id="p1">p1</div>
@@ -52,6 +59,7 @@
             <div class="pad" tabindex="0" data-id="p3">p3</div>
             <div class="pad" tabindex="0" data-id="p4">p4</div>
         </div>
+        <input id="seek" data-id="seek" type="range" min="0" max="100" value="40" aria-label="Seek" />
         <div id="status">probe</div>
         <script>
             // Extension configuration MUST precede the content script's init: content
@@ -65,6 +73,8 @@
                 longPresses: [],
                 navEvents: [],
                 focusTrail: [],
+                controlEvents: [],
+                overlayStates: [],
                 started: performance.now(),
             };
             let lastFocusId = null;
@@ -122,6 +132,28 @@
                 true
             );
 
+            document.addEventListener(
+                'input',
+                (e) => {
+                    if (e.target && e.target.id === 'seek') {
+                        window.__probe.controlEvents.push({
+                            control: 'seek',
+                            value: Number(e.target.value),
+                            at: performance.now(),
+                        });
+                    }
+                },
+                true
+            );
+
+            function overlayVisible() {
+                const host = document.getElementById('spatnav-focus-host');
+                const overlay =
+                    host && host.shadowRoot ? host.shadowRoot.getElementById('spatnav-focus-overlay') : null;
+                return !!(overlay && overlay.classList.contains('visible'));
+            }
+            let lastOverlayVisible = null;
+
             // Xray visibility surface: read EVERY detail field explicitly. In a broken
             // cross-world delivery the event arrives but fields read back undefined.
             document.addEventListener(
@@ -157,7 +189,14 @@
             // silently drops events observed between the last tick and navigation away
             function flush(useBeacon) {
                 const p = window.__probe;
-                if (!p.keys.length && !p.longPresses.length && !p.navEvents.length && !p.focusTrail.length)
+                if (
+                    !p.keys.length &&
+                    !p.longPresses.length &&
+                    !p.navEvents.length &&
+                    !p.focusTrail.length &&
+                    !p.controlEvents.length &&
+                    !p.overlayStates.length
+                )
                     return;
                 if (useBeacon && navigator.sendBeacon) {
                     navigator.sendBeacon('/report', JSON.stringify(p));
@@ -169,6 +208,8 @@
                     longPresses: [],
                     navEvents: [],
                     focusTrail: [],
+                    controlEvents: [],
+                    overlayStates: [],
                     started: p.started,
                 };
             }
@@ -178,6 +219,11 @@
                 if (id !== lastFocusId) {
                     lastFocusId = id;
                     window.__probe.focusTrail.push({ id: id + '(poll)', at: performance.now() });
+                }
+                const visible = overlayVisible();
+                if (visible !== lastOverlayVisible) {
+                    lastOverlayVisible = visible;
+                    window.__probe.overlayStates.push({ visible, at: performance.now() });
                 }
                 flush(false);
             }, 1000);
