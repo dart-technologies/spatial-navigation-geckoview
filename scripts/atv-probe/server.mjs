@@ -189,12 +189,9 @@ const server = createServer((req, res) => {
             if (path === '/hello') console.log('probe connected');
             if (path === '/report') {
                 const keys = Array.isArray(record.keys) ? record.keys : [];
-                const downs = keys.filter((x) => x.type === 'down');
-                const repeats = downs.filter((x) => x.repeat).length;
-                if (keys.length)
-                    console.log(`keys: ${keys.length} (${repeats}/${downs.length} downs repeat:true)`);
-                if (record.longPresses) console.log(`long-press reports: ${record.longPresses.length}`);
-                if (record.navEvents) console.log(`nav-event reports: ${record.navEvents.length}`);
+                if (keys.length) console.log('key reports received');
+                if (record.longPresses) console.log('long-press reports received');
+                if (record.navEvents) console.log('nav-event reports received');
             }
             res.writeHead(204);
             res.end();
