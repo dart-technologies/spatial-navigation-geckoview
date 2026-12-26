@@ -10422,9 +10422,10 @@ body *:focus, body *:focus-visible {
         // navigate away normally (handled downstream as ordinary directionals).
         if (directionByKey[event.key] !== undefined) {
             const sliderActive = getActiveElement();
-            if (sliderActive && isSliderControl(sliderActive)) {
+            const sliderKind = sliderActive ? sliderControlKind(sliderActive) : null;
+            if (sliderActive && sliderKind !== null) {
                 const horizontalKey = event.key === 'ArrowLeft' || event.key === 'ArrowRight';
-                if (sliderValueAxisIsHorizontal(sliderActive) === horizontalKey) {
+                if (sliderValueAxisIsHorizontal(sliderActive, sliderKind) === horizontalKey) {
                     debugLog(log$6, `slider pass-through: ${event.key}`);
                     return;
                 }
@@ -10713,47 +10714,51 @@ body *:focus, body *:focus-visible {
             return false;
         return safe;
     }
-    // ---------------------------------------------------------------------------
-    // Long-press gesture surface (v3.3.0 R2)
-    // ---------------------------------------------------------------------------
-    // Keyup-migration mode is active when `config.longPressThresholdMs > 0`:
-    // activation moves from keydown to keyup so a hold can be measured. The
-    // machine is purely event-driven — the threshold is measured by the timer
-    // itself, never by comparing clock readings — so there is no writer/reader
-    // clock-coherence surface beyond the informational `duration` detail field.
-    // Cancellation triggers (each regression-tested): focus moving for any
-    // reason, blur of the held element, visibilitychange, Escape/Back keydown,
-    // DOM disconnect of the target, installation supersession, and hold
-    // supersession by a new activation keydown. A cancelled hold is simply
-    // cleared: the orphaned keyup then passes through harmlessly because the
-    // keydown's preventDefault already disarmed native activation.
     /**
-     * Slider-semantics controls (v3.3.0 R6): native range inputs and ARIA
-     * slider/spinbutton roles. Spinbuttons are vertical-value by platform
-     * convention; sliders default horizontal unless aria-orientation says
-     * otherwise.
+     * Slider-semantics controls (v3.3.0 R6). Native ranges follow their rendered
+     * orient/writing-mode axis; custom sliders use aria-orientation, and
+     * spinbuttons are vertical by platform convention.
      */
-    function isSliderControl(el) {
+    function sliderControlKind(el) {
         try {
             const tag = typeof el.tagName === 'string' ? el.tagName.toLowerCase() : '';
             // tag+type detection rather than instanceof: constructor identity is
             // realm-fragile (and absent in test harnesses), while the attribute
             // reflection is the platform contract the control itself honors.
             if (tag === 'input' && el.type === 'range')
-                return true;
+                return 'range';
             const role = el.getAttribute('role');
-            return role === 'slider' || role === 'spinbutton';
+            return role === 'slider' || role === 'spinbutton' ? role : null;
         }
         catch {
-            return false;
+            return null;
         }
     }
-    function sliderValueAxisIsHorizontal(el) {
+    function sliderValueAxisIsHorizontal(el, kind) {
         try {
-            const role = el.getAttribute('role');
-            if (role === 'spinbutton')
+            if (kind === 'spinbutton')
                 return false;
-            return el.getAttribute('aria-orientation') !== 'vertical';
+            if (kind === 'range') {
+                const style = intrinsicComputedStyle(el);
+                if (style === null)
+                    return true;
+                const writingMode = intrinsicStyleProperty(style, 'writing-mode') ?? '';
+                const verticalWriting = /^(vertical|sideways)-/.test(writingMode);
+                const orientHonored = window.CSS?.supports?.('-moz-orient: vertical') === true;
+                if (orientHonored) {
+                    // Mirror nsRangeFrame::IsHorizontal where orient exists.
+                    const orient = intrinsicAttr(el, 'orient');
+                    if (orient === 'vertical')
+                        return false;
+                    if (orient === 'horizontal')
+                        return true;
+                    return verticalWriting === (orient === 'block');
+                }
+                const appearance = intrinsicStyleProperty(style, 'appearance') ||
+                    intrinsicStyleProperty(style, '-webkit-appearance');
+                return !verticalWriting && appearance !== 'slider-vertical';
+            }
+            return intrinsicAttr(el, 'aria-orientation') !== 'vertical';
         }
         catch {
             return true;

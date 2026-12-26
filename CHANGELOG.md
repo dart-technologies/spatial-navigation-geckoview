@@ -5,6 +5,12 @@ All notable changes to the Spatial Navigation for GeckoView extension will be do
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Native vertical range inputs no longer have reversed D-pad behavior.** `input[type=range]` orientation detection now follows the engine's rendered axis: Gecko honors physical `orient` values and resolves logical/default axes against vertical/sideways CSS writing modes, while modern engines without the Gecko-only attribute use writing modes (plus legacy `slider-vertical` appearance). No `aria-orientation` is required. Arrows on the native control's real value axis pass through while cross-axis arrows remain spatial navigation; custom `role=slider` controls continue to use `aria-orientation`, and spinbuttons remain vertical by platform convention.
+
 ## [3.3.0] — 2026-12-26
 
 Post-3.2.0 hardening, tooling, documentation, and v3.3.0 remote ergonomics (R1+R2, additive and backward-compatible — both features are inert unless input carries `repeat: true` or the host opts into `longPressThresholdMs`).
