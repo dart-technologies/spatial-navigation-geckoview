@@ -34,7 +34,7 @@ up   ArrowLeft  repeat=false  ts=65305
 - **Initial repeat delay: exactly 400ms** on both measured long presses —
   consistent with the framework default key-repeat configuration.
 - **`--longpress` holds ~400ms** — sufficient for exactly ONE repeat event.
-  Multi-repeat cadence (repeat *rate* after the initial delay) cannot be
+  Multi-repeat cadence (repeat _rate_ after the initial delay) cannot be
   measured through this lane: see injection-path limits below.
 - Distinct press cycles in rapid succession all carry `repeat=false` — the
   framework does not conflate separate presses with autorepeat.
@@ -97,7 +97,7 @@ primes spaced ~0.5–1.5s apart produced clean delivery in this lane.
 2. Boot: `~/Library/Android/sdk/emulator/emulator -avd ATV_36 -gpu swiftshader_indirect`
    (bootstrap commands in `scripts/atv-emulator-checkpoint.mjs` failure output)
 3. `adb install -r` the example release APK; `adb shell am start -n
-   com.reactnative.geckoview.example/.MainActivity`
+com.reactnative.geckoview.example/.MainActivity`
 4. Drive the url-input: tap its center (~850,40 on tv_1080p), **clear the
    field first** (repeated KEYCODE_DEL — text appends otherwise), then
    `input text` the probe URL, ENTER. Field clearing is mandatory — learned
@@ -220,6 +220,7 @@ a focus-choreography trap. The host repo's detox harness exists precisely
 because these traps were mapped there (`dpad-transport.test.ts` documents the
 priming requirement, attribute-poll oracles, touch-mode exit). The next
 iteration should either run inside that harness or replicate its control:
+
 1. Drive focus deterministically via the eval bridge —
    `document.querySelector('[data-id=p1]').focus()` — not taps.
 2. Verify Android-view focus state before each injection series (uiautomator
@@ -274,7 +275,7 @@ investigation, since hold-arming requires a recognized activation key.
 
 ---
 
-## Fifth execution (2026-12-25, final) — NAVIGATION PROVEN; keymapping "anomaly" was artifact; config-invisibility defect identified
+## Fifth execution (2026-12-25, night) — NAVIGATION PROVEN; keymapping "anomaly" was artifact; config-invisibility defect identified
 
 ### PROVEN: directional navigation works end-to-end on-device
 
@@ -295,6 +296,7 @@ backup. No image-comparison lane is needed — the premise evaporated.
 ### DEFECT (integration, high-confidence): extension-world config invisibility
 
 Evidence chain:
+
 1. `spatialNavConfig = { longPressThresholdMs: 250 }` is set by the probe at
    parse time, before the content script can run.
 2. Injected `--longpress DPAD_CENTER` produces correct Enter keyups — but
@@ -317,6 +319,92 @@ Probable fix shape: read through `window.wrappedJSObject` where present
 (Gecko), plain window otherwise — plus an extension-install e2e lane so the
 regression surface is permanent. Filed for v3.3.1 triage; the v3.3.0 release
 correctly remains gated.
+
+---
+
+## Sixth execution (2026-12-25, late night) — LONG-PRESS PROVEN; config fix validated end-to-end
+
+**Host/build discipline changed in this run**: cold-booted `ATV_36` with
+`-no-snapshot` after a wedged boot (`input` service absent despite
+`sys.boot_completed=1`), then fully uninstalled and reinstalled the example
+APK rather than using `adb install -r`. The APK's embedded
+`assets/spatial_navigation/spatial_navigation.js` hash matched the rebuilt
+config-fixed extension artifact exactly before installation.
+
+### Focus choreography is now reproducible
+
+The decisive driving procedure, mapped empirically in this run:
+
+1. Navigate to the probe through the url-input as before.
+2. Inject one sacrificial `KEYCODE_DPAD_DOWN`. In the post-navigation state
+   this lands Android-view focus on the native `back-button` (uiautomator
+   confirms `focused=true`).
+3. Inject a second `KEYCODE_DPAD_DOWN`. Focus leaves the native toolbar and
+   enters GeckoView web content. Uiautomator then reports NO native focused
+   node — the expected opaque state for GeckoView-internal focus.
+4. Prove the state before drawing behavioral conclusions: `KEYCODE_A` arrives
+   at the probe's document listener as trusted `down/up` key records. If `a`
+   is invisible, the lane is measuring Android chrome focus, not the web
+   pipeline.
+
+This procedure removes the ambiguity that invalidated several earlier
+long-press attempts. In one negative control, running DPAD keys while the
+native `back-button` retained focus produced no web events and then a
+`DPAD_CENTER` activation navigated back to `example.com` — product-correct
+native behavior, misreadable as an extension failure without the focus
+check.
+
+### Cheap discriminator result, correctly interpreted
+
+Setting the probe config to `longPressThresholdMs: 100` produced a long
+press on the first controlled run: `hasDetail: true`, `key: Enter`,
+`duration: 203`, `targetReadable: true`. The config validator clamps positive
+values below 200 up to 200, so this was a 200ms-armed hold, not a 100ms one.
+More importantly, the positive result already falsified the null-clock and
+event-delivery hypotheses: no hold can arm when `intrinsicNow()` is null, and
+no detail can be read back if timer dispatch or cross-world detail delivery
+is broken.
+
+### Production-threshold closure (250ms)
+
+After restoring the probe to the production test value
+`longPressThresholdMs: 250` and re-establishing focus through the procedure
+above:
+
+- two priming UP presses produced `navnotarget` events with readable detail
+  (`dir: up`, keys `dir,relatedTarget,inTrap`);
+- `--longpress KEYCODE_DPAD_CENTER` produced
+  `spatialNavigationLongPress` with `hasDetail: true`, `key: Enter`,
+  `duration: 253`, `targetReadable: true`;
+- repeating the long press produced the same readable event with
+  `duration: 252`;
+- no Enter keyup appeared at the probe's document listener, confirming the
+  extension consumed the keyup as keyup-migration mode requires;
+- a following RIGHT press dispatched `navbeforefocus` with readable detail
+  (`dir: right`, keys `dir,relatedTarget`) and focus moved **p1 → p2** in the
+  poll trail.
+
+### Diagnosis closed
+
+All three hypothesized product-side failure branches are now falsified in a
+real WebExtension install on-device:
+
+1. **Config unseen / threshold zero**: falsified — the 250ms page-provided
+   threshold armed repeated holds through the `wrappedJSObject` config fix.
+2. **`intrinsicNow()` null in the Gecko content-script realm**: falsified —
+   the hold armed and reported clock-derived durations of 252/253ms.
+3. **Timer/event delivery or Xray detail readback broken**: falsified —
+   the threshold timer fired and every asserted detail field crossed to the
+   page listener.
+
+The post-fix negative that motivated the debug-logcat plan is therefore not
+evidence of a remaining product defect. It is best explained by the two lane
+confounds corrected here: uncertain built-in-extension update state before
+the full reinstall, and uncontrolled Android-view focus before the two-DOWN
+focus-transfer procedure. Those confounds were not independently isolated in
+this run, so the record should not claim which one dominated; the product
+conclusion does not depend on separating them. No temporary extension-side
+debug logging is needed unless this exact disciplined lane regresses.
 
 ### Input-support documentation verdict (owner question)
 

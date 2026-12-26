@@ -1,18 +1,40 @@
 <!doctype html>
 <html lang="en">
-<head>
-<meta charset="utf-8" />
-<title>ATV input-pipeline probe</title>
-<style>
-  body { background: #101018; color: #eee; font-family: monospace; margin: 0; padding: 24px; }
-  .pad { display: inline-block; width: 180px; height: 90px; margin: 12px; background: #29435c;
-         display: inline-flex; align-items: center; justify-content: center; }
-  .pad:focus { outline: 4px solid #ffd166; }
-  #status { position: fixed; top: 4px; right: 8px; font-size: 11px; opacity: 0.6; }
-</style>
-</head>
-<body>
-<!--
+    <head>
+        <meta charset="utf-8" />
+        <title>ATV input-pipeline probe</title>
+        <style>
+            body {
+                background: #101018;
+                color: #eee;
+                font-family: monospace;
+                margin: 0;
+                padding: 24px;
+            }
+            .pad {
+                display: inline-block;
+                width: 180px;
+                height: 90px;
+                margin: 12px;
+                background: #29435c;
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+            }
+            .pad:focus {
+                outline: 4px solid #ffd166;
+            }
+            #status {
+                position: fixed;
+                top: 4px;
+                right: 8px;
+                font-size: 11px;
+                opacity: 0.6;
+            }
+        </style>
+    </head>
+    <body>
+        <!--
   Input-pipeline probe — the evidence-collection surface for the ATV emulator
   checkpoint and host soak. Measures exactly what the extension design depends
   on, page-side (what web content actually receives), and XHRs observations
@@ -24,98 +46,151 @@
          (the Gecko Xray visibility test: undefined fields = adapter broken)
     NAV— navbeforefocus/navnotarget/spatialNavigationExit detail readback
 -->
-<div id="pads">
-  <div class="pad" tabindex="0" data-id="p1">p1</div>
-  <div class="pad" tabindex="0" data-id="p2">p2</div>
-  <div class="pad" tabindex="0" data-id="p3">p3</div>
-  <div class="pad" tabindex="0" data-id="p4">p4</div>
-</div>
-<div id="status">probe</div>
-<script>
-// Extension configuration MUST precede the content script's init: content
-// scripts run at document_end, so this parse-time script wins the race.
-// longPressThresholdMs arms the long-press surface for the Xray phase.
-window.spatialNavConfig = { longPressThresholdMs: 250 };
-</script>
-<script>
-window.__probe = { keys: [], longPresses: [], navEvents: [], focusTrail: [], started: performance.now() };
-document.addEventListener('focusin', (e) => {
-    window.__probe.focusTrail.push({ id: e.target.dataset?.id || e.target.tagName, at: performance.now() });
-}, true);
+        <div id="pads">
+            <div class="pad" tabindex="0" data-id="p1">p1</div>
+            <div class="pad" tabindex="0" data-id="p2">p2</div>
+            <div class="pad" tabindex="0" data-id="p3">p3</div>
+            <div class="pad" tabindex="0" data-id="p4">p4</div>
+        </div>
+        <div id="status">probe</div>
+        <script>
+            // Extension configuration MUST precede the content script's init: content
+            // scripts run at document_end, so this parse-time script wins the race.
+            // longPressThresholdMs arms the long-press surface for the Xray phase.
+            window.spatialNavConfig = { longPressThresholdMs: 250 };
+        </script>
+        <script>
+            window.__probe = {
+                keys: [],
+                longPresses: [],
+                navEvents: [],
+                focusTrail: [],
+                started: performance.now(),
+            };
+            document.addEventListener(
+                'focusin',
+                (e) => {
+                    window.__probe.focusTrail.push({
+                        id: e.target.dataset?.id || e.target.tagName,
+                        at: performance.now(),
+                    });
+                },
+                true
+            );
 
-function post(path, payload) {
-    try {
-        fetch('/' + path, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload),
-        }).catch(() => {});
-    } catch (e) { /* reporting must never break the probe */ }
-}
+            function post(path, payload) {
+                try {
+                    fetch('/' + path, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload),
+                    }).catch(() => {});
+                } catch (e) {
+                    /* reporting must never break the probe */
+                }
+            }
 
-document.addEventListener('keydown', (e) => {
-    window.__probe.keys.push({
-        type: 'down', key: e.key, repeat: e.repeat, ts: e.timeStamp,
-        trusted: e.isTrusted, at: performance.now(),
-    });
-}, true);
-document.addEventListener('keyup', (e) => {
-    window.__probe.keys.push({
-        type: 'up', key: e.key, repeat: e.repeat, ts: e.timeStamp,
-        trusted: e.isTrusted, at: performance.now(),
-    });
-}, true);
+            document.addEventListener(
+                'keydown',
+                (e) => {
+                    window.__probe.keys.push({
+                        type: 'down',
+                        key: e.key,
+                        repeat: e.repeat,
+                        ts: e.timeStamp,
+                        trusted: e.isTrusted,
+                        at: performance.now(),
+                    });
+                },
+                true
+            );
+            document.addEventListener(
+                'keyup',
+                (e) => {
+                    window.__probe.keys.push({
+                        type: 'up',
+                        key: e.key,
+                        repeat: e.repeat,
+                        ts: e.timeStamp,
+                        trusted: e.isTrusted,
+                        at: performance.now(),
+                    });
+                },
+                true
+            );
 
-// Xray visibility surface: read EVERY detail field explicitly. In a broken
-// cross-world delivery the event arrives but fields read back undefined.
-document.addEventListener('spatialNavigationLongPress', (e) => {
-    window.__probe.longPresses.push({
-        hasDetail: e.detail != null,
-        key: e.detail ? e.detail.key : 'FIELD-UNREADABLE',
-        duration: e.detail ? e.detail.duration : 'FIELD-UNREADABLE',
-        targetReadable: !!(e.detail && e.detail.target),
-    });
-}, true);
-for (const type of ['navbeforefocus', 'navnotarget', 'spatialNavigationExit']) {
-    document.addEventListener(type, (e) => {
-        window.__probe.navEvents.push({
-            type,
-            hasDetail: e.detail != null,
-            dir: e.detail ? String(e.detail.direction ?? e.detail.dir ?? '?') : 'DETAIL-UNREADABLE',
-            keys: e.detail ? Object.keys(e.detail) : ['DETAIL-UNREADABLE'],
-        });
-    }, true);
-}
+            // Xray visibility surface: read EVERY detail field explicitly. In a broken
+            // cross-world delivery the event arrives but fields read back undefined.
+            document.addEventListener(
+                'spatialNavigationLongPress',
+                (e) => {
+                    window.__probe.longPresses.push({
+                        hasDetail: e.detail != null,
+                        key: e.detail ? e.detail.key : 'FIELD-UNREADABLE',
+                        duration: e.detail ? e.detail.duration : 'FIELD-UNREADABLE',
+                        targetReadable: !!(e.detail && e.detail.target),
+                    });
+                },
+                true
+            );
+            for (const type of ['navbeforefocus', 'navnotarget', 'spatialNavigationExit']) {
+                document.addEventListener(
+                    type,
+                    (e) => {
+                        window.__probe.navEvents.push({
+                            type,
+                            hasDetail: e.detail != null,
+                            dir: e.detail
+                                ? String(e.detail.direction ?? e.detail.dir ?? '?')
+                                : 'DETAIL-UNREADABLE',
+                            keys: e.detail ? Object.keys(e.detail) : ['DETAIL-UNREADABLE'],
+                        });
+                    },
+                    true
+                );
+            }
 
-// flush observations every second AND on page exit — the interval alone
-// silently drops events observed between the last tick and navigation away
-function flush(useBeacon) {
-    const p = window.__probe;
-    if (!p.keys.length && !p.longPresses.length && !p.navEvents.length && !p.focusTrail.length) return;
-    if (useBeacon && navigator.sendBeacon) {
-        navigator.sendBeacon('/report', JSON.stringify(p));
-    } else {
-        post('report', p);
-    }
-    window.__probe = { keys: [], longPresses: [], navEvents: [], focusTrail: [], started: p.started };
-}
-setInterval(() => {
-    const ae = document.activeElement;
-    const id = ae && ae.dataset ? ae.dataset.id || ae.tagName : 'none';
-    const trail = window.__probe.focusTrail;
-    if (!trail.length || trail[trail.length - 1].id !== id) {
-        trail.push({ id: id + '(poll)', at: performance.now() });
-    }
-    flush(false);
-}, 1000);
-addEventListener('pagehide', () => flush(true));
-document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') flush(true);
-});
+            // flush observations every second AND on page exit — the interval alone
+            // silently drops events observed between the last tick and navigation away
+            function flush(useBeacon) {
+                const p = window.__probe;
+                if (!p.keys.length && !p.longPresses.length && !p.navEvents.length && !p.focusTrail.length)
+                    return;
+                if (useBeacon && navigator.sendBeacon) {
+                    navigator.sendBeacon('/report', JSON.stringify(p));
+                } else {
+                    post('report', p);
+                }
+                window.__probe = {
+                    keys: [],
+                    longPresses: [],
+                    navEvents: [],
+                    focusTrail: [],
+                    started: p.started,
+                };
+            }
+            setInterval(() => {
+                const ae = document.activeElement;
+                const id = ae && ae.dataset ? ae.dataset.id || ae.tagName : 'none';
+                const trail = window.__probe.focusTrail;
+                if (!trail.length || trail[trail.length - 1].id !== id) {
+                    trail.push({ id: id + '(poll)', at: performance.now() });
+                }
+                flush(false);
+            }, 1000);
+            addEventListener('pagehide', () => flush(true));
+            document.addEventListener('visibilitychange', () => {
+                if (document.visibilityState === 'hidden') flush(true);
+            });
 
-post('hello', { ua: navigator.userAgent, at: Date.now(), wicgNav: typeof window.spatialNavigation, navEnabled: typeof (navigator.spatialNavigationEnabled) });
-document.getElementById('status').textContent = 'probe live';
-document.querySelector('[data-id="p1"]').focus();
-</script>
-</body>
+            post('hello', {
+                ua: navigator.userAgent,
+                at: Date.now(),
+                wicgNav: typeof window.spatialNavigation,
+                navEnabled: typeof navigator.spatialNavigationEnabled,
+            });
+            document.getElementById('status').textContent = 'probe live';
+            document.querySelector('[data-id="p1"]').focus();
+        </script>
+    </body>
 </html>
