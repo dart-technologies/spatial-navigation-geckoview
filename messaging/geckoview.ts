@@ -20,6 +20,12 @@
  * Rejection of the first-choice transport falls through to the other for that
  * message rather than retrying the same broken transport forever.
  *
+ * Inbound (native-initiated) commands arrive on the `runtime.connect` pipe to
+ * the background relay: the probe-locked `connectNative` control port lives in
+ * the background because the relay path never runs probe-and-lock in the
+ * content script. The direct session-level port below remains for hosts that
+ * register a session delegate and opt into the direct transport.
+ *
  * Reconnect strategy:
  *   - Each disconnect/transport failure schedules a retry with exponential backoff
  *   - Backoff is capped at MAX_RECONNECT_DELAY_MS (30s) to prevent
@@ -36,6 +42,7 @@ import { BaseMessagingAdapter } from './adapter';
 import { createLogger, debugLog, warnThrottled } from '../utils/logger';
 import { createNativeSender } from './native-host';
 import { isValidInboundMessage, sanitizeOutboundMessage } from './schema';
+import { INBOUND_PIPE_NAME } from './types';
 import type { OutboundMessage, InboundMessage } from './types';
 
 const log = createLogger('Messaging');
@@ -51,6 +58,7 @@ interface BrowserRuntime {
     sendMessage?: (message: unknown) => Promise<unknown> | undefined;
     sendNativeMessage?: (appId: string, message: unknown) => Promise<unknown>;
     connectNative?: (appId: string) => BrowserPort;
+    connect?: (options: { name: string }) => BrowserPort;
 }
 
 declare const browser: { runtime?: BrowserRuntime } | undefined;
@@ -74,6 +82,16 @@ const INITIAL_RECONNECT_DELAY_MS = 1_000;
 /** Maximum reconnect attempts before giving up entirely. */
 const MAX_RECONNECT_ATTEMPTS = 6;
 
+/**
+ * How long a freshly opened inbound pipe must survive before it counts as
+ * connectivity proof. `runtime.connect` returns a port object synchronously
+ * even when the background behind it is dying — the failure only arrives as an
+ * async disconnect — so the open alone proves nothing. Without a dwell, a
+ * crash-looping background would reset the backoff every cycle: unbounded 1s
+ * retries with an init resend attached to each (adversarial-review round 3.5).
+ */
+const PIPE_STABILITY_DWELL_MS = 5_000;
+
 /** Outbound queue size — drops oldest message past this. */
 const MAX_QUEUE_SIZE = 100;
 
@@ -90,9 +108,12 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
     readonly name = 'GeckoView WebExtension';
 
     private port: BrowserPort | null = null;
+    private inboundPipe: BrowserPort | null = null;
     private messageQueue: OutboundMessage[] = [];
     private reconnectAttempts = 0;
     private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    private pipeStabilityTimer: ReturnType<typeof setTimeout> | null = null;
+    private portStabilityTimer: ReturnType<typeof setTimeout> | null = null;
     private manuallyDisconnected = false;
 
     /**
@@ -104,9 +125,25 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
      */
     private readonly preferDirectNativeTransport: boolean;
 
-    constructor(options: { preferDirectNativeTransport?: boolean } = {}) {
+    /**
+     * Fired when the inbound relay pipe reopens after a drop. The pipe only
+     * drops when the non-persistent background died — and a fresh background
+     * has no probe-lock, so native-initiated commands silently stop arriving
+     * until outbound traffic re-primes it. The subscriber (main.ts) re-sends
+     * spatialNavInit here: idempotent host-side (every page load sends one),
+     * and its relay success re-establishes lock AND control port (PR #82 review).
+     */
+    private readonly onInboundPipeReconnected: (() => void) | undefined;
+
+    /** Distinguishes the first pipe open (no prime needed) from a reopen. */
+    private pipeHasConnected = false;
+
+    constructor(
+        options: { preferDirectNativeTransport?: boolean; onInboundPipeReconnected?: () => void } = {}
+    ) {
         super();
         this.preferDirectNativeTransport = options.preferDirectNativeTransport === true;
+        this.onInboundPipeReconnected = options.onInboundPipeReconnected;
     }
 
     /** Probe-and-lock sender over the hard-coded native-app-id allowlist. */
@@ -134,16 +171,34 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
             // If an earlier one-shot send already locked the native host, open
             // the bidirectional port now. Otherwise the first successful send
             // establishes the lock and opens the port from its `.then` handler.
-            const portOpened = this.establishNativePort();
+            this.establishNativePort();
+            // Inbound control-plane pipe to the background relay. This is the
+            // channel native-initiated commands actually arrive on in the
+            // default (relay-first) configuration: the background owns the
+            // probe-locked connectNative control port and rebroadcasts
+            // validated commands here. The direct session port above remains
+            // for hosts that genuinely register a session-level delegate.
+            const pipeOpened = this.openInboundPipe();
             this.setState('connected');
             // Do not reset the retry counter merely because the local connect()
             // call completed. When no native host is registered the first queued
             // send fails asynchronously; resetting here would make the backoff
-            // cap ineffective and retry forever. Only an opened port or a
-            // successful native/relay response below proves connectivity.
-            if (portOpened) this.reconnectAttempts = 0;
+            // cap ineffective and retry forever. Proof comes from exactly two
+            // sources: a successful native/relay response (the send paths), or
+            // a port/pipe SURVIVING the stability dwell — never the open alone,
+            // because both runtime.connect and runtime.connectNative return
+            // their port synchronously regardless of peer health. Each arm
+            // lives inside the genuinely-new-open path of its own establish
+            // method, so repeated connect() cycles cannot extend probation.
             this.flushQueue();
-            debugLog(log, this.port ? 'connected to native host port' : 'using one-shot native messaging');
+            debugLog(
+                log,
+                this.port
+                    ? 'connected to native host port'
+                    : pipeOpened
+                      ? 'inbound pipe open; using one-shot native messaging outbound'
+                      : 'using one-shot native messaging'
+            );
         } catch (error) {
             this.emitError(error as Error);
             throw error;
@@ -156,12 +211,27 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
             clearTimeout(this.reconnectTimer);
             this.reconnectTimer = null;
         }
+        if (this.pipeStabilityTimer) {
+            clearTimeout(this.pipeStabilityTimer);
+            this.pipeStabilityTimer = null;
+        }
+        if (this.portStabilityTimer) {
+            clearTimeout(this.portStabilityTimer);
+            this.portStabilityTimer = null;
+        }
         const port = this.port;
         this.port = null;
+        const pipe = this.inboundPipe;
+        this.inboundPipe = null;
         try {
             port?.disconnect?.();
         } catch {
             // A broken port must not prevent local teardown.
+        }
+        try {
+            pipe?.disconnect?.();
+        } catch {
+            // Same for the inbound relay pipe.
         }
         this.messageQueue = [];
         this.reconnectAttempts = 0;
@@ -345,10 +415,125 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
             });
 
             this.port = port;
+            // Same probationary proof as the pipe: the open alone is synchronous
+            // bookkeeping, not peer health. Only a port that survives the dwell
+            // flattens the backoff.
+            this.armStabilityReset('nativePort');
             debugLog(log, 'connected native port', appId);
             return true;
         } catch (error) {
             debugLog(log, 'connectNative unavailable for locked host', error);
+            return false;
+        }
+    }
+
+    /**
+     * Probationary connectivity proof: reset the reconnect backoff only if the
+     * port/pipe that just opened is still this adapter's live one when the
+     * dwell elapses. A flap (open → rapid drop) cancels the reset by identity,
+     * so a crash-looping peer converges to MAX_RECONNECT_ATTEMPTS instead of
+     * retrying at minimum delay forever. BOTH connect-returning objects need
+     * this — `runtime.connect` AND `runtime.connectNative` return a port
+     * synchronously regardless of peer health, so neither open proves anything
+     * by itself (adversarial-review rounds 3.5).
+     */
+    private armStabilityReset(kind: 'pipe' | 'nativePort'): void {
+        const isPipe = kind === 'pipe';
+        if (isPipe && this.pipeStabilityTimer) {
+            clearTimeout(this.pipeStabilityTimer);
+            this.pipeStabilityTimer = null;
+        }
+        if (!isPipe && this.portStabilityTimer) {
+            clearTimeout(this.portStabilityTimer);
+            this.portStabilityTimer = null;
+        }
+        const subject = isPipe ? this.inboundPipe : this.port;
+        if (!subject) return;
+        const timer = setTimeout(() => {
+            if (isPipe) {
+                this.pipeStabilityTimer = null;
+            } else {
+                this.portStabilityTimer = null;
+            }
+            const live = isPipe ? this.inboundPipe : this.port;
+            if (live === subject) this.reconnectAttempts = 0;
+        }, PIPE_STABILITY_DWELL_MS);
+        if (isPipe) {
+            this.pipeStabilityTimer = timer;
+        } else {
+            this.portStabilityTimer = timer;
+        }
+    }
+
+    /**
+     * Open the inbound relay pipe to the extension background. The background
+     * owns the probe-locked `connectNative` control port (the only delegate
+     * proven to answer) and rebroadcasts validated native-initiated commands
+     * onto these per-frame pipes; this is the channel `navigate`/`engage`/
+     * `configUpdate`/`refresh` actually arrive on in the default relay-first
+     * configuration. Returns false where `runtime.connect` is unavailable —
+     * outbound messaging is unaffected either way.
+     */
+    private openInboundPipe(): boolean {
+        if (this.inboundPipe) return true;
+        const runtime = getBrowser()?.runtime;
+        if (typeof runtime?.connect !== 'function') return false;
+
+        try {
+            const pipe = runtime.connect({ name: INBOUND_PIPE_NAME });
+            if (!pipe || typeof pipe.postMessage !== 'function' || !pipe.onMessage?.addListener) {
+                throw new Error('runtime.connect returned an invalid port');
+            }
+
+            pipe.onMessage.addListener((message) => {
+                if (!isValidInboundMessage(message)) {
+                    log.warn('dropping malformed or unknown inbound message');
+                    return;
+                }
+                this.handleMessage(message);
+            });
+
+            pipe.onDisconnect.addListener(() => {
+                // Identity compare: a stale fire from a retired pipe must not
+                // null a live replacement.
+                const wasPipe = this.inboundPipe === pipe;
+                if (wasPipe) this.inboundPipe = null;
+                if (wasPipe && !this.manuallyDisconnected) {
+                    // The background restarted (non-persistent) or the pipe
+                    // broke. Ride the same bounded backoff as the outbound
+                    // reconnect path rather than leaving inbound dead until
+                    // the next outbound failure happens to trigger it.
+                    debugLog(log, 'inbound pipe disconnected');
+                    this.scheduleReconnect();
+                }
+            });
+
+            this.inboundPipe = pipe;
+            // Probationary connectivity proof: a STABLE pipe must not accumulate
+            // backoff against the next genuine drop (PR #82 review), but the
+            // open alone proves nothing (see PIPE_STABILITY_DWELL_MS) — the
+            // reset lands only if this pipe survives the dwell. Arming here,
+            // only on a genuinely new open, keeps repeated connect() cycles
+            // from extending the probation indefinitely.
+            this.armStabilityReset('pipe');
+            // A reopen means the background behind the pipe was restarted —
+            // its probe-lock is empty and the control plane is dead until
+            // outbound traffic re-primes it. The first open needs no prime:
+            // page init sends spatialNavInit on its own. Firing for every
+            // reopen (not only proven restarts) is safe because init is
+            // idempotent host-side by construction.
+            if (this.pipeHasConnected) {
+                try {
+                    this.onInboundPipeReconnected?.();
+                } catch {
+                    // A subscriber exception must not break the transport open.
+                }
+            }
+            this.pipeHasConnected = true;
+            debugLog(log, 'inbound relay pipe open');
+            return true;
+        } catch (error) {
+            debugLog(log, 'inbound relay pipe unavailable', error);
             return false;
         }
     }

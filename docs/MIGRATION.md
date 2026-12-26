@@ -94,11 +94,15 @@ Hide the focus ring until the user actually starts using the D-pad:
 window.spatialNavConfig = { visibilityMode: 'hardware-nav-only' };
 ```
 
-When set, the overlay's shadow subtree is `display: none` until the host
-sets `data-modality="hardware-nav"` and `data-ring="visible"` attributes
-on the overlay host element (`#spatnav-focus-host`). The host app is
-responsible for setting these attributes based on the
-`inputModalityChange` events.
+The overlay's shadow subtree is hidden until the extension stamps
+`data-modality="hardware-nav"` and `data-ring="visible"` attributes on the
+overlay host element (`#spatnav-focus-host`). Host apps may mirror the same
+attributes from `inputModalityChange` events for compatibility, but the
+extension's own stamping is authoritative, so the gate no longer depends on
+a host-injected stylesheet or `javascript:` URL that page CSP can block.
+
+Since the post-3.3.0 fail-safe fix, `hardware-nav-only` is the default;
+leanback/D-pad-only hosts can opt into `visibilityMode: 'always'`.
 
 #### Focus pulse animation
 
@@ -110,12 +114,12 @@ window.spatialNavConfig = { enableFocusPulse: true };
 
 #### New visual options
 
-| Option                    | Type    | Default    | Range                             | Description                |
-| ------------------------- | ------- | ---------- | --------------------------------- | -------------------------- |
-| `overlayInnerGlowOpacity` | number  | `0.16`     | 0–1                               | Inner-glow opacity         |
-| `enableFocusPulse`        | boolean | `false`    | —                                 | Focus-ring pulse animation |
-| `visibilityMode`          | string  | `'always'` | `'always'`, `'hardware-nav-only'` | Overlay visibility gating  |
-| `boundaryScrollBehavior`  | string  | `'scroll'` | `'scroll'`, `'exit'`, `'none'`    | Scroll-boundary behavior   |
+| Option                    | Type    | Default               | Range                             | Description                |
+| ------------------------- | ------- | --------------------- | --------------------------------- | -------------------------- |
+| `overlayInnerGlowOpacity` | number  | `0.16`                | 0–1                               | Inner-glow opacity         |
+| `enableFocusPulse`        | boolean | `false`               | —                                 | Focus-ring pulse animation |
+| `visibilityMode`          | string  | `'hardware-nav-only'` | `'always'`, `'hardware-nav-only'` | Overlay visibility gating  |
+| `boundaryScrollBehavior`  | string  | `'scroll'`            | `'scroll'`, `'exit'`, `'none'`    | Scroll-boundary behavior   |
 
 ### Internals (for library extenders)
 

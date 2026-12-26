@@ -67,6 +67,7 @@ function makePort(name = 'flutter_geckoview'): MockPort {
 
 interface MockBrowserRuntime {
     connectNative?: (appId: string) => MockPort;
+    connect?: (options: { name: string }) => MockPort;
     sendNativeMessage?: (appId: string, message: unknown) => Promise<unknown>;
     sendMessage?: (msg: unknown, callback?: (response: unknown) => void) => Promise<unknown> | undefined;
     onMessage?: { addListener: (cb: unknown) => void };
@@ -465,6 +466,314 @@ describe('GeckoViewMessagingAdapter', () => {
                 port.onMessage.fire({ type: 'refresh' });
                 assert.equal(received.length, 1);
                 assert.equal(received[0]!.type, 'refresh');
+
+                port.onMessage.fire({ type: 'engage' });
+                assert.equal(received.length, 2);
+                assert.equal(received[1]!.type, 'engage');
+            }
+        );
+    });
+
+    test('production initialization opens the inbound relay pipe with both runtime APIs present and receives engage through it', async () => {
+        // Review regression: in the default relay-first configuration the
+        // content script never probes the session transport, so its own
+        // connectNative never learns a host id — without the background-relay
+        // pipe the authenticated `engage` command could never arrive at all.
+        // Both runtime APIs are present here exactly as in production.
+        const pipe = makePort('spatial-nav-inbound-v1');
+        const connectNames: string[] = [];
+        let connectNativeAttempts = 0;
+        await withMockBrowser(
+            {
+                // The documented-host black hole: the session transport exists
+                // but no session delegate ever settles a direct send.
+                sendNativeMessage: async () => new Promise(() => {}),
+                sendMessage: async () => ({ success: true }),
+                connectNative: () => {
+                    connectNativeAttempts++;
+                    return port;
+                },
+                connect: ({ name }) => {
+                    connectNames.push(name);
+                    return pipe;
+                },
+            },
+            async () => {
+                const a = new GeckoViewMessagingAdapter();
+                await a.connect();
+
+                assert.deepEqual(
+                    connectNames,
+                    ['spatial-nav-inbound-v1'],
+                    'connect() must open the versioned inbound pipe to the background relay'
+                );
+                assert.equal(
+                    connectNativeAttempts,
+                    0,
+                    'no probe-lock exists in the relay-first path, so no direct port may be attempted'
+                );
+
+                const received: InboundMessage[] = [];
+                a.onMessage((m) => received.push(m));
+                pipe.onMessage.fire({ type: 'engage' });
+                assert.equal(received.length, 1, 'engage must arrive through the relay pipe');
+                assert.equal(received[0]!.type, 'engage');
+
+                pipe.onMessage.fire({ type: 'navigate', direction: 'down' });
+                assert.equal(received.length, 2);
+                a.disconnect();
+            }
+        );
+    });
+
+    test('malformed inbound messages on the relay pipe are dropped at the same boundary', async () => {
+        const pipe = makePort('spatial-nav-inbound-v1');
+        await withMockBrowser(
+            {
+                sendMessage: async () => ({ success: true }),
+                connect: () => pipe,
+            },
+            async () => {
+                const a = new GeckoViewMessagingAdapter();
+                await a.connect();
+                const received: InboundMessage[] = [];
+                a.onMessage((m) => received.push(m));
+
+                pipe.onMessage.fire(null);
+                pipe.onMessage.fire({ type: 'engage', extra: 'ignored-is-fine' });
+                pipe.onMessage.fire({ type: 'spatialNavInit' });
+                pipe.onMessage.fire({ type: 'navigate', direction: 'sideways' });
+                assert.equal(received.length, 1, 'only the schema-valid engage may pass');
+                assert.equal(received[0]!.type, 'engage');
+                a.disconnect();
+            }
+        );
+    });
+
+    test('disconnect tears down the inbound relay pipe', async () => {
+        const pipe = makePort('spatial-nav-inbound-v1');
+        let disconnected = 0;
+        pipe.disconnect = () => {
+            disconnected++;
+        };
+        await withMockBrowser(
+            {
+                sendMessage: async () => ({ success: true }),
+                connect: () => pipe,
+            },
+            async () => {
+                const a = new GeckoViewMessagingAdapter();
+                await a.connect();
+                a.disconnect();
+                assert.equal(disconnected, 1, 'the pipe must not keep delivering after teardown');
+            }
+        );
+    });
+
+    test('a dropped inbound pipe schedules reconnection instead of leaving inbound dead', async () => {
+        const pipe = makePort('spatial-nav-inbound-v1');
+        await withMockBrowser(
+            {
+                sendMessage: async () => ({ success: true }),
+                connect: () => pipe,
+            },
+            async () => {
+                const a = new GeckoViewMessagingAdapter();
+                await a.connect();
+                assert.equal((a as unknown as { reconnectAttempts: number }).reconnectAttempts, 0);
+
+                pipe.onDisconnect.fire();
+
+                assert.equal(
+                    (a as unknown as { inboundPipe: unknown }).inboundPipe,
+                    null,
+                    'the dead pipe reference must be dropped'
+                );
+                assert.equal(
+                    (a as unknown as { reconnectAttempts: number }).reconnectAttempts,
+                    1,
+                    'a pipe drop with no outbound traffic must still enter the bounded reconnect backoff'
+                );
+                a.disconnect();
+            }
+        );
+    });
+
+    test('a reopened inbound pipe fires onInboundPipeReconnected — never the first open', async () => {
+        // PR #82 round-3: the pipe only reopens after the non-persistent
+        // background behind it restarted, and a fresh background has no
+        // probe-lock. This callback is main.ts's cue to re-send spatialNavInit
+        // and re-prime the control plane; firing on the FIRST open would be a
+        // duplicate init every page load.
+        const pipes: ReturnType<typeof makePort>[] = [];
+        let reconnects = 0;
+        await withMockBrowser(
+            {
+                sendMessage: async () => ({ success: true }),
+                connect: () => {
+                    const p = makePort('spatial-nav-inbound-v1');
+                    pipes.push(p);
+                    return p;
+                },
+            },
+            async () => {
+                const a = new GeckoViewMessagingAdapter({
+                    onInboundPipeReconnected: () => {
+                        reconnects++;
+                    },
+                });
+                await a.connect();
+                assert.equal(reconnects, 0, 'the first pipe open is not a reconnect');
+
+                pipes[0]!.onDisconnect.fire();
+                await a.connect();
+                assert.equal(reconnects, 1, 'a pipe reopen after a drop must fire exactly once');
+
+                // A further connect with the pipe already open must not re-fire:
+                // openInboundPipe returns early for a live pipe.
+                await a.connect();
+                assert.equal(reconnects, 1, 'a live pipe re-connect is not a reconnect');
+                a.disconnect();
+            }
+        );
+    });
+
+    test('a stable pipe reopen resets the reconnect backoff after the dwell', async () => {
+        // PR #82 round-3/3.5: in the relay-first configuration pipe survival
+        // is the ONLY connectivity proof. runtime.connect returns a port even
+        // when the background is dying, so the open alone proves nothing — the
+        // reset is probationary and lands only after the pipe survives the
+        // stability dwell.
+        const pipes: ReturnType<typeof makePort>[] = [];
+        await withMockBrowser(
+            {
+                sendMessage: async () => ({ success: true }),
+                connect: () => {
+                    const p = makePort('spatial-nav-inbound-v1');
+                    pipes.push(p);
+                    return p;
+                },
+            },
+            async () => {
+                const a = new GeckoViewMessagingAdapter();
+                await a.connect();
+                pipes[0]!.onDisconnect.fire();
+                assert.equal((a as unknown as { reconnectAttempts: number }).reconnectAttempts, 1);
+
+                await a.connect();
+                assert.equal(
+                    (a as unknown as { reconnectAttempts: number }).reconnectAttempts,
+                    1,
+                    'the open alone proves nothing — the reset must wait out the dwell'
+                );
+                await new Promise((r) => setTimeout(r, 5_100));
+                assert.equal(
+                    (a as unknown as { reconnectAttempts: number }).reconnectAttempts,
+                    0,
+                    'a pipe that survives the dwell is proven stable and flattens the backoff'
+                );
+                a.disconnect();
+            }
+        );
+    });
+
+    test('a pipe that drops inside its dwell never earns the reset', async () => {
+        // Adversarial round 3.5: runtime.connect returns a port even when the
+        // background behind it is dying, so the open alone proves nothing. If
+        // the reset landed on open (or on a dead pipe's timer), a crash-looping
+        // background would flatten the backoff every cycle — unbounded minimum-
+        // delay retries with an init resend attached to each. The dwell must
+        // withhold the reset for any pipe that does not survive it.
+        const pipes: ReturnType<typeof makePort>[] = [];
+        await withMockBrowser(
+            {
+                sendMessage: async () => ({ success: true }),
+                connect: () => {
+                    const p = makePort('spatial-nav-inbound-v1');
+                    pipes.push(p);
+                    return p;
+                },
+            },
+            async () => {
+                const a = new GeckoViewMessagingAdapter();
+                await a.connect();
+                pipes[0]!.onDisconnect.fire();
+                // Seed a non-zero backoff directly (after the drop's own
+                // increment): the question is whether anything clears it on
+                // behalf of a pipe that did not survive the dwell.
+                (a as unknown as { reconnectAttempts: number }).reconnectAttempts = 3;
+
+                await new Promise((r) => setTimeout(r, 5_200));
+                assert.equal(
+                    (a as unknown as { reconnectAttempts: number }).reconnectAttempts,
+                    3,
+                    'a pipe that died inside the dwell must never flatten the backoff'
+                );
+                a.disconnect();
+            }
+        );
+    });
+
+    test('the direct native port earns its backoff reset only by surviving the dwell', async () => {
+        // Adversarial round 3.5 follow-up: connectNative — like runtime.connect
+        // — returns a port synchronously regardless of peer health, so the
+        // direct-port open is no more connectivity proof than the pipe open.
+        // The reset must be probationary on this path too.
+        // The host dies with the port: the reconnect cycle must not be able to
+        // reopen it, so the only timer in play is the dead port's own dwell.
+        let connectNativeCalls = 0;
+        await withMockBrowser(
+            {
+                sendNativeMessage: async () => undefined,
+                connectNative: () => {
+                    connectNativeCalls++;
+                    if (connectNativeCalls > 1) throw new Error('native host gone');
+                    return port;
+                },
+            },
+            async () => {
+                const a = new GeckoViewMessagingAdapter();
+                await a.connect();
+                await unlockNativePort(a);
+                assert.ok(
+                    (a as unknown as { port: unknown }).port,
+                    'the direct port must be open for this test to mean anything'
+                );
+
+                // The port dies inside its dwell window; the disconnect's own
+                // increment is then overwritten so the question is purely
+                // whether anything CLEARS the backoff on a dead port's behalf.
+                port.onDisconnect.fire();
+                (a as unknown as { reconnectAttempts: number }).reconnectAttempts = 3;
+                await new Promise((r) => setTimeout(r, 5_200));
+                assert.equal(
+                    (a as unknown as { reconnectAttempts: number }).reconnectAttempts,
+                    3,
+                    'a native port that died inside the dwell must never flatten the backoff'
+                );
+                a.disconnect();
+            }
+        );
+    });
+
+    test('a direct native port surviving the dwell flattens the backoff', async () => {
+        await withMockBrowser(
+            {
+                sendNativeMessage: async () => undefined,
+                connectNative: () => port,
+            },
+            async () => {
+                const a = new GeckoViewMessagingAdapter();
+                await a.connect();
+                await unlockNativePort(a);
+                (a as unknown as { reconnectAttempts: number }).reconnectAttempts = 3;
+                await new Promise((r) => setTimeout(r, 5_200));
+                assert.equal(
+                    (a as unknown as { reconnectAttempts: number }).reconnectAttempts,
+                    0,
+                    'a stable native port is proven connectivity and must flatten the backoff'
+                );
+                a.disconnect();
             }
         );
     });

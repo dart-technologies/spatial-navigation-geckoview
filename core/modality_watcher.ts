@@ -24,10 +24,11 @@
  */
 
 import type { SpatialNavState } from './state';
-import { hideOverlay } from './overlay';
+import { hideOverlay, setHostModality } from './overlay';
 import { hidePreviewElements } from './preview';
 import { createLogger, debugLog } from '../utils/logger';
 import { isCurrentInstall } from '../utils/installation';
+import { intrinsicNow } from '../utils/intrinsic';
 
 const log = createLogger('Main');
 
@@ -81,6 +82,85 @@ export function buildDefaultModalityPostback(
     };
 }
 
+const NATIVE_CLICK_MODALITY_WINDOW_MS = 1000;
+const NATIVE_CLICK_ECHO_WINDOW_MS = 150;
+const NATIVE_CLICK_MODALITY_TOLERANCE_CSS_PX = 4;
+
+function eventClientPoint(event: Event): { x: number; y: number } | null {
+    const mouse = event as Partial<MouseEvent>;
+    if (
+        typeof mouse.clientX === 'number' &&
+        Number.isFinite(mouse.clientX) &&
+        typeof mouse.clientY === 'number' &&
+        Number.isFinite(mouse.clientY)
+    ) {
+        return { x: mouse.clientX, y: mouse.clientY };
+    }
+    const touchEvent = event as Partial<TouchEvent>;
+    const touch = touchEvent.touches?.[0];
+    if (
+        touch &&
+        typeof touch.clientX === 'number' &&
+        Number.isFinite(touch.clientX) &&
+        typeof touch.clientY === 'number' &&
+        Number.isFinite(touch.clientY)
+    ) {
+        return { x: touch.clientX, y: touch.clientY };
+    }
+    return null;
+}
+
+/**
+ * Correlate a trusted pointer/touch event against the pending native
+ * activation tap. The match is deliberately narrow (time + coordinate) and
+ * cosmetic in impact: page script cannot create trusted input, while a real
+ * user touch that wins the same narrow race simply keeps hardware modality
+ * until the next trusted pointer event. The first match opens a short echo
+ * window covering the tap's pointerdown/touchstart sibling pair; after the
+ * echo closes the record is consumed.
+ */
+function consumePendingNativeClick(event: Event, state: SpatialNavState): boolean {
+    const pending = state.pendingNativeClick;
+    if (!pending) return false;
+    const now = intrinsicNow();
+    if (
+        now === null ||
+        pending.requestedAt === null ||
+        now < pending.requestedAt ||
+        now - pending.requestedAt > NATIVE_CLICK_MODALITY_WINDOW_MS
+    ) {
+        if (
+            now !== null &&
+            pending.requestedAt !== null &&
+            now - pending.requestedAt > NATIVE_CLICK_MODALITY_WINDOW_MS
+        ) {
+            state.pendingNativeClick = null;
+        }
+        return false;
+    }
+    const point = eventClientPoint(event);
+    if (!point) return false;
+    if (
+        Math.abs(point.x - pending.x) > NATIVE_CLICK_MODALITY_TOLERANCE_CSS_PX ||
+        Math.abs(point.y - pending.y) > NATIVE_CLICK_MODALITY_TOLERANCE_CSS_PX
+    ) {
+        return false;
+    }
+    if (pending.matchedAt == null) {
+        // First correlated event of the tap sequence — open the short echo
+        // window that covers its pointerdown/touchstart sibling.
+        pending.matchedAt = now;
+        return true;
+    }
+    if (now - pending.matchedAt <= NATIVE_CLICK_ECHO_WINDOW_MS) {
+        return true;
+    }
+    // The tap sequence is over; a same-coordinate event this much later is a
+    // new, genuine touch. Consume the record so it cannot exempt anything else.
+    state.pendingNativeClick = null;
+    return false;
+}
+
 const watchedDocuments = new WeakSet<Document>();
 
 /**
@@ -121,26 +201,22 @@ export function setupInputModalityWatcher(
         // tap handlers inspect it to recognise a touch activation.
         if (e.isTrusted === false) return;
         if (!isCurrentInstall(state.handlerId)) return;
-        if (state.lastReportedModality === 'touch') return;
-        state.lastReportedModality = 'touch';
-        // Belt-and-braces: hide ring + preview chevrons directly via the
-        // extension's own DOM manipulation. The wrapper-side shadow-DOM
-        // `:host { opacity: 0 }` gate normally handles this — but the
-        // wrapper's runJavaScript is async (queued on the platform
-        // channel) and there's a window where:
-        //   - YouTube / similar SPA fires a `pageshow` or re-init event
-        //   - Extension calls `ensureOverlay` → removes old host, creates
-        //     fresh host (no wrapper marker style, no `data-modality`)
-        //   - User touches before the wrapper's next `_writeHostAttributes`
-        //     lands
-        // During that race, the extension's `showOverlay(null)` path
-        // removes the ring's `.visible` class (ring hides via extension
-        // CSS) but the chevrons keep their `.show` class — visible. The
-        // synchronous hide here closes that gap regardless of wrapper
-        // timing. Idempotent: both helpers no-op when their targets are
-        // already hidden.
+        if (consumePendingNativeClick(e, state)) {
+            debugLog(log, 'native activation tap correlated; preserving hardware-nav modality');
+            return;
+        }
+        // ALWAYS hide on a trusted pointer — even when modality is already
+        // 'touch'. A touch-only session otherwise never ran the hide at all,
+        // so a ring painted by any other path stayed up. Only the modality
+        // transition + postback below are throttled. The synchronous hide is
+        // also the extension-local belt-and-braces for the wrapper-side gate
+        // race: host re-creation and asynchronous wrapper attribute writes
+        // cannot leave chevrons visible after a real touch.
         hideOverlay(state);
         hidePreviewElements(state);
+        if (state.lastReportedModality === 'touch') return;
+        state.lastReportedModality = 'touch';
+        setHostModality('touch');
         postback('touch');
     };
 

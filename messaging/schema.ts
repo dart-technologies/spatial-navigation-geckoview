@@ -228,6 +228,7 @@ export function isValidInboundMessage(value: unknown): value is InboundMessage {
             return isRecord(value.config);
         case 'navigate':
             return typeof value.direction === 'string' && DIRECTIONS.has(value.direction);
+        case 'engage':
         case 'refresh':
             return true;
         default:

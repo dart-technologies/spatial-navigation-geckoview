@@ -79,6 +79,35 @@ describe('scheduleOverlayUpdate', () => {
         assert.equal(state.instrumentation.lastUpdate, 0);
     });
 
+    test('modality tightening before the deferred rAF prevents a stale hardware-era repaint', async () => {
+        const target = attachElement(
+            createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })
+        );
+        const state = createTestState(
+            [target],
+            { lastReportedModality: 'hardware-nav' },
+            {
+                visibilityMode: 'hardware-nav-only',
+            }
+        );
+
+        scheduleOverlayUpdate(target, state);
+        assert.notEqual(state.updateTimer, null, 'positive control: hardware modality initially schedules');
+
+        // A trusted pointer can arrive in the same frame gap. The deferred
+        // paint must re-check the gate rather than resurrecting the ring the
+        // pointer watcher just hid.
+        state.lastReportedModality = 'touch';
+        await flushMicrotasks();
+
+        assert.equal(state.updateTimer, null);
+        assert.equal(
+            state.instrumentation.lastUpdate,
+            0,
+            'the rAF callback must not paint after modality has returned to touch'
+        );
+    });
+
     test('cancels existing rAF timer before scheduling a new one', () => {
         const target = attachElement(
             createElement({ tagName: 'button', tabindex: '0', rect: { width: 80, height: 30 } })

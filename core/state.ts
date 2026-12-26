@@ -255,6 +255,28 @@ export interface SpatialNavState {
     // `touchstart`. Used to throttle `inputModalityChange` outbound messages
     // so we only post on actual transitions, not on every pointer event.
     lastReportedModality: 'touch' | 'hardware-nav';
+
+    /**
+     * Correlation state for a native MotionEvent tap that THIS installation
+     * just requested in response to hardware activation. Coordinates are CSS
+     * pixels (the host receives physical pixels); `requestedAt` is the
+     * extension's intrinsic monotonic clock. The pointer watcher consumes the
+     * record only for a nearby trusted pointer inside a short delivery window,
+     * so the self-generated tap does not masquerade as a user touch and hide
+     * the hardware-nav ring. A genuine touch at the same point inside that
+     * narrow window is indistinguishable without host event attestations; the
+     * residual effect is cosmetic modality state only.
+     */
+    pendingNativeClick: {
+        x: number;
+        y: number;
+        requestedAt: number | null;
+        // Set on the first correlated trusted event. One native tap produces
+        // a pointerdown+touchstart pair, so subsequent events inside a short
+        // echo window after the first match belong to the same tap; anything
+        // later is a new, genuine touch.
+        matchedAt?: number | null;
+    } | null;
 }
 
 // Extend Window interface
@@ -391,6 +413,7 @@ export function getState(config: SpatialNavConfig): SpatialNavState {
     // Default modality at boot: touch. The pointer watcher in `main.ts` and
     // the keydown handler in `handlers.ts` flip this on real input.
     state.lastReportedModality = state.lastReportedModality || 'touch';
+    state.pendingNativeClick = state.pendingNativeClick ?? null;
 
     return state;
 }

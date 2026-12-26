@@ -22,21 +22,28 @@ import {
     createElement,
     createTestState,
     setActiveElement,
+    flushMicrotasks,
 } from './helpers/dom_env';
 import { directionByName, getConfig } from '../core/config';
 import { moveInDirection } from '../navigation/movement';
+import { ensureOverlay } from '../core/overlay';
+import type { InboundMessage } from '../messaging/types';
+import type { SpatialNavState } from '../core/state';
 
 let initSpatialNavigation: () => void;
 let applyNativeConfigUpdate: (
     config: unknown,
     state: ReturnType<typeof createTestState>
 ) => Record<string, unknown> | null;
+let handleNativeResponse: (message: InboundMessage, state: SpatialNavState) => void;
 
 before(async () => {
     const mod = await import('../main');
     initSpatialNavigation = (mod as { initSpatialNavigation: () => void }).initSpatialNavigation;
     applyNativeConfigUpdate = (mod as { applyNativeConfigUpdate: typeof applyNativeConfigUpdate })
         .applyNativeConfigUpdate;
+    handleNativeResponse = (mod as { handleNativeResponse: typeof handleNativeResponse })
+        .handleNativeResponse;
 });
 
 describe('initSpatialNavigation — happy-path init', () => {
@@ -98,6 +105,76 @@ describe('initSpatialNavigation — happy-path init', () => {
         assert.equal(typeof elProto.spatialNavigationSearch, 'function');
         assert.equal(typeof elProto.focusableAreas, 'function');
         assert.equal(typeof elProto.getSpatialNavigationContainer, 'function');
+    });
+});
+
+describe('native navigate command modality', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => teardownDomEnv());
+
+    test('navigate marks trusted host hardware input in state and on the overlay host', () => {
+        const state = createTestState([], {}, { visibilityMode: 'hardware-nav-only' });
+        state.handlerId = 1;
+        document.documentElement.setAttribute('data-spatnav-handler-id', '1');
+        state.lastReportedModality = 'touch';
+        ensureOverlay(state.config, state);
+
+        handleNativeResponse({ type: 'navigate', direction: 'down' }, state);
+
+        assert.equal(state.lastReportedModality, 'hardware-nav');
+        assert.equal(
+            document.getElementById('spatnav-focus-host')?.getAttribute('data-modality'),
+            'hardware-nav'
+        );
+    });
+
+    test('invalid navigate direction does not flip modality', () => {
+        const state = createTestState([], {}, { visibilityMode: 'hardware-nav-only' });
+        state.handlerId = 1;
+        document.documentElement.setAttribute('data-spatnav-handler-id', '1');
+        state.lastReportedModality = 'touch';
+        ensureOverlay(state.config, state);
+
+        handleNativeResponse({ type: 'navigate', direction: 'sideways' }, state);
+
+        assert.equal(state.lastReportedModality, 'touch');
+        assert.equal(document.getElementById('spatnav-focus-host')?.getAttribute('data-modality'), 'touch');
+    });
+});
+
+describe('native engage command', () => {
+    beforeEach(() => setupDomEnv());
+    afterEach(() => teardownDomEnv());
+
+    test('engage attests hardware input, focuses the first eligible element, and paints its ring', async () => {
+        const first = attachElement(
+            createElement({
+                tagName: 'button',
+                tabindex: '0',
+                rect: { x: 10, y: 10, width: 100, height: 40 },
+            })
+        );
+        const state = createTestState([first], {}, { visibilityMode: 'hardware-nav-only' });
+        state.handlerId = 1;
+        document.documentElement.setAttribute('data-spatnav-handler-id', '1');
+        state.lastReportedModality = 'touch';
+        ensureOverlay(state.config, state);
+
+        handleNativeResponse({ type: 'engage' }, state);
+
+        assert.equal(state.lastReportedModality, 'hardware-nav');
+        assert.equal(document.activeElement, first, 'engagement focuses the initial element');
+        assert.notEqual(state.updateTimer, null, 'engagement schedules the replacement ring');
+
+        await flushMicrotasks();
+        const overlay = document
+            .getElementById('spatnav-focus-host')
+            ?.shadowRoot?.getElementById('spatnav-focus-overlay');
+        assert.equal(
+            overlay?.classList.contains('visible'),
+            true,
+            'the authenticated engagement ring must actually paint, not merely flip modality'
+        );
     });
 });
 
@@ -254,6 +331,51 @@ describe('spatnav-clear-suppress / spatnav-engage-overlay event handlers', () =>
         initSpatialNavigation();
         const evt = new window.CustomEvent('spatnav-engage-overlay', { detail: {} });
         assert.doesNotThrow(() => window.dispatchEvent(evt));
+    });
+
+    test('page-dispatchable engage bridge cannot attest hardware modality even though it may focus content', () => {
+        const first = attachElement(
+            createElement({
+                tagName: 'button',
+                tabindex: '0',
+                rect: { x: 10, y: 10, width: 100, height: 40 },
+            })
+        );
+        initSpatialNavigation();
+        const state = (
+            window as unknown as {
+                spatialNavState: SpatialNavState;
+            }
+        ).spatialNavState;
+        state.lastReportedModality = 'touch';
+        document.getElementById('spatnav-focus-host')?.setAttribute('data-modality', 'touch');
+
+        // Force the compatibility bridge past its rate limiter, then prove the
+        // negative assertion is non-vacuous by observing its unprivileged focus effect.
+        (globalThis as unknown as { __spatialTestNowHook?: () => number }).__spatialTestNowHook = () =>
+            100_000;
+        try {
+            document.dispatchEvent(new window.CustomEvent('spatnav-engage-overlay', { detail: {} }));
+        } finally {
+            delete (globalThis as unknown as { __spatialTestNowHook?: unknown }).__spatialTestNowHook;
+        }
+
+        assert.equal(
+            document.activeElement,
+            first,
+            'positive control: the bridge handler ran and focused content'
+        );
+        assert.equal(
+            state.lastReportedModality,
+            'touch',
+            'a page-dispatchable DOM event must never become hardware-input attestation'
+        );
+        assert.equal(document.getElementById('spatnav-focus-host')?.getAttribute('data-modality'), 'touch');
+        assert.equal(
+            state.updateTimer,
+            null,
+            'the modality gate must remain effective when no authenticated hardware input occurred'
+        );
     });
 
     test('page-dispatched host bridge events are rate-limited', () => {
@@ -435,6 +557,52 @@ describe('native configUpdate application', () => {
             if (priorWrapped === undefined) delete g.wrappedJSObject;
             else g.wrappedJSObject = priorWrapped;
         }
+    });
+
+    test('switching hardware-nav-only to always repaints the currently focused eligible element', () => {
+        const button = attachElement(
+            createElement({
+                tagName: 'button',
+                tabindex: '0',
+                rect: { x: 10, y: 10, width: 100, height: 40 },
+            })
+        );
+        const state = createTestState([button], {}, { visibilityMode: 'hardware-nav-only' });
+        state.lastReportedModality = 'touch';
+        ensureOverlay(state.config, state);
+        setActiveElement(button);
+
+        const validated = applyNativeConfigUpdate({ visibilityMode: 'always' }, state);
+
+        assert.ok(validated);
+        assert.equal(state.config.visibilityMode, 'always');
+        assert.notEqual(
+            state.updateTimer,
+            null,
+            'runtime opt-out must reconcile the retained focus instead of waiting for another input event'
+        );
+    });
+
+    test('switching always back to hardware-nav-only hides a stale touch-mode ring synchronously', () => {
+        const button = attachElement(
+            createElement({
+                tagName: 'button',
+                tabindex: '0',
+                rect: { x: 10, y: 10, width: 100, height: 40 },
+            })
+        );
+        const state = createTestState([button], {}, { visibilityMode: 'always' });
+        state.lastReportedModality = 'touch';
+        ensureOverlay(state.config, state);
+        setActiveElement(button);
+        state.overlay?.classList.add('visible');
+
+        const validated = applyNativeConfigUpdate({ visibilityMode: 'hardware-nav-only' }, state);
+
+        assert.ok(validated);
+        assert.equal(state.config.visibilityMode, 'hardware-nav-only');
+        assert.equal(state.overlay?.classList.contains('visible'), false);
+        assert.equal(state.updateTimer, null, 'no deferred repaint may survive the mode tightening');
     });
 });
 

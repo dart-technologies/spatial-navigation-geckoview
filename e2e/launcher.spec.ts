@@ -64,6 +64,113 @@ test.beforeEach(async ({ page }) => {
     await page.waitForFunction(() => !!(window as { spatialNavState?: object }).spatialNavState);
 });
 
+test.describe('visibility gate: modality-aware overlay', () => {
+    interface HostGateState {
+        modality: string | null;
+        ring: string | null;
+        hostOpacity: string;
+        overlayVisible: boolean;
+    }
+
+    async function hostGateState(page: Page): Promise<HostGateState> {
+        return page.evaluate(() => {
+            const host = document.getElementById('spatnav-focus-host');
+            const overlay = host?.shadowRoot?.getElementById('spatnav-focus-overlay');
+            return {
+                modality: host?.getAttribute('data-modality') ?? null,
+                ring: host?.getAttribute('data-ring') ?? null,
+                hostOpacity: host ? getComputedStyle(host).opacity : 'missing',
+                overlayVisible: overlay?.classList.contains('visible') ?? false,
+            };
+        });
+    }
+
+    test('default hardware-nav-only mode hides touch focus, reveals on trusted arrows, hides on trusted pointer', async ({
+        page,
+    }) => {
+        const cdp = await page.context().newCDPSession(page);
+
+        await page.focus('[data-id="a1"]');
+        await page.waitForTimeout(120);
+        let gate = await hostGateState(page);
+        expect(gate.modality).toBe('touch');
+        expect(gate.ring).toBe('hidden');
+        expect(gate.overlayVisible).toBe(false);
+        expect(gate.hostOpacity).toBe('0');
+
+        await pressArrow(page, cdp, 'ArrowDown');
+        await expect
+            .poll(async () => (await hostGateState(page)).hostOpacity, {
+                message: 'trusted hardware input must reveal the extension-gated overlay',
+                timeout: 2000,
+            })
+            .toBe('1');
+        gate = await hostGateState(page);
+        expect(gate.modality).toBe('hardware-nav');
+        expect(gate.ring).toBe('visible');
+        expect(gate.overlayVisible).toBe(true);
+
+        // Empty viewport chrome, not another focusable: the trusted pointerdown
+        // itself must synchronously drive touch/hidden even before focus settles.
+        const viewport = page.viewportSize() ?? { width: 1280, height: 720 };
+        await page.mouse.click(viewport.width - 20, viewport.height - 20);
+        await expect
+            .poll(async () => (await hostGateState(page)).hostOpacity, {
+                message: 'trusted pointer input must hide the extension-gated overlay',
+                timeout: 2000,
+            })
+            .toBe('0');
+        gate = await hostGateState(page);
+        expect(gate.modality).toBe('touch');
+        expect(gate.ring).toBe('hidden');
+        expect(gate.overlayVisible).toBe(false);
+    });
+
+    test('real Tab input enters hardware modality and supplies sequential-focus indication', async ({
+        page,
+    }) => {
+        await page.keyboard.press('Tab');
+        await expect
+            .poll(async () => (await hostGateState(page)).hostOpacity, {
+                message: 'trusted sequential keyboard navigation must reveal the replacement focus ring',
+                timeout: 2000,
+            })
+            .toBe('1');
+
+        const gate = await hostGateState(page);
+        expect(gate.modality).toBe('hardware-nav');
+        expect(gate.ring).toBe('visible');
+        expect(gate.overlayVisible).toBe(true);
+        expect(await focusedDataId(page)).toBe('a1');
+    });
+
+    test('touch-focused rail edge reveals its ring when a trusted arrow is contained', async ({ page }) => {
+        const cdp = await page.context().newCDPSession(page);
+
+        await page.locator('[data-id="a1"]').click();
+        await expect
+            .poll(async () => (await hostGateState(page)).hostOpacity, {
+                message: 'positive control: pointer focus starts hidden under the default modality gate',
+                timeout: 2000,
+            })
+            .toBe('0');
+        expect(await focusedDataId(page)).toBe('a1');
+
+        await pressArrow(page, cdp, 'ArrowLeft');
+
+        expect(await focusedDataId(page)).toBe('a1', 'contain-x must retain focus at the rail edge');
+        await expect
+            .poll(async () => (await hostGateState(page)).hostOpacity, {
+                message: 'hardware input at an intentional containment boundary must reveal retained focus',
+                timeout: 2000,
+            })
+            .toBe('1');
+        const gate = await hostGateState(page);
+        expect(gate.modality).toBe('hardware-nav');
+        expect(gate.overlayVisible).toBe(true);
+    });
+});
+
 test.describe('R3: axis-scoped containment + rail memory', () => {
     test('horizontal containment: arrows at rail ends do not escape; vertical exit is free', async ({
         page,

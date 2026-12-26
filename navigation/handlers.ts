@@ -50,11 +50,16 @@ import {
     intrinsicAttr,
 } from '../utils/intrinsic';
 import { walkComposedElementsBounded } from '../utils/dom-walk';
+import { setHardwareNavModality } from '../core/overlay';
 import { isMenuToggleElement, tryCloseOpenMenuToggle } from './menu_toggle';
 import type { BrowserRuntime } from '../globals';
 import type { SimulateClickMessage } from '../messaging/types';
 
-import { scheduleOverlayUpdate, storePositionHint } from '../utils/focus-helpers';
+import {
+    scheduleOverlayUpdate,
+    scheduleRetainedFocusOverlayUpdate,
+    storePositionHint,
+} from '../utils/focus-helpers';
 import { toPageVisibleDetail } from '../utils/events';
 export { scheduleOverlayUpdate, storePositionHint };
 
@@ -146,6 +151,15 @@ export function handleKeyDown(event: KeyboardEvent, state: SpatialNavState): voi
     if (!isCurrentInstall(myHandlerId)) {
         debugLog(log, `stale handler blocked: my=${myHandlerId} current=${currentDomHandlerId}`);
         return;
+    }
+
+    // Trusted Tab/Shift+Tab is sequential keyboard navigation even though the
+    // extension deliberately never consumes it. Mark hardware modality before
+    // the browser moves focus so the focus listener can supply the replacement
+    // ring; `ensureStyles` has suppressed the platform outline. This is a
+    // modality stamp only — no default action is interfered with.
+    if (event.key === 'Tab') {
+        setHardwareNavModality(state);
     }
 
     // 2. Atomic event lock — see file header.
@@ -298,10 +312,12 @@ export function handleKeyDown(event: KeyboardEvent, state: SpatialNavState): voi
         const activeElement = getActiveElement();
         if (!activeElement || !isEditableElement(activeElement)) {
             // Mark hardware-nav so the next real pointer event flips us back to
-            // touch (the modality watcher in `main.ts` reads this). Stop same-target
-            // duplicate handlers only now that we know this key is ours; unrelated
-            // typing keys must continue to propagate to the page.
-            state.lastReportedModality = 'hardware-nav';
+            // touch (the modality watcher in `main.ts` reads this). Host-native
+            // injected keys count too: LAN-remote navigation must keep its
+            // visible ring, and the next trusted pointer immediately reverts to
+            // touch. Stop same-target duplicate handlers only now that we know
+            // this key is ours; unrelated typing keys must continue to propagate.
+            setHardwareNavModality(state);
             event.stopImmediatePropagation();
             const longPressThreshold = state.config.longPressThresholdMs;
             if (longPressThreshold > 0 && activeElement) {
@@ -336,7 +352,8 @@ export function handleKeyDown(event: KeyboardEvent, state: SpatialNavState): voi
     // We're committed to handling a directional key; mark hardware-nav so the
     // pointer watcher resumes transition reporting, and suppress duplicate
     // same-target handlers without interfering with ordinary typing keys.
-    state.lastReportedModality = 'hardware-nav';
+    // Host-native injected keys count too (see the Enter/Space branch).
+    setHardwareNavModality(state);
     event.stopImmediatePropagation();
 
     debugLog(log, `directional key: ${event.key}`);
@@ -416,6 +433,11 @@ export function handleKeyDown(event: KeyboardEvent, state: SpatialNavState): voi
         if (!retryMoved) {
             debugLog(log, `boundary reached: ${direction.name}`);
             state.lastBoundary = direction.name;
+            // A contained boundary intentionally retains focus. If that focus
+            // was established by touch, no ring exists yet; entering hardware
+            // modality must reveal it even though no focus event fires. True
+            // focus exits stay suppressed by `notifyOnBoundary` above.
+            scheduleRetainedFocusOverlayUpdate(state);
             event.preventDefault();
             event.stopPropagation();
         } else {
@@ -725,7 +747,7 @@ export function handleKeyUp(event: KeyboardEvent, state: SpatialNavState, handle
         debugLog(log, `long-press keyup aborted: target drifted`);
         return;
     }
-    state.lastReportedModality = 'hardware-nav';
+    setHardwareNavModality(state);
     handleActivationKey(event, state, handlerId);
 }
 
@@ -1045,6 +1067,17 @@ function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handl
             if (typeof sendMessage !== 'function') {
                 throw new Error('runtime.sendMessage unavailable');
             }
+            const pendingNativeClick = {
+                x,
+                y,
+                requestedAt: intrinsicNow(),
+            };
+            state.pendingNativeClick = pendingNativeClick;
+            const clearPendingNativeClick = () => {
+                if (state.pendingNativeClick === pendingNativeClick) {
+                    state.pendingNativeClick = null;
+                }
+            };
             if (g.browser?.runtime === runtimeApi) {
                 // Firefox: Promise API
                 const result = sendMessage(message);
@@ -1054,6 +1087,7 @@ function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handl
                             debugLog(log, 'background relay success (promise)', response);
                         })
                         .catch((error: unknown) => {
+                            clearPendingNativeClick();
                             log.error('background relay failed (promise)', error);
                         });
                 }
@@ -1062,6 +1096,7 @@ function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handl
                 sendMessage(message, (response: unknown) => {
                     const error = runtimeApi.lastError;
                     if (error) {
+                        clearPendingNativeClick();
                         log.error('background relay failed (lastError)', error);
                     } else {
                         debugLog(log, 'background relay success (callback)', response);
@@ -1069,6 +1104,7 @@ function handleActivationKey(event: KeyboardEvent, state: SpatialNavState, handl
                 });
             }
         } catch (e) {
+            state.pendingNativeClick = null;
             log.warn('native injection unavailable, falling back to JS .click()', e);
             try {
                 if (typeof (clickTarget as HTMLElement).click === 'function') {

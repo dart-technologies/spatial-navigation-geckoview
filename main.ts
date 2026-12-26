@@ -27,8 +27,16 @@ import {
     type PartialSpatialNavConfig,
 } from './core/config';
 import { getState, type SpatialNavState } from './core/state';
-import { ensureStyles, ensureOverlay, refreshOverlayConfig, showOverlay } from './core/overlay';
-import { updatePreviewVisualsThrottled } from './utils/focus-helpers';
+import {
+    ensureStyles,
+    ensureOverlay,
+    hideOverlay,
+    refreshOverlayConfig,
+    setHardwareNavModality,
+    showOverlay,
+} from './core/overlay';
+import { hidePreviewElements } from './core/preview';
+import { scheduleOverlayUpdate, scheduleRetainedFocusOverlayUpdate } from './utils/focus-helpers';
 import { intrinsicNow } from './utils/intrinsic';
 import {
     refreshFocusables,
@@ -111,7 +119,24 @@ function connectMessaging(state: SpatialNavState): MessagingAdapter {
     // Pick an adapter based on which WebExtension bridge (if any) is available.
     const adapter: MessagingAdapter =
         typeof browser !== 'undefined' && browser?.runtime
-            ? new GeckoViewMessagingAdapter()
+            ? new GeckoViewMessagingAdapter({
+                  // The inbound pipe only reopens after the non-persistent
+                  // background behind it restarted — and a fresh background has
+                  // no probe-lock, so native-initiated commands (engage/
+                  // navigate) silently stop arriving until unrelated outbound
+                  // traffic re-primes it. Re-sending init IS that prime:
+                  // idempotent host-side (every page load sends one), and its
+                  // relay success re-establishes the lock and the control port
+                  // (PR #82 review).
+                  onInboundPipeReconnected: () => {
+                      postToNative({
+                          type: 'spatialNavInit',
+                          version: state.version,
+                          url: location.href,
+                          timestamp: Date.now(),
+                      });
+                  },
+              })
             : new NoopMessagingAdapter();
     messagingAdapter = adapter;
 
@@ -122,6 +147,42 @@ function connectMessaging(state: SpatialNavState): MessagingAdapter {
     });
 
     return adapter;
+}
+
+/** Schedule the overlay on the active element when it is scan-eligible. */
+function repaintActiveFocusable(state: SpatialNavState): boolean {
+    const active = getActiveElement() as HTMLElement | null;
+    if (
+        active &&
+        active !== document.body &&
+        active !== document.documentElement &&
+        active instanceof HTMLElement &&
+        Array.isArray(state.focusableElements) &&
+        state.focusableElements.indexOf(active) !== -1
+    ) {
+        scheduleOverlayUpdate(active, state);
+        return true;
+    }
+    return false;
+}
+
+/**
+ * Shared engagement mechanics for the legacy DOM bridge and the authenticated
+ * native `engage` command. This function deliberately does NOT stamp modality:
+ * only trusted key input or a validated native-port command may do that. All
+ * painting still passes through `scheduleOverlayUpdate`, so the modality gate
+ * remains authoritative even when page script dispatches the compatibility
+ * bridge itself.
+ */
+function engageOverlayFocus(state: SpatialNavState): void {
+    if (repaintActiveFocusable(state)) return;
+    if (focusInitialElement(true, state)) {
+        // Focus events normally perform this scheduling, but doing it here as
+        // well makes the command deterministic in engines/embedding harnesses
+        // where programmatic focus notification ordering differs. Duplicate
+        // scheduling coalesces through the single rAF timer.
+        repaintActiveFocusable(state);
+    }
 }
 
 /**
@@ -136,6 +197,7 @@ export function applyNativeConfigUpdate(
 ): PartialSpatialNavConfig | null {
     if (!config || typeof config !== 'object' || Array.isArray(config)) return null;
 
+    const priorVisibilityMode = state.config.visibilityMode;
     // Validate host input, then merge it into extension-owned state. Never
     // round-trip through page-controlled window config slots after init.
     const validated = applyNativeRuntimeConfigPatch(config);
@@ -166,13 +228,27 @@ export function applyNativeConfigUpdate(
     refreshFocusables(state);
     state.dirty = true;
     state.precomputedTargets = null;
+
+    if (state.config.visibilityMode !== priorVisibilityMode) {
+        // Visibility-mode changes are runtime focus-policy changes, not just
+        // stylesheet swaps. Under the default gate a touch focus may never have
+        // painted; opting into `always` must reveal it, and opting back into
+        // hardware-only must re-apply the gate. Hide first so a stale visible
+        // class cannot survive a mode transition with no eligible focus.
+        hideOverlay(state);
+        hidePreviewElements(state);
+        scheduleRetainedFocusOverlayUpdate(state);
+    }
     return validated;
 }
 
 /**
  * Handle responses from native layer.
+ *
+ * @internal exported for integration tests; production input should arrive
+ * through the validated native messaging port rather than direct calls.
  */
-function handleNativeResponse(message: InboundMessage, state: SpatialNavState): void {
+export function handleNativeResponse(message: InboundMessage, state: SpatialNavState): void {
     if (!message || !message.type) return;
     // Direct native ports can outlive the content-script world that opened
     // them. Commands are state-changing, so stale installations must not
@@ -192,8 +268,33 @@ function handleNativeResponse(message: InboundMessage, state: SpatialNavState): 
         case 'navigate': {
             const dir = (message as InboundMessage & { direction?: DirectionName }).direction;
             if (dir && directionByName[dir]) {
-                moveInDirection(directionByName[dir], null, state);
+                // Native port navigation is host hardware input even when the
+                // host does not dispatch key events through the page.
+                setHardwareNavModality(state);
+                const moved = moveInDirection(directionByName[dir], null, state);
+                if (!moved) {
+                    // Contained/silent boundaries retain web focus. Reveal that
+                    // focus now that authenticated hardware input arrived; real
+                    // exits remain protected by the suppression flag.
+                    scheduleRetainedFocusOverlayUpdate(state);
+                }
             }
+            break;
+        }
+
+        case 'engage': {
+            // Authenticated first-press engagement. Unlike the compatibility
+            // DOM bridge, this command is delivered only through the validated
+            // native port, so it may attest hardware modality before focus is
+            // engaged and painted.
+            setHardwareNavModality(state);
+            if (state.overlaySuppressed) {
+                clearOverlaySuppression(state);
+            }
+            if (!Array.isArray(state.focusableElements) || state.focusableElements.length === 0) {
+                refreshFocusables(state);
+            }
+            engageOverlayFocus(state);
             break;
         }
 
@@ -610,6 +711,10 @@ export function initSpatialNavigation(): void {
         )
             return;
         lastClearSuppressBridgeAt = now;
+        // This bridge is page-dispatchable, so it is not input attestation and
+        // is never consulted for activation/navigation trust or modality state.
+        // It only clears suppression and requests an ordinary repaint; the
+        // scheduler's modality gate decides whether that repaint may appear.
         if (state.overlaySuppressed) {
             // log.warn (preserved in prod) — the load-bearing transition
             // when the user returns to the WebView after a `window.blur`
@@ -617,40 +722,8 @@ export function initSpatialNavigation(): void {
             log.warn('spatnav-clear-suppress: clearing stale overlaySuppressed');
             clearOverlaySuppression(state);
         }
-        // Re-paint the overlay AND directional chevrons on the current
-        // focused focusable, if any. Without this, the `wasTouch=false`
-        // path of `notifyHardwareNavActivity` (e.g., user returns to
-        // WebView while modality was already hardwareNav) writes
-        // `data-ring=visible` on the host but the inner
-        // `#spatnav-focus-overlay` stays at `opacity: 0` (no `.visible`
-        // class) — host visible, ring invisible. Also: chevron previews
-        // are rendered via `updatePreviewVisuals` from the focus
-        // capture-listener`s scheduleOverlayUpdate path, which is gated
-        // on `state.overlaySuppressed` and silently early-returns when
-        // suppress was true at the time of the focus event. After we
-        // clear suppress here, we must explicitly call
-        // `updatePreviewVisuals` ourselves — otherwise the ring renders
-        // but the up/down/left/right chevrons stay invisible (matches
-        // the user-reported "DART logo focus ring doesn`t have any
-        // arrows" after UP-then-DOWN sequence).
         try {
-            const active = getActiveElement() as HTMLElement | null;
-            if (
-                active &&
-                active !== document.body &&
-                active !== document.documentElement &&
-                active instanceof HTMLElement
-            ) {
-                const list = state.focusableElements;
-                if (Array.isArray(list) && list.indexOf(active) !== -1) {
-                    showOverlay(active, state);
-                    // Routed through the shared expensive-preview throttle: the
-                    // first post-clear render always passes (no prior preview
-                    // timestamp), while a page alternating the two bridge events
-                    // can no longer sustain unthrottled 4-direction scoring.
-                    updatePreviewVisualsThrottled(active, state);
-                }
-            }
+            repaintActiveFocusable(state);
         } catch (e) {
             log.warn('spatnav-clear-suppress re-paint error', e);
         }
@@ -666,6 +739,11 @@ export function initSpatialNavigation(): void {
         )
             return;
         lastEngageOverlayBridgeAt = now;
+        // Page-dispatchable compatibility bridge: never modality attestation.
+        // Hosts that swallow the first hardware press must migrate to the
+        // authenticated native-port `engage` command; here we only perform the
+        // focus mechanics and let the scheduler's modality gate decide whether
+        // anything may paint.
         try {
             if (state.overlaySuppressed) {
                 // log.warn (preserved in prod) — load-bearing recovery from
@@ -673,7 +751,6 @@ export function initSpatialNavigation(): void {
                 log.warn('engage-overlay: clearing stale overlaySuppressed');
                 clearOverlaySuppression(state);
             }
-            const active = getActiveElement() as HTMLElement | null;
             const focusables = state.focusableElements;
             if (!Array.isArray(focusables) || focusables.length === 0) {
                 // Empty-result rescan amplification guard: on a page that
@@ -695,27 +772,7 @@ export function initSpatialNavigation(): void {
                 debugLog(log, 'engage-overlay: no focusables to engage');
                 return;
             }
-            const activeIsFocusable =
-                !!active &&
-                active !== document.body &&
-                active !== document.documentElement &&
-                list.indexOf(active) !== -1;
-            if (activeIsFocusable) {
-                infoLog(log, `engage-overlay: show on active ${describeElement(active)}`);
-                showOverlay(active, state);
-                // Mirror `spatnav-clear-suppress`: render the chevrons
-                // for the current focusable. The `focusInitialElement`
-                // path below relies on the focus event firing
-                // `scheduleOverlayUpdate`, which calls
-                // `updatePreviewVisuals` itself — but the direct
-                // `showOverlay(active)` path above (activeIsFocusable)
-                // does NOT, so the chevrons would be missing for
-                // exactly the same reason as the clear-suppress race.
-                updatePreviewVisualsThrottled(active, state);
-            } else {
-                infoLog(log, 'engage-overlay: focus first focusable');
-                focusInitialElement(true, state);
-            }
+            engageOverlayFocus(state);
         } catch (e) {
             log.warn('engage-overlay handler error', e);
         }
