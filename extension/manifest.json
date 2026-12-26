@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "GeckoView Spatial Navigation",
-  "version": "3.2.0",
+  "version": "3.3.0",
   "description": "WICG-compatible spatial navigation for Android TV/AAOS with D-pad support, focus visualization, and accessibility",
   "browser_specific_settings": {
     "gecko": {
@@ -9,15 +9,25 @@
       "strict_min_version": "109.0"
     }
   },
-  "permissions": ["geckoViewAddons", "nativeMessaging", "nativeMessagingFromContent"],
+  "permissions": [
+    "geckoViewAddons",
+    "nativeMessaging",
+    "nativeMessagingFromContent"
+  ],
   "background": {
-    "scripts": ["background.js"],
+    "scripts": [
+      "background.js"
+    ],
     "persistent": false
   },
   "content_scripts": [
     {
-      "matches": ["<all_urls>"],
-      "js": ["spatial_navigation.js"],
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "spatial_navigation.js"
+      ],
       "run_at": "document_end",
       "all_frames": false
     }

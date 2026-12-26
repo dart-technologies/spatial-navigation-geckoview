@@ -5,7 +5,7 @@ All notable changes to the Spatial Navigation for GeckoView extension will be do
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.3.0] — 2026-12-26
 
 Post-3.2.0 hardening, tooling, documentation, and v3.3.0 remote ergonomics (R1+R2, additive and backward-compatible — both features are inert unless input carries `repeat: true` or the host opts into `longPressThresholdMs`).
 
@@ -31,6 +31,10 @@ Post-3.2.0 hardening, tooling, documentation, and v3.3.0 remote ergonomics (R1+R
 - **Dependency audit gate.** `npm run audit:check` now fails on any unreviewed vulnerability instead of silently accepting all moderate findings. The two known TypeDoc/minimatch moderate advisories are narrow, exact exceptions; any new advisory, severity, dependency path, or compatible fix fails the gate for review.
 - **Reserved-node normalization.** The accessibility announcer (`#spatnav-announcer`) is normalized even when reusing a pre-existing node, so a page-precreated element at the reserved extension id cannot strip its live-region semantics or visually expose announcement content.
 
+### Fixed
+
+- **Page configuration invisible in real WebExtension installs (the Xray defect).** In Gecko, content scripts see the page window through Xray vision, which hides page-defined expandos — so `window.spatialNavConfig` set by the host page never reached the extension when installed as a real WebExtension: `longPressThresholdMs`, `focusRestingElement`, presets, every page-provided option silently no-oped (same-world script inclusion never exposed the boundary). Configuration is now resolved through `window.wrappedJSObject` where present, with merged values written back to both worlds, and runtime/native patches folded in from extension-owned memory. Mutation-proven regression coverage; validated end-to-end on-device in the ATV soak (`longPressThresholdMs: 250` armed measured holds with readable event detail).
+
 ### Changed
 
 - **Supply-chain & release tooling.** Added OpenSSF Scorecard and dependency-review CI workflows (with a Scorecard badge in the README), and a `scripts/release.mjs` helper that bumps every version site, dates this changelog, syncs the lockfile + manifest, and rebuilds bundles.
@@ -48,6 +52,7 @@ Post-3.2.0 hardening, tooling, documentation, and v3.3.0 remote ergonomics (R1+R
 
 - **Published API reference.** The TypeDoc API reference is now generated and deployed to GitHub Pages on every push to `main` (`.github/workflows/docs.yml`), linked from the README and docs index. The docs build is warning-free.
 - **Architecture & ADRs.** Added [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) (component map, the two outbound message paths, native-host selection, trust boundaries) and [`docs/adr/0001-commit-built-bundles.md`](docs/adr/0001-commit-built-bundles.md) (rationale for committing built bundles).
+- **Host input contract and validation record.** [`docs/rails.md`](docs/rails.md) now carries the empirically validated input contract: keycode→key translation per surface, the Android Back/Escape filtering rule, the trusted-input requirement for both host integration shapes (raw platform delivery vs consume-and-re-inject with repeat-count fidelity), Android-view-focus delivery preconditions, and repeat-fidelity requirements. [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) documents the config channel per install shape, and [`docs/atv-checkpoint-validation.md`](docs/atv-checkpoint-validation.md) records the on-device ATV validation lane — including the full both-host soak matrix (held-key traversal, long-press, overlay lifecycle, seek pass-through) that gated this release.
 
 ## [3.2.0] — 2026-06-05
 
