@@ -28,7 +28,12 @@ export type OutboundMessageType = (typeof OUTBOUND_MESSAGE_TYPES)[number];
  * Backed by a frozen runtime array so inbound messages can be validated at the
  * port boundary rather than trusting every object with a string `type`.
  */
-export const INBOUND_MESSAGE_TYPES = Object.freeze(['configUpdate', 'navigate', 'refresh'] as const);
+export const INBOUND_MESSAGE_TYPES = Object.freeze([
+    'configUpdate',
+    'navigate',
+    'engage',
+    'refresh',
+] as const);
 
 export type InboundMessageType = (typeof INBOUND_MESSAGE_TYPES)[number];
 
@@ -117,6 +122,16 @@ export interface ConfigUpdateMessage extends InboundMessage {
 export interface NavigateMessage extends InboundMessage {
     type: 'navigate';
     direction: DirectionName;
+}
+
+/**
+ * Authenticated engagement command from the native layer. Used by hosts that
+ * swallow the first hardware press while entering web content: the command
+ * attests hardware input and asks the extension to engage focus without
+ * relying on a page-dispatchable DOM bridge event.
+ */
+export interface EngageMessage extends InboundMessage {
+    type: 'engage';
 }
 
 /**

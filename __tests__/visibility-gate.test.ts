@@ -189,7 +189,7 @@ describe('host attribute stamping (CSS gate without the wrapper)', () => {
     afterEach(() => teardownDomEnv());
 
     test('ensureOverlay stamps current modality and data-ring=hidden', () => {
-        const state = stateWithOverlay('touch');
+        stateWithOverlay('touch');
         const host = overlayHost();
         assert.equal(host.getAttribute('data-modality'), 'touch');
         assert.equal(host.getAttribute('data-ring'), 'hidden');
@@ -273,5 +273,59 @@ describe('keydown modality contract', () => {
 
         assert.equal(state.lastReportedModality, 'touch');
         assert.equal(overlayHost().getAttribute('data-modality'), 'touch');
+    });
+
+    test('trusted Tab marks hardware modality without consuming sequential navigation', () => {
+        const state = stateWithOverlay('touch');
+        state.handlerId = 1;
+        document.documentElement.setAttribute('data-spatnav-handler-id', '1');
+
+        const event = createKeyboardEvent({ key: 'Tab', timeStamp: 45 });
+        handleKeyDown(event as unknown as KeyboardEvent, state);
+
+        assert.equal(state.lastReportedModality, 'hardware-nav');
+        assert.equal(overlayHost().getAttribute('data-modality'), 'hardware-nav');
+        assert.equal(event.preventDefaultCalled, false, 'Tab default focus movement must remain untouched');
+        assert.equal(event.stopPropagationCalled, false);
+    });
+
+    test('page-synthetic Tab cannot mark hardware modality', () => {
+        const state = stateWithOverlay('touch');
+        state.handlerId = 1;
+        document.documentElement.setAttribute('data-spatnav-handler-id', '1');
+
+        const event = createKeyboardEvent({ key: 'Tab', timeStamp: 46 });
+        setIsTrusted(event, false);
+        handleKeyDown(event as unknown as KeyboardEvent, state);
+
+        assert.equal(state.lastReportedModality, 'touch');
+        assert.equal(overlayHost().getAttribute('data-modality'), 'touch');
+    });
+
+    test('trusted arrow at a contained boundary repaints the retained touch-focused element', () => {
+        const rail = createElement({
+            tagName: 'div',
+            attrs: { 'data-focus-group': 'rail;boundary=contain-x' },
+        });
+        document.body.appendChild(rail);
+        const first = createElement({ tagName: 'button', rect: { x: 0, y: 0, width: 100, height: 40 } });
+        const second = createElement({ tagName: 'button', rect: { x: 120, y: 0, width: 100, height: 40 } });
+        rail.appendChild(first);
+        rail.appendChild(second);
+        const state = stateWithOverlay('touch');
+        state.handlerId = 1;
+        document.documentElement.setAttribute('data-spatnav-handler-id', '1');
+        first.focus();
+
+        const event = createKeyboardEvent({ key: 'ArrowLeft', timeStamp: 47 });
+        handleKeyDown(event as unknown as KeyboardEvent, state);
+
+        assert.equal(document.activeElement, first, 'containment must retain focus inside the rail');
+        assert.equal(state.lastReportedModality, 'hardware-nav');
+        assert.notEqual(
+            state.updateTimer,
+            null,
+            'entering hardware modality at an intentional containment boundary must reveal retained focus'
+        );
     });
 });

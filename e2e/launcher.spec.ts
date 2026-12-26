@@ -125,6 +125,50 @@ test.describe('visibility gate: modality-aware overlay', () => {
         expect(gate.ring).toBe('hidden');
         expect(gate.overlayVisible).toBe(false);
     });
+
+    test('real Tab input enters hardware modality and supplies sequential-focus indication', async ({
+        page,
+    }) => {
+        await page.keyboard.press('Tab');
+        await expect
+            .poll(async () => (await hostGateState(page)).hostOpacity, {
+                message: 'trusted sequential keyboard navigation must reveal the replacement focus ring',
+                timeout: 2000,
+            })
+            .toBe('1');
+
+        const gate = await hostGateState(page);
+        expect(gate.modality).toBe('hardware-nav');
+        expect(gate.ring).toBe('visible');
+        expect(gate.overlayVisible).toBe(true);
+        expect(await focusedDataId(page)).toBe('a1');
+    });
+
+    test('touch-focused rail edge reveals its ring when a trusted arrow is contained', async ({ page }) => {
+        const cdp = await page.context().newCDPSession(page);
+
+        await page.locator('[data-id="a1"]').click();
+        await expect
+            .poll(async () => (await hostGateState(page)).hostOpacity, {
+                message: 'positive control: pointer focus starts hidden under the default modality gate',
+                timeout: 2000,
+            })
+            .toBe('0');
+        expect(await focusedDataId(page)).toBe('a1');
+
+        await pressArrow(page, cdp, 'ArrowLeft');
+
+        expect(await focusedDataId(page)).toBe('a1', 'contain-x must retain focus at the rail edge');
+        await expect
+            .poll(async () => (await hostGateState(page)).hostOpacity, {
+                message: 'hardware input at an intentional containment boundary must reveal retained focus',
+                timeout: 2000,
+            })
+            .toBe('1');
+        const gate = await hostGateState(page);
+        expect(gate.modality).toBe('hardware-nav');
+        expect(gate.overlayVisible).toBe(true);
+    });
 });
 
 test.describe('R3: axis-scoped containment + rail memory', () => {

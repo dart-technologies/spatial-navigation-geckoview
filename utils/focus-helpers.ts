@@ -83,6 +83,12 @@ export function updatePreviewVisualsThrottled(target: HTMLElement, state: Spatia
     }
 }
 
+function modalityGateHidesOverlay(state: SpatialNavState): boolean {
+    return (
+        state.config?.visibilityMode === 'hardware-nav-only' && state.lastReportedModality !== 'hardware-nav'
+    );
+}
+
 /**
  * Schedule an overlay update with requestAnimationFrame.
  * Respects overlay suppression state for focus-exit scenarios.
@@ -98,9 +104,10 @@ export function scheduleOverlayUpdate(target: HTMLElement, state: SpatialNavStat
     // handlers.ts) or a touch drag-scroll otherwise repaints them — the
     // exact leak users saw on Trusted-Types pages where the wrapper's CSS
     // gate injection is CSP-blocked. Enforced here, in the extension's own
-    // compartment, so no host round-trip can break it.
-    const modalityHidden =
-        state.config?.visibilityMode === 'hardware-nav-only' && state.lastReportedModality !== 'hardware-nav';
+    // compartment, so no host round-trip can break it. The same verdict is
+    // re-evaluated inside the deferred callback below: a trusted pointer can
+    // arrive between scheduling and paint.
+    const modalityHidden = modalityGateHidesOverlay(state);
     if (modalityHidden || state.overlaySuppressed) {
         if (modalityHidden) {
             hideOverlay(state);
@@ -148,6 +155,12 @@ export function scheduleOverlayUpdate(target: HTMLElement, state: SpatialNavStat
             state.updateTimer = null;
             return;
         }
+        if (modalityGateHidesOverlay(state)) {
+            hideOverlay(state);
+            hidePreviewElements(state);
+            state.updateTimer = null;
+            return;
+        }
         showOverlay(target, state, true);
         updatePreviewVisualsThrottled(target, state);
 
@@ -166,6 +179,26 @@ export function scheduleOverlayUpdate(target: HTMLElement, state: SpatialNavStat
 
         state.updateTimer = null;
     });
+}
+
+/**
+ * Repaint the currently retained web-content focus after trusted hardware
+ * input intentionally fails to move it (containment, silent boundary, or a
+ * scroll boundary). Actual focus exits remain protected because they set
+ * `overlaySuppressed` synchronously before returning to the caller; this
+ * helper never overrides that suppression.
+ */
+export function scheduleRetainedFocusOverlayUpdate(state: SpatialNavState): void {
+    if (state.overlaySuppressed) return;
+    const retained = getActiveElement() as HTMLElement | null;
+    if (
+        retained &&
+        retained !== document.body &&
+        retained !== document.documentElement &&
+        state.focusableElements.indexOf(retained) !== -1
+    ) {
+        scheduleOverlayUpdate(retained, state);
+    }
 }
 
 /**

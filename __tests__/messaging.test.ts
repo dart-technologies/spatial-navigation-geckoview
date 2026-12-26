@@ -465,6 +465,10 @@ describe('GeckoViewMessagingAdapter', () => {
                 port.onMessage.fire({ type: 'refresh' });
                 assert.equal(received.length, 1);
                 assert.equal(received[0]!.type, 'refresh');
+
+                port.onMessage.fire({ type: 'engage' });
+                assert.equal(received.length, 2);
+                assert.equal(received[1]!.type, 'engage');
             }
         );
     });

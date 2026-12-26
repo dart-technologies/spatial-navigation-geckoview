@@ -700,6 +700,7 @@ export function createTestState(
         detectedFramework: false,
         handlerId: 1,
         lastReportedModality: 'touch',
+        pendingNativeClick: null,
         ...overrides,
     } as unknown as SpatialNavState;
 

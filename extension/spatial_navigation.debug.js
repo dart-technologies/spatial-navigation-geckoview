@@ -1250,6 +1250,7 @@ var SpatialNavigation = (function (exports) {
         // Default modality at boot: touch. The pointer watcher in `main.ts` and
         // the keydown handler in `handlers.ts` flip this on real input.
         state.lastReportedModality = state.lastReportedModality || 'touch';
+        state.pendingNativeClick = state.pendingNativeClick ?? null;
         return state;
     }
 
@@ -7501,6 +7502,9 @@ body *:focus, body *:focus-visible {
                 expensivePreviewAt.set(state, now);
         }
     }
+    function modalityGateHidesOverlay(state) {
+        return (state.config?.visibilityMode === 'hardware-nav-only' && state.lastReportedModality !== 'hardware-nav');
+    }
     /**
      * Schedule an overlay update with requestAnimationFrame.
      * Respects overlay suppression state for focus-exit scenarios.
@@ -7517,8 +7521,10 @@ body *:focus, body *:focus-visible {
         // handlers.ts) or a touch drag-scroll otherwise repaints them — the
         // exact leak users saw on Trusted-Types pages where the wrapper's CSS
         // gate injection is CSP-blocked. Enforced here, in the extension's own
-        // compartment, so no host round-trip can break it.
-        const modalityHidden = state.config?.visibilityMode === 'hardware-nav-only' && state.lastReportedModality !== 'hardware-nav';
+        // compartment, so no host round-trip can break it. The same verdict is
+        // re-evaluated inside the deferred callback below: a trusted pointer can
+        // arrive between scheduling and paint.
+        const modalityHidden = modalityGateHidesOverlay(state);
         if (modalityHidden || state.overlaySuppressed) {
             if (modalityHidden) {
                 hideOverlay(state);
@@ -7562,6 +7568,12 @@ body *:focus, body *:focus-visible {
                 state.updateTimer = null;
                 return;
             }
+            if (modalityGateHidesOverlay(state)) {
+                hideOverlay(state);
+                hidePreviewElements(state);
+                state.updateTimer = null;
+                return;
+            }
             showOverlay(target, state, true);
             updatePreviewVisualsThrottled(target, state);
             // Update instrumentation for tests
@@ -7578,6 +7590,24 @@ body *:focus, body *:focus-visible {
             }
             state.updateTimer = null;
         });
+    }
+    /**
+     * Repaint the currently retained web-content focus after trusted hardware
+     * input intentionally fails to move it (containment, silent boundary, or a
+     * scroll boundary). Actual focus exits remain protected because they set
+     * `overlaySuppressed` synchronously before returning to the caller; this
+     * helper never overrides that suppression.
+     */
+    function scheduleRetainedFocusOverlayUpdate(state) {
+        if (state.overlaySuppressed)
+            return;
+        const retained = getActiveElement();
+        if (retained &&
+            retained !== document.body &&
+            retained !== document.documentElement &&
+            state.focusableElements.indexOf(retained) !== -1) {
+            scheduleOverlayUpdate(retained, state);
+        }
     }
     /**
      * Store the current focus position as a hint for recovery.
@@ -10406,6 +10436,14 @@ body *:focus, body *:focus-visible {
             debugLog(log$6, `stale handler blocked: my=${myHandlerId} current=${currentDomHandlerId}`);
             return;
         }
+        // Trusted Tab/Shift+Tab is sequential keyboard navigation even though the
+        // extension deliberately never consumes it. Mark hardware modality before
+        // the browser moves focus so the focus listener can supply the replacement
+        // ring; `ensureStyles` has suppressed the platform outline. This is a
+        // modality stamp only — no default action is interfered with.
+        if (event.key === 'Tab') {
+            setHardwareNavModality(state);
+        }
         // 2. Atomic event lock — see file header.
         const timeStamp = Number.isFinite(event.timeStamp) ? event.timeStamp : 0;
         const eventLockKey = `${event.type || 'keydown'}:${event.key || ''}:${timeStamp.toFixed(3)}`;
@@ -10656,6 +10694,11 @@ body *:focus, body *:focus-visible {
             if (!retryMoved) {
                 debugLog(log$6, `boundary reached: ${direction.name}`);
                 state.lastBoundary = direction.name;
+                // A contained boundary intentionally retains focus. If that focus
+                // was established by touch, no ring exists yet; entering hardware
+                // modality must reveal it even though no focus event fires. True
+                // focus exits stay suppressed by `notifyOnBoundary` above.
+                scheduleRetainedFocusOverlayUpdate(state);
                 event.preventDefault();
                 event.stopPropagation();
             }
@@ -11238,6 +11281,17 @@ body *:focus, body *:focus-visible {
                 if (typeof sendMessage !== 'function') {
                     throw new Error('runtime.sendMessage unavailable');
                 }
+                const pendingNativeClick = {
+                    x,
+                    y,
+                    requestedAt: intrinsicNow(),
+                };
+                state.pendingNativeClick = pendingNativeClick;
+                const clearPendingNativeClick = () => {
+                    if (state.pendingNativeClick === pendingNativeClick) {
+                        state.pendingNativeClick = null;
+                    }
+                };
                 if (g.browser?.runtime === runtimeApi) {
                     // Firefox: Promise API
                     const result = sendMessage(message);
@@ -11247,6 +11301,7 @@ body *:focus, body *:focus-visible {
                             debugLog(log$6, 'background relay success (promise)', response);
                         })
                             .catch((error) => {
+                            clearPendingNativeClick();
                             log$6.error('background relay failed (promise)', error);
                         });
                     }
@@ -11256,6 +11311,7 @@ body *:focus, body *:focus-visible {
                     sendMessage(message, (response) => {
                         const error = runtimeApi.lastError;
                         if (error) {
+                            clearPendingNativeClick();
                             log$6.error('background relay failed (lastError)', error);
                         }
                         else {
@@ -11265,6 +11321,7 @@ body *:focus, body *:focus-visible {
                 }
             }
             catch (e) {
+                state.pendingNativeClick = null;
                 log$6.warn('native injection unavailable, falling back to JS .click()', e);
                 try {
                     if (typeof clickTarget.click === 'function') {
@@ -11888,7 +11945,12 @@ body *:focus, body *:focus-visible {
      * Backed by a frozen runtime array so inbound messages can be validated at the
      * port boundary rather than trusting every object with a string `type`.
      */
-    const INBOUND_MESSAGE_TYPES = Object.freeze(['configUpdate', 'navigate', 'refresh']);
+    const INBOUND_MESSAGE_TYPES = Object.freeze([
+        'configUpdate',
+        'navigate',
+        'engage',
+        'refresh',
+    ]);
 
     /**
      * Abstract Messaging Adapter Interface
@@ -12276,6 +12338,7 @@ body *:focus, body *:focus-visible {
                 return isRecord(value.config);
             case 'navigate':
                 return typeof value.direction === 'string' && DIRECTIONS.has(value.direction);
+            case 'engage':
             case 'refresh':
                 return true;
             default:
@@ -12729,6 +12792,74 @@ body *:focus, body *:focus-visible {
             }
         };
     }
+    const NATIVE_CLICK_MODALITY_WINDOW_MS = 1000;
+    const NATIVE_CLICK_ECHO_WINDOW_MS = 150;
+    const NATIVE_CLICK_MODALITY_TOLERANCE_CSS_PX = 4;
+    function eventClientPoint(event) {
+        const mouse = event;
+        if (typeof mouse.clientX === 'number' &&
+            Number.isFinite(mouse.clientX) &&
+            typeof mouse.clientY === 'number' &&
+            Number.isFinite(mouse.clientY)) {
+            return { x: mouse.clientX, y: mouse.clientY };
+        }
+        const touchEvent = event;
+        const touch = touchEvent.touches?.[0];
+        if (touch &&
+            typeof touch.clientX === 'number' &&
+            Number.isFinite(touch.clientX) &&
+            typeof touch.clientY === 'number' &&
+            Number.isFinite(touch.clientY)) {
+            return { x: touch.clientX, y: touch.clientY };
+        }
+        return null;
+    }
+    /**
+     * Correlate a trusted pointer/touch event against the pending native
+     * activation tap. The match is deliberately narrow (time + coordinate) and
+     * cosmetic in impact: page script cannot create trusted input, while a real
+     * user touch that wins the same narrow race simply keeps hardware modality
+     * until the next trusted pointer event. The first match opens a short echo
+     * window covering the tap's pointerdown/touchstart sibling pair; after the
+     * echo closes the record is consumed.
+     */
+    function consumePendingNativeClick(event, state) {
+        const pending = state.pendingNativeClick;
+        if (!pending)
+            return false;
+        const now = intrinsicNow();
+        if (now === null ||
+            pending.requestedAt === null ||
+            now < pending.requestedAt ||
+            now - pending.requestedAt > NATIVE_CLICK_MODALITY_WINDOW_MS) {
+            if (now !== null &&
+                pending.requestedAt !== null &&
+                now - pending.requestedAt > NATIVE_CLICK_MODALITY_WINDOW_MS) {
+                state.pendingNativeClick = null;
+            }
+            return false;
+        }
+        const point = eventClientPoint(event);
+        if (!point)
+            return false;
+        if (Math.abs(point.x - pending.x) > NATIVE_CLICK_MODALITY_TOLERANCE_CSS_PX ||
+            Math.abs(point.y - pending.y) > NATIVE_CLICK_MODALITY_TOLERANCE_CSS_PX) {
+            return false;
+        }
+        if (pending.matchedAt == null) {
+            // First correlated event of the tap sequence — open the short echo
+            // window that covers its pointerdown/touchstart sibling.
+            pending.matchedAt = now;
+            return true;
+        }
+        if (now - pending.matchedAt <= NATIVE_CLICK_ECHO_WINDOW_MS) {
+            return true;
+        }
+        // The tap sequence is over; a same-coordinate event this much later is a
+        // new, genuine touch. Consume the record so it cannot exempt anything else.
+        state.pendingNativeClick = null;
+        return false;
+    }
     const watchedDocuments = new WeakSet();
     /**
      * Install the `pointerdown` / `touchstart` watcher on `document`.
@@ -12762,6 +12893,10 @@ body *:focus, body *:focus-visible {
                 return;
             if (!isCurrentInstall(state.handlerId))
                 return;
+            if (consumePendingNativeClick(e, state)) {
+                debugLog(log$1, 'native activation tap correlated; preserving hardware-nav modality');
+                return;
+            }
             // ALWAYS hide on a trusted pointer — even when modality is already
             // 'touch'. A touch-only session otherwise never ran the hide at all,
             // so a ring painted by any other path stayed up. Only the modality
@@ -12849,6 +12984,39 @@ body *:focus, body *:focus-visible {
         });
         return adapter;
     }
+    /** Schedule the overlay on the active element when it is scan-eligible. */
+    function repaintActiveFocusable(state) {
+        const active = getActiveElement();
+        if (active &&
+            active !== document.body &&
+            active !== document.documentElement &&
+            active instanceof HTMLElement &&
+            Array.isArray(state.focusableElements) &&
+            state.focusableElements.indexOf(active) !== -1) {
+            scheduleOverlayUpdate(active, state);
+            return true;
+        }
+        return false;
+    }
+    /**
+     * Shared engagement mechanics for the legacy DOM bridge and the authenticated
+     * native `engage` command. This function deliberately does NOT stamp modality:
+     * only trusted key input or a validated native-port command may do that. All
+     * painting still passes through `scheduleOverlayUpdate`, so the modality gate
+     * remains authoritative even when page script dispatches the compatibility
+     * bridge itself.
+     */
+    function engageOverlayFocus(state) {
+        if (repaintActiveFocusable(state))
+            return;
+        if (focusInitialElement(true, state)) {
+            // Focus events normally perform this scheduling, but doing it here as
+            // well makes the command deterministic in engines/embedding harnesses
+            // where programmatic focus notification ordering differs. Duplicate
+            // scheduling coalesces through the single rAF timer.
+            repaintActiveFocusable(state);
+        }
+    }
     /**
      * Apply a native runtime config patch and make it effective immediately.
      *
@@ -12858,6 +13026,7 @@ body *:focus, body *:focus-visible {
     function applyNativeConfigUpdate(config, state) {
         if (!config || typeof config !== 'object' || Array.isArray(config))
             return null;
+        const priorVisibilityMode = state.config.visibilityMode;
         // Validate host input, then merge it into extension-owned state. Never
         // round-trip through page-controlled window config slots after init.
         const validated = applyNativeRuntimeConfigPatch(config);
@@ -12888,6 +13057,16 @@ body *:focus, body *:focus-visible {
         refreshFocusables(state);
         state.dirty = true;
         state.precomputedTargets = null;
+        if (state.config.visibilityMode !== priorVisibilityMode) {
+            // Visibility-mode changes are runtime focus-policy changes, not just
+            // stylesheet swaps. Under the default gate a touch focus may never have
+            // painted; opting into `always` must reveal it, and opting back into
+            // hardware-only must re-apply the gate. Hide first so a stale visible
+            // class cannot survive a mode transition with no eligible focus.
+            hideOverlay(state);
+            hidePreviewElements(state);
+            scheduleRetainedFocusOverlayUpdate(state);
+        }
         return validated;
     }
     /**
@@ -12919,8 +13098,29 @@ body *:focus, body *:focus-visible {
                     // Native port navigation is host hardware input even when the
                     // host does not dispatch key events through the page.
                     setHardwareNavModality(state);
-                    moveInDirection(directionByName[dir], null, state);
+                    const moved = moveInDirection(directionByName[dir], null, state);
+                    if (!moved) {
+                        // Contained/silent boundaries retain web focus. Reveal that
+                        // focus now that authenticated hardware input arrived; real
+                        // exits remain protected by the suppression flag.
+                        scheduleRetainedFocusOverlayUpdate(state);
+                    }
                 }
+                break;
+            }
+            case 'engage': {
+                // Authenticated first-press engagement. Unlike the compatibility
+                // DOM bridge, this command is delivered only through the validated
+                // native port, so it may attest hardware modality before focus is
+                // engaged and painted.
+                setHardwareNavModality(state);
+                if (state.overlaySuppressed) {
+                    clearOverlaySuppression(state);
+                }
+                if (!Array.isArray(state.focusableElements) || state.focusableElements.length === 0) {
+                    refreshFocusables(state);
+                }
+                engageOverlayFocus(state);
                 break;
             }
             case 'refresh':
@@ -13273,6 +13473,10 @@ body *:focus, body *:focus-visible {
                     now - lastClearSuppressBridgeAt < HOST_BRIDGE_MIN_INTERVAL_MS))
                 return;
             lastClearSuppressBridgeAt = now;
+            // This bridge is page-dispatchable, so it is not input attestation and
+            // is never consulted for activation/navigation trust or modality state.
+            // It only clears suppression and requests an ordinary repaint; the
+            // scheduler's modality gate decides whether that repaint may appear.
             if (state.overlaySuppressed) {
                 // log.warn (preserved in prod) — the load-bearing transition
                 // when the user returns to the WebView after a `window.blur`
@@ -13280,38 +13484,8 @@ body *:focus, body *:focus-visible {
                 log.warn('spatnav-clear-suppress: clearing stale overlaySuppressed');
                 clearOverlaySuppression(state);
             }
-            // Re-paint the overlay AND directional chevrons on the current
-            // focused focusable, if any. Without this, the `wasTouch=false`
-            // path of `notifyHardwareNavActivity` (e.g., user returns to
-            // WebView while modality was already hardwareNav) writes
-            // `data-ring=visible` on the host but the inner
-            // `#spatnav-focus-overlay` stays at `opacity: 0` (no `.visible`
-            // class) — host visible, ring invisible. Also: chevron previews
-            // are rendered via `updatePreviewVisuals` from the focus
-            // capture-listener`s scheduleOverlayUpdate path, which is gated
-            // on `state.overlaySuppressed` and silently early-returns when
-            // suppress was true at the time of the focus event. After we
-            // clear suppress here, we must explicitly call
-            // `updatePreviewVisuals` ourselves — otherwise the ring renders
-            // but the up/down/left/right chevrons stay invisible (matches
-            // the user-reported "DART logo focus ring doesn`t have any
-            // arrows" after UP-then-DOWN sequence).
             try {
-                const active = getActiveElement();
-                if (active &&
-                    active !== document.body &&
-                    active !== document.documentElement &&
-                    active instanceof HTMLElement) {
-                    const list = state.focusableElements;
-                    if (Array.isArray(list) && list.indexOf(active) !== -1) {
-                        showOverlay(active, state);
-                        // Routed through the shared expensive-preview throttle: the
-                        // first post-clear render always passes (no prior preview
-                        // timestamp), while a page alternating the two bridge events
-                        // can no longer sustain unthrottled 4-direction scoring.
-                        updatePreviewVisualsThrottled(active, state);
-                    }
-                }
+                repaintActiveFocusable(state);
             }
             catch (e) {
                 log.warn('spatnav-clear-suppress re-paint error', e);
@@ -13326,6 +13500,11 @@ body *:focus, body *:focus-visible {
                     now - lastEngageOverlayBridgeAt < HOST_BRIDGE_MIN_INTERVAL_MS))
                 return;
             lastEngageOverlayBridgeAt = now;
+            // Page-dispatchable compatibility bridge: never modality attestation.
+            // Hosts that swallow the first hardware press must migrate to the
+            // authenticated native-port `engage` command; here we only perform the
+            // focus mechanics and let the scheduler's modality gate decide whether
+            // anything may paint.
             try {
                 if (state.overlaySuppressed) {
                     // log.warn (preserved in prod) — load-bearing recovery from
@@ -13333,7 +13512,6 @@ body *:focus, body *:focus-visible {
                     log.warn('engage-overlay: clearing stale overlaySuppressed');
                     clearOverlaySuppression(state);
                 }
-                const active = getActiveElement();
                 const focusables = state.focusableElements;
                 if (!Array.isArray(focusables) || focusables.length === 0) {
                     // Empty-result rescan amplification guard: on a page that
@@ -13353,27 +13531,7 @@ body *:focus, body *:focus-visible {
                     debugLog(log, 'engage-overlay: no focusables to engage');
                     return;
                 }
-                const activeIsFocusable = !!active &&
-                    active !== document.body &&
-                    active !== document.documentElement &&
-                    list.indexOf(active) !== -1;
-                if (activeIsFocusable) {
-                    infoLog(log, `engage-overlay: show on active ${describeElement(active)}`);
-                    showOverlay(active, state);
-                    // Mirror `spatnav-clear-suppress`: render the chevrons
-                    // for the current focusable. The `focusInitialElement`
-                    // path below relies on the focus event firing
-                    // `scheduleOverlayUpdate`, which calls
-                    // `updatePreviewVisuals` itself — but the direct
-                    // `showOverlay(active)` path above (activeIsFocusable)
-                    // does NOT, so the chevrons would be missing for
-                    // exactly the same reason as the clear-suppress race.
-                    updatePreviewVisualsThrottled(active, state);
-                }
-                else {
-                    infoLog(log, 'engage-overlay: focus first focusable');
-                    focusInitialElement(true, state);
-                }
+                engageOverlayFocus(state);
             }
             catch (e) {
                 log.warn('engage-overlay handler error', e);

@@ -198,6 +198,104 @@ describe('setupInputModalityWatcher', () => {
             assert.deepEqual(cap.calls, ['touch'], 'postback still fires after the synchronous hide');
         }
     );
+    test('trusted pointer/touchdown events from one native activation tap preserve hardware modality', () => {
+        let now = 1_000;
+        (globalThis as unknown as { __spatialTestNowHook?: () => number }).__spatialTestNowHook = () => now;
+        const state = createTestState([], { lastReportedModality: 'hardware-nav' });
+        state.pendingNativeClick = { x: 100, y: 100, requestedAt: 1_000 };
+        const cap = makeCapturingPostback();
+        setupInputModalityWatcher(state, cap.postback);
+        const TouchEventCtor = (window as unknown as { TouchEvent: typeof TouchEvent }).TouchEvent;
+
+        try {
+            document.dispatchEvent(
+                setIsTrusted(
+                    new PointerEvent('pointerdown', { bubbles: true, clientX: 100, clientY: 100 }),
+                    true
+                )
+            );
+            now += 5;
+            document.dispatchEvent(
+                setIsTrusted(
+                    new TouchEventCtor('touchstart', {
+                        bubbles: true,
+                        touches: [{ clientX: 100, clientY: 100 } as unknown as Touch],
+                    }),
+                    true
+                )
+            );
+
+            assert.deepEqual(
+                cap.calls,
+                [],
+                'neither half of the self-generated tap may post a touch transition'
+            );
+            assert.equal(
+                state.lastReportedModality,
+                'hardware-nav',
+                'the pointerdown + touchstart sequence belongs to the requested native activation tap'
+            );
+
+            now += 200;
+            document.dispatchEvent(
+                setIsTrusted(
+                    new PointerEvent('pointerdown', { bubbles: true, clientX: 100, clientY: 100 }),
+                    true
+                )
+            );
+            assert.deepEqual(
+                cap.calls,
+                ['touch'],
+                'a later same-coordinate touch is outside the tap sequence'
+            );
+            assert.equal(state.lastReportedModality, 'touch');
+        } finally {
+            delete (globalThis as unknown as { __spatialTestNowHook?: unknown }).__spatialTestNowHook;
+        }
+    });
+
+    test('native-click correlation is coordinate-bound and time-bound', () => {
+        let now = 1_000;
+        (globalThis as unknown as { __spatialTestNowHook?: () => number }).__spatialTestNowHook = () => now;
+        const state = createTestState([], { lastReportedModality: 'hardware-nav' });
+        const cap = makeCapturingPostback();
+        setupInputModalityWatcher(state, cap.postback);
+
+        try {
+            state.pendingNativeClick = { x: 100, y: 100, requestedAt: 1_000 };
+            document.dispatchEvent(
+                setIsTrusted(
+                    new PointerEvent('pointerdown', { bubbles: true, clientX: 140, clientY: 100 }),
+                    true
+                )
+            );
+            assert.deepEqual(
+                cap.calls,
+                ['touch'],
+                'a trusted pointer away from the requested tap remains user touch'
+            );
+            assert.equal(state.lastReportedModality, 'touch');
+
+            state.lastReportedModality = 'hardware-nav';
+            cap.calls.length = 0;
+            state.pendingNativeClick = { x: 100, y: 100, requestedAt: 1_000 };
+            now += 1_001;
+            document.dispatchEvent(
+                setIsTrusted(
+                    new PointerEvent('pointerdown', { bubbles: true, clientX: 100, clientY: 100 }),
+                    true
+                )
+            );
+            assert.deepEqual(
+                cap.calls,
+                ['touch'],
+                'an expired native-click record cannot exempt a real touch'
+            );
+            assert.equal(state.lastReportedModality, 'touch');
+        } finally {
+            delete (globalThis as unknown as { __spatialTestNowHook?: unknown }).__spatialTestNowHook;
+        }
+    });
 });
 
 describe('buildDefaultModalityPostback', () => {
