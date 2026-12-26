@@ -32,7 +32,7 @@ const BUDGETS = {
     'background.js': 7_000, // Tiny background relay; 5K→6K post-3.2.0 for runtime outbound schema validation; 6K→7K post-3.3.0 review-fix round (inbound control plane — probe-locked connectNative control port + per-frame pipe rebroadcast, mirroring the proven sibling-host guard pattern — +543 bytes minified, single-instance verified)
     'core.js': 60_000,
     'core.esm.js': 60_000,
-    'messaging.js': 13_500, // 12K→12.5K post-3.3.0 review-fix round (content-script inbound relay pipe — runtime.connect consumer + bounded reconnect integration — +198 bytes minified); 12.5K→13.5K PR #82 round 3.5 (probationary stability dwell generalized over pipe AND native port after the second-pass review found the same synchronous-open-is-not-proof defect on the connectNative path — dwell logic single-instance parameterized in the one adapter, adversarial-review-mandated)
+    'messaging.js': 13_750, // 12K→12.5K post-3.3.0 review-fix round (content-script inbound relay pipe — runtime.connect consumer + bounded reconnect integration — +198 bytes minified); 12.5K→13.5K PR #82 round 3.5 (probationary stability dwell generalized over pipe AND native port after the second-pass review found the same synchronous-open-is-not-proof defect on the connectNative path — dwell logic single-instance parameterized in the one adapter, adversarial-review-mandated); 13.5K→13.75K PR #83 hardening (typed-rejection observer control-char scrub + truncation + structural try/catch — adversarial-review-round items, same observer single-instance)
     'messaging.esm.js': 13_500, // same inbound-pipe implementation as messaging.js (single instance, format parity); round-3.5 generalized-dwell parity per messaging.js
 };
 
