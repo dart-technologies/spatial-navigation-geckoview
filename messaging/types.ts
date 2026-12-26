@@ -38,6 +38,14 @@ export const INBOUND_MESSAGE_TYPES = Object.freeze([
 export type InboundMessageType = (typeof INBOUND_MESSAGE_TYPES)[number];
 
 /**
+ * Name of the `runtime.connect` pipe each content script opens to the
+ * background relay for native-initiated inbound commands. The background
+ * only accepts pipes under this exact name; versioning the name keeps a
+ * future protocol evolution from cross-talking with an older background.
+ */
+export const INBOUND_PIPE_NAME = 'spatial-nav-inbound-v1';
+
+/**
  * Base message structure for outbound messages.
  */
 export interface OutboundMessage {

@@ -16,8 +16,9 @@
 
 import { createLogger, debugLog } from './utils/logger';
 import { createNativeSender } from './messaging/native-host';
-import { sanitizeOutboundMessage } from './messaging/schema';
-import type { BrowserRuntime } from './globals';
+import { isValidInboundMessage, sanitizeOutboundMessage } from './messaging/schema';
+import { INBOUND_PIPE_NAME } from './messaging/types';
+import type { BrowserPort, BrowserRuntime } from './globals';
 
 const log = createLogger('Background');
 
@@ -63,6 +64,114 @@ try {
     if (!runtime?.onMessage?.addListener) {
         log.warn('browser.runtime.onMessage unavailable — background relay inert');
     } else {
+        // ------------------------------------------------------------------
+        // Inbound control plane (native → content scripts).
+        //
+        // Mirrors the proven no_video_guard architecture in the sibling host:
+        // the background opens ONE connectNative control port to the probe-
+        // locked host — the only connectNative target whose delegate is known
+        // to answer — and rebroadcasts validated inbound commands to the
+        // per-frame `runtime.connect` pipes each content script opens. Without
+        // this relay the adapter's inbound commands (navigate/engage/…) can
+        // never arrive in the default configuration: outbound rides the relay
+        // exactly because the content script's direct transport only reaches
+        // session-level delegates, so probe-and-lock never runs in the content
+        // script and its connectNative never learns a host id.
+        //
+        // KNOWN LIMITATION (cross-view broadcast): the runtime-global control
+        // port carries no session identity, so commands reach every top-frame
+        // content script of every webview in this runtime. Single-webview
+        // hosts — the deployment reality for the TV/AAOS receivers this
+        // extension targets — are unaffected; per-session command addressing
+        // is tracked as host-side migration work in the consuming repos.
+        // ------------------------------------------------------------------
+        const framePipes = new Set<BrowserPort>();
+        let controlPort: BrowserPort | null = null;
+        let controlReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+        // Backoff mirrors the guard: reset only by a DELIVERED native message,
+        // so a connect that immediately drops never flattens the curve.
+        let controlRetryMs = 500;
+        const CONTROL_RETRY_MAX_MS = 10_000;
+
+        const broadcastToFrames = (message: unknown): void => {
+            for (const pipe of [...framePipes]) {
+                try {
+                    pipe.postMessage(message);
+                } catch {
+                    // A dead pipe is forgotten rather than retried — the frame
+                    // re-opens its pipe through its own reconnect cycle.
+                    framePipes.delete(pipe);
+                }
+            }
+        };
+
+        const scheduleControlReconnect = (): void => {
+            if (controlReconnectTimer) return;
+            const delay = controlRetryMs;
+            controlRetryMs = Math.min(controlRetryMs * 2, CONTROL_RETRY_MAX_MS);
+            controlReconnectTimer = setTimeout(() => {
+                controlReconnectTimer = null;
+                ensureControlPort();
+            }, delay);
+        };
+
+        function ensureControlPort(): void {
+            if (controlPort) return;
+            // Hoisted function declarations get no use-site narrowing, so
+            // re-establish definedness locally.
+            const rt = runtime;
+            if (!rt || typeof rt.connectNative !== 'function') return;
+            // Only ever connect to the probe-locked host: it is the one id
+            // whose delegate is proven to answer, and Gecko QUEUES a connect
+            // to an unregistered id indefinitely — probing blindly would pin
+            // the control plane to a dead candidate forever.
+            const appId = sendToNative.getLockedAppId();
+            if (!appId) return;
+            let port: BrowserPort;
+            try {
+                port = rt.connectNative(appId);
+            } catch (e) {
+                debugLog(log, 'control port connectNative threw', e);
+                scheduleControlReconnect();
+                return;
+            }
+            if (!port || typeof port.postMessage !== 'function' || !port.onMessage?.addListener) {
+                scheduleControlReconnect();
+                return;
+            }
+            controlPort = port;
+            port.onMessage.addListener((inbound: unknown) => {
+                // Stability proof — only a delivered native message resets backoff.
+                controlRetryMs = 500;
+                if (!isValidInboundMessage(inbound)) {
+                    log.warn('dropping malformed or unknown inbound native message');
+                    return;
+                }
+                debugLog(log, `inbound native command: ${inbound.type}`);
+                broadcastToFrames(inbound);
+            });
+            port.onDisconnect.addListener(() => {
+                if (controlPort === port) controlPort = null;
+                scheduleControlReconnect();
+            });
+            debugLog(log, 'inbound control port open', appId);
+        }
+
+        runtime.onConnect?.addListener((port: BrowserPort) => {
+            // Only this extension's own content-script pipes, and only the
+            // versioned inbound channel — anything else sharing the runtime
+            // never enters the broadcast set.
+            if (port?.name !== INBOUND_PIPE_NAME) return;
+            if (isForeignSender(runtime, port.sender)) {
+                log.warn('dropping inbound pipe from foreign sender');
+                return;
+            }
+            framePipes.add(port);
+            port.onDisconnect.addListener(() => {
+                framePipes.delete(port);
+            });
+        });
+
         runtime.onMessage.addListener((message: unknown, sender: unknown, sendResponse: SendResponse) => {
             const type = (message as { type?: unknown } | null)?.type;
             debugLog(log, `received message: ${typeof type === 'string' ? type : '<no-type>'}`);
@@ -95,6 +204,9 @@ try {
                 sendToNative(sendNative, validation.message)
                     .then((response: unknown) => {
                         debugLog(log, `native response for ${type}`);
+                        // The lock is proven by this resolution: open (or
+                        // re-open after a drop) the inbound control port.
+                        ensureControlPort();
                         sendResponse({ success: true, nativeUser: response });
                     })
                     .catch((error: unknown) => {

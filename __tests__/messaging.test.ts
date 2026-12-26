@@ -67,6 +67,7 @@ function makePort(name = 'flutter_geckoview'): MockPort {
 
 interface MockBrowserRuntime {
     connectNative?: (appId: string) => MockPort;
+    connect?: (options: { name: string }) => MockPort;
     sendNativeMessage?: (appId: string, message: unknown) => Promise<unknown>;
     sendMessage?: (msg: unknown, callback?: (response: unknown) => void) => Promise<unknown> | undefined;
     onMessage?: { addListener: (cb: unknown) => void };
@@ -469,6 +470,131 @@ describe('GeckoViewMessagingAdapter', () => {
                 port.onMessage.fire({ type: 'engage' });
                 assert.equal(received.length, 2);
                 assert.equal(received[1]!.type, 'engage');
+            }
+        );
+    });
+
+    test('production initialization opens the inbound relay pipe with both runtime APIs present and receives engage through it', async () => {
+        // Review regression: in the default relay-first configuration the
+        // content script never probes the session transport, so its own
+        // connectNative never learns a host id — without the background-relay
+        // pipe the authenticated `engage` command could never arrive at all.
+        // Both runtime APIs are present here exactly as in production.
+        const pipe = makePort('spatial-nav-inbound-v1');
+        const connectNames: string[] = [];
+        let connectNativeAttempts = 0;
+        await withMockBrowser(
+            {
+                // The documented-host black hole: the session transport exists
+                // but no session delegate ever settles a direct send.
+                sendNativeMessage: async () => new Promise(() => {}),
+                sendMessage: async () => ({ success: true }),
+                connectNative: () => {
+                    connectNativeAttempts++;
+                    return port;
+                },
+                connect: ({ name }) => {
+                    connectNames.push(name);
+                    return pipe;
+                },
+            },
+            async () => {
+                const a = new GeckoViewMessagingAdapter();
+                await a.connect();
+
+                assert.deepEqual(
+                    connectNames,
+                    ['spatial-nav-inbound-v1'],
+                    'connect() must open the versioned inbound pipe to the background relay'
+                );
+                assert.equal(
+                    connectNativeAttempts,
+                    0,
+                    'no probe-lock exists in the relay-first path, so no direct port may be attempted'
+                );
+
+                const received: InboundMessage[] = [];
+                a.onMessage((m) => received.push(m));
+                pipe.onMessage.fire({ type: 'engage' });
+                assert.equal(received.length, 1, 'engage must arrive through the relay pipe');
+                assert.equal(received[0]!.type, 'engage');
+
+                pipe.onMessage.fire({ type: 'navigate', direction: 'down' });
+                assert.equal(received.length, 2);
+                a.disconnect();
+            }
+        );
+    });
+
+    test('malformed inbound messages on the relay pipe are dropped at the same boundary', async () => {
+        const pipe = makePort('spatial-nav-inbound-v1');
+        await withMockBrowser(
+            {
+                sendMessage: async () => ({ success: true }),
+                connect: () => pipe,
+            },
+            async () => {
+                const a = new GeckoViewMessagingAdapter();
+                await a.connect();
+                const received: InboundMessage[] = [];
+                a.onMessage((m) => received.push(m));
+
+                pipe.onMessage.fire(null);
+                pipe.onMessage.fire({ type: 'engage', extra: 'ignored-is-fine' });
+                pipe.onMessage.fire({ type: 'spatialNavInit' });
+                pipe.onMessage.fire({ type: 'navigate', direction: 'sideways' });
+                assert.equal(received.length, 1, 'only the schema-valid engage may pass');
+                assert.equal(received[0]!.type, 'engage');
+                a.disconnect();
+            }
+        );
+    });
+
+    test('disconnect tears down the inbound relay pipe', async () => {
+        const pipe = makePort('spatial-nav-inbound-v1');
+        let disconnected = 0;
+        pipe.disconnect = () => {
+            disconnected++;
+        };
+        await withMockBrowser(
+            {
+                sendMessage: async () => ({ success: true }),
+                connect: () => pipe,
+            },
+            async () => {
+                const a = new GeckoViewMessagingAdapter();
+                await a.connect();
+                a.disconnect();
+                assert.equal(disconnected, 1, 'the pipe must not keep delivering after teardown');
+            }
+        );
+    });
+
+    test('a dropped inbound pipe schedules reconnection instead of leaving inbound dead', async () => {
+        const pipe = makePort('spatial-nav-inbound-v1');
+        await withMockBrowser(
+            {
+                sendMessage: async () => ({ success: true }),
+                connect: () => pipe,
+            },
+            async () => {
+                const a = new GeckoViewMessagingAdapter();
+                await a.connect();
+                assert.equal((a as unknown as { reconnectAttempts: number }).reconnectAttempts, 0);
+
+                pipe.onDisconnect.fire();
+
+                assert.equal(
+                    (a as unknown as { inboundPipe: unknown }).inboundPipe,
+                    null,
+                    'the dead pipe reference must be dropped'
+                );
+                assert.equal(
+                    (a as unknown as { reconnectAttempts: number }).reconnectAttempts,
+                    1,
+                    'a pipe drop with no outbound traffic must still enter the bounded reconnect backoff'
+                );
+                a.disconnect();
             }
         );
     });

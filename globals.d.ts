@@ -93,7 +93,9 @@ declare global {
  */
 export interface BrowserPort {
     name?: string;
+    sender?: { id?: string };
     postMessage: (message: unknown) => void;
+    disconnect?: () => void;
     onMessage: { addListener: (callback: (message: unknown) => void) => void };
     onDisconnect: { addListener: (callback: () => void) => void };
 }
@@ -112,6 +114,9 @@ export interface BrowserRuntime {
                 sendResponse: (response: unknown) => void
             ) => boolean | void
         ) => void;
+    };
+    onConnect?: {
+        addListener: (callback: (port: BrowserPort) => void) => void;
     };
 }
 

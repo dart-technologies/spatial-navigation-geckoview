@@ -20,6 +20,75 @@ const nativeBehavior: {
     impl?: (appId: string, msg: unknown) => Promise<unknown> | unknown;
 } = {};
 
+// Control-plane test surface: connectNative is absent until a test opts in,
+// mirroring hosts/runtimes where the API does not exist at all.
+interface MockControlPort {
+    sent: unknown[];
+    onMessage: { addListener: (cb: (m: unknown) => void) => void; fire: (m: unknown) => void };
+    onDisconnect: { addListener: (cb: () => void) => void; fire: () => void };
+    postMessage: (m: unknown) => void;
+}
+
+function makeControlPort(): MockControlPort {
+    const messageHandlers: ((m: unknown) => void)[] = [];
+    const disconnectHandlers: (() => void)[] = [];
+    return {
+        sent: [],
+        onMessage: {
+            addListener: (cb) => {
+                messageHandlers.push(cb);
+            },
+            fire: (m) => {
+                for (const h of [...messageHandlers]) h(m);
+            },
+        },
+        onDisconnect: {
+            addListener: (cb) => {
+                disconnectHandlers.push(cb);
+            },
+            fire: () => {
+                for (const h of [...disconnectHandlers]) h();
+            },
+        },
+        postMessage(m: unknown) {
+            this.sent.push(m);
+        },
+    };
+}
+
+const controlBehavior: {
+    available: boolean;
+    connectCalls: string[];
+    port: MockControlPort | null;
+} = { available: false, connectCalls: [], port: null };
+
+interface MockPipe {
+    name?: string;
+    sender?: { id?: string };
+    sent: unknown[];
+    postMessage: (m: unknown) => void;
+    onDisconnect: { addListener: (cb: () => void) => void };
+}
+
+function makePipe(name: string, senderId: string | undefined): MockPipe {
+    const disconnectHandlers: (() => void)[] = [];
+    return {
+        name,
+        sender: senderId === undefined ? undefined : { id: senderId },
+        sent: [],
+        postMessage(m: unknown) {
+            this.sent.push(m);
+        },
+        onDisconnect: {
+            addListener: (cb) => {
+                disconnectHandlers.push(cb);
+            },
+        },
+    };
+}
+
+const pipeConnectCapture: { listener: ((port: unknown) => void) | null } = { listener: null };
+
 function validInit() {
     return {
         type: 'spatialNavInit',
@@ -55,6 +124,21 @@ function buildBridge() {
                 addListener: (cb: RecordedListener) => {
                     recorded.listener = cb;
                 },
+            },
+            onConnect: {
+                addListener: (cb: (port: unknown) => void) => {
+                    pipeConnectCapture.listener = cb;
+                },
+            },
+            // Absent unless a test opts in — `typeof !== 'function'` must hold
+            // for the no-control-plane case, exactly like a runtime without the API.
+            get connectNative() {
+                if (!controlBehavior.available) return undefined;
+                return (appId: string) => {
+                    controlBehavior.connectCalls.push(appId);
+                    controlBehavior.port = makeControlPort();
+                    return controlBehavior.port;
+                };
             },
             sendNativeMessage: (appId: string, msg: unknown) => {
                 if (typeof nativeBehavior.impl === 'function') {
@@ -358,5 +442,75 @@ describe('background relay', () => {
             );
             assert.equal(nativeCalled, true, `native not contacted for type: ${type}`);
         }
+    });
+});
+
+describe('background inbound control plane', () => {
+    test('a successful relay bootstraps the connectNative control port to the probe-locked host', async () => {
+        controlBehavior.available = true;
+        nativeBehavior.impl = () => Promise.resolve('ok');
+        let resp: unknown;
+        recorded.listener!(validInit(), { id: 'self-ext' }, (r) => {
+            resp = r;
+        });
+        await new Promise((r) => setTimeout(r, 0));
+        assert.equal((resp as { success: boolean }).success, true);
+        assert.deepEqual(
+            controlBehavior.connectCalls,
+            ['flutter_geckoview'],
+            'the control port must target the probe-locked allowlisted host — never a blind candidate'
+        );
+        assert.ok(controlBehavior.port, 'control port object retained');
+    });
+
+    test('validated inbound native commands broadcast to same-extension frame pipes', async () => {
+        assert.ok(controlBehavior.port, 'control port open from the bootstrap test');
+        assert.equal(
+            typeof pipeConnectCapture.listener,
+            'function',
+            'onConnect listener registered at import'
+        );
+
+        const pipe = makePipe('spatial-nav-inbound-v1', 'self-ext');
+        pipeConnectCapture.listener!(pipe);
+
+        controlBehavior.port!.onMessage.fire({ type: 'engage' });
+        assert.deepEqual(pipe.sent, [{ type: 'engage' }], 'engage must reach the frame pipe');
+
+        controlBehavior.port!.onMessage.fire({ type: 'navigate', direction: 'down' });
+        assert.equal(pipe.sent.length, 2);
+    });
+
+    test('malformed or unknown inbound native messages are dropped before broadcast', async () => {
+        const pipe = makePipe('spatial-nav-inbound-v1', 'self-ext');
+        pipeConnectCapture.listener!(pipe);
+
+        controlBehavior.port!.onMessage.fire(null);
+        controlBehavior.port!.onMessage.fire({ noType: true });
+        controlBehavior.port!.onMessage.fire({ type: 'spatialNavInit' });
+        controlBehavior.port!.onMessage.fire({ type: 'navigate', direction: 'sideways' });
+        controlBehavior.port!.onMessage.fire({ type: 'not-a-real-inbound-type' });
+        assert.deepEqual(pipe.sent, [], 'nothing malformed may reach a frame pipe');
+
+        controlBehavior.port!.onMessage.fire({ type: 'refresh' });
+        assert.deepEqual(
+            pipe.sent,
+            [{ type: 'refresh' }],
+            'positive control: valid refresh still broadcasts'
+        );
+    });
+
+    test('foreign-sender and wrongly-named pipes never join the broadcast set', async () => {
+        const foreign = makePipe('spatial-nav-inbound-v1', 'other-extension');
+        const wrongName = makePipe('some-other-channel', 'self-ext');
+        const own = makePipe('spatial-nav-inbound-v1', 'self-ext');
+        pipeConnectCapture.listener!(foreign);
+        pipeConnectCapture.listener!(wrongName);
+        pipeConnectCapture.listener!(own);
+
+        controlBehavior.port!.onMessage.fire({ type: 'engage' });
+        assert.deepEqual(foreign.sent, [], 'foreign pipe must receive nothing');
+        assert.deepEqual(wrongName.sent, [], 'wrongly-named pipe must receive nothing');
+        assert.equal(own.sent.length, 1, 'same-extension inbound pipe receives the command');
     });
 });

@@ -20,6 +20,12 @@
  * Rejection of the first-choice transport falls through to the other for that
  * message rather than retrying the same broken transport forever.
  *
+ * Inbound (native-initiated) commands arrive on the `runtime.connect` pipe to
+ * the background relay: the probe-locked `connectNative` control port lives in
+ * the background because the relay path never runs probe-and-lock in the
+ * content script. The direct session-level port below remains for hosts that
+ * register a session delegate and opt into the direct transport.
+ *
  * Reconnect strategy:
  *   - Each disconnect/transport failure schedules a retry with exponential backoff
  *   - Backoff is capped at MAX_RECONNECT_DELAY_MS (30s) to prevent
@@ -36,6 +42,7 @@ import { BaseMessagingAdapter } from './adapter';
 import { createLogger, debugLog, warnThrottled } from '../utils/logger';
 import { createNativeSender } from './native-host';
 import { isValidInboundMessage, sanitizeOutboundMessage } from './schema';
+import { INBOUND_PIPE_NAME } from './types';
 import type { OutboundMessage, InboundMessage } from './types';
 
 const log = createLogger('Messaging');
@@ -51,6 +58,7 @@ interface BrowserRuntime {
     sendMessage?: (message: unknown) => Promise<unknown> | undefined;
     sendNativeMessage?: (appId: string, message: unknown) => Promise<unknown>;
     connectNative?: (appId: string) => BrowserPort;
+    connect?: (options: { name: string }) => BrowserPort;
 }
 
 declare const browser: { runtime?: BrowserRuntime } | undefined;
@@ -90,6 +98,7 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
     readonly name = 'GeckoView WebExtension';
 
     private port: BrowserPort | null = null;
+    private inboundPipe: BrowserPort | null = null;
     private messageQueue: OutboundMessage[] = [];
     private reconnectAttempts = 0;
     private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -135,6 +144,13 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
             // the bidirectional port now. Otherwise the first successful send
             // establishes the lock and opens the port from its `.then` handler.
             const portOpened = this.establishNativePort();
+            // Inbound control-plane pipe to the background relay. This is the
+            // channel native-initiated commands actually arrive on in the
+            // default (relay-first) configuration: the background owns the
+            // probe-locked connectNative control port and rebroadcasts
+            // validated commands here. The direct session port above remains
+            // for hosts that genuinely register a session-level delegate.
+            const pipeOpened = this.openInboundPipe();
             this.setState('connected');
             // Do not reset the retry counter merely because the local connect()
             // call completed. When no native host is registered the first queued
@@ -143,7 +159,14 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
             // successful native/relay response below proves connectivity.
             if (portOpened) this.reconnectAttempts = 0;
             this.flushQueue();
-            debugLog(log, this.port ? 'connected to native host port' : 'using one-shot native messaging');
+            debugLog(
+                log,
+                this.port
+                    ? 'connected to native host port'
+                    : pipeOpened
+                      ? 'inbound pipe open; using one-shot native messaging outbound'
+                      : 'using one-shot native messaging'
+            );
         } catch (error) {
             this.emitError(error as Error);
             throw error;
@@ -158,10 +181,17 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
         }
         const port = this.port;
         this.port = null;
+        const pipe = this.inboundPipe;
+        this.inboundPipe = null;
         try {
             port?.disconnect?.();
         } catch {
             // A broken port must not prevent local teardown.
+        }
+        try {
+            pipe?.disconnect?.();
+        } catch {
+            // Same for the inbound relay pipe.
         }
         this.messageQueue = [];
         this.reconnectAttempts = 0;
@@ -349,6 +379,58 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
             return true;
         } catch (error) {
             debugLog(log, 'connectNative unavailable for locked host', error);
+            return false;
+        }
+    }
+
+    /**
+     * Open the inbound relay pipe to the extension background. The background
+     * owns the probe-locked `connectNative` control port (the only delegate
+     * proven to answer) and rebroadcasts validated native-initiated commands
+     * onto these per-frame pipes; this is the channel `navigate`/`engage`/
+     * `configUpdate`/`refresh` actually arrive on in the default relay-first
+     * configuration. Returns false where `runtime.connect` is unavailable —
+     * outbound messaging is unaffected either way.
+     */
+    private openInboundPipe(): boolean {
+        if (this.inboundPipe) return true;
+        const runtime = getBrowser()?.runtime;
+        if (typeof runtime?.connect !== 'function') return false;
+
+        try {
+            const pipe = runtime.connect({ name: INBOUND_PIPE_NAME });
+            if (!pipe || typeof pipe.postMessage !== 'function' || !pipe.onMessage?.addListener) {
+                throw new Error('runtime.connect returned an invalid port');
+            }
+
+            pipe.onMessage.addListener((message) => {
+                if (!isValidInboundMessage(message)) {
+                    log.warn('dropping malformed or unknown inbound message');
+                    return;
+                }
+                this.handleMessage(message);
+            });
+
+            pipe.onDisconnect.addListener(() => {
+                // Identity compare: a stale fire from a retired pipe must not
+                // null a live replacement.
+                const wasPipe = this.inboundPipe === pipe;
+                if (wasPipe) this.inboundPipe = null;
+                if (wasPipe && !this.manuallyDisconnected) {
+                    // The background restarted (non-persistent) or the pipe
+                    // broke. Ride the same bounded backoff as the outbound
+                    // reconnect path rather than leaving inbound dead until
+                    // the next outbound failure happens to trigger it.
+                    debugLog(log, 'inbound pipe disconnected');
+                    this.scheduleReconnect();
+                }
+            });
+
+            this.inboundPipe = pipe;
+            debugLog(log, 'inbound relay pipe open');
+            return true;
+        } catch (error) {
+            debugLog(log, 'inbound relay pipe unavailable', error);
             return false;
         }
     }
