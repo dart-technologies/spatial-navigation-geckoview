@@ -1153,7 +1153,7 @@ var SpatialNavigation = (function (exports) {
         window.flutterFocusState = state;
         // Core navigation state
         state.config = config;
-        state.version = '3.2.0';
+        state.version = '3.3.0';
         state.currentIndex = typeof state.currentIndex === 'number' ? state.currentIndex : -1;
         state.initialized = !!state.initialized;
         state.handlersAttached = !!state.handlersAttached;
@@ -12769,7 +12769,7 @@ body *:focus, body *:focus-visible {
     const EMPTY_ENGAGE_RESCAN_COOLDOWN_MS = 5000;
     const STYLE_ID = 'spatnav-focus-styles';
     const OVERLAY_HOST_ID = 'spatnav-focus-host';
-    const VERSION = '3.2.0';
+    const VERSION = '3.3.0';
     // Debounce window for the pageshow re-init handler. Below this threshold we
     // treat consecutive events as the same logical navigation.
     const PAGESHOW_DEBOUNCE_MS = 100;

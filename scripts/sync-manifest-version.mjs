@@ -17,7 +17,15 @@ if (manifest.version === pkg.version) {
     process.exit(0);
 }
 
+// Surgical replacement of the version field only. A full JSON.stringify
+// rewrite re-expands arrays prettier collapses, breaking `format:check` on
+// every release (observed cutting v3.3.0).
+const before = readFileSync(manifestPath, 'utf8');
 const previous = manifest.version;
-manifest.version = pkg.version;
-writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+const versionField = new RegExp(`("version"\\s*:\\s*")${previous.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(")`);
+if (!versionField.test(before)) {
+    console.error(`[manifest] could not locate version field "${previous}" for surgical update`);
+    process.exit(1);
+}
+writeFileSync(manifestPath, before.replace(versionField, `$1${pkg.version}$2`));
 console.log(`[manifest] version ${previous} → ${pkg.version}`);

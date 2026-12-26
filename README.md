@@ -1,6 +1,6 @@
 # Spatial Navigation for GeckoView
 
-[![Version](https://img.shields.io/badge/version-3.2.0-blue.svg)](https://github.com/dart-technologies/spatial-navigation-geckoview)
+[![Version](https://img.shields.io/badge/version-3.3.0-blue.svg)](https://github.com/dart-technologies/spatial-navigation-geckoview)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![CI](https://github.com/dart-technologies/spatial-navigation-geckoview/actions/workflows/ci.yml/badge.svg)](https://github.com/dart-technologies/spatial-navigation-geckoview/actions/workflows/ci.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/dart-technologies/spatial-navigation-geckoview/badge)](https://scorecard.dev/viewer/?uri=github.com/dart-technologies/spatial-navigation-geckoview)
