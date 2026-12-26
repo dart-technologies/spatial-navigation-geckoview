@@ -213,23 +213,23 @@ All options can be set via `window.spatialNavConfig`:
 
 ### Visual Options
 
-| Option                    | Type    | Default           | Description                                      |
-| ------------------------- | ------- | ----------------- | ------------------------------------------------ |
-| `color`                   | string  | `'#1565C0'`       | Focus highlight color (blue 800, WCAG-compliant) |
-| `outlineWidth`            | number  | `3`               | Outline width in CSS pixels                      |
-| `outlineOffset`           | number  | `3`               | Outline offset in CSS pixels                     |
-| `overlayZIndex`           | number  | `2147483644`      | Overlay z-index                                  |
-| `arrowScale`              | number  | `1.0`             | Directional chevron scale                        |
-| `disabledColor`           | string  | `'128, 128, 128'` | Disabled/boundary indicator RGB string           |
-| `overlayTheme`            | string  | `'default'`       | `'default'` or `'high-contrast'` preset          |
-| `safeAreaMargin`          | number  | `12`              | Safe-area/overscan margin in CSS pixels          |
-| `overlayScrimOpacity`     | number  | `0.06`            | Inner scrim opacity (0–1)                        |
-| `overlayGlowOpacity`      | number  | `0.35`            | Outer glow opacity (0–1)                         |
-| `overlayInnerGlowOpacity` | number  | `0.16`            | Inner glow opacity (0–1) _(3.1+)_                |
-| `overlayGlowBlur`         | number  | `14`              | Outer glow blur radius in CSS pixels             |
-| `enableFocusPulse`        | boolean | `false`           | Pulse animation on focus change _(3.1+)_         |
-| `visibilityMode`          | string  | `'always'`        | `'always'` or `'hardware-nav-only'` _(3.1+)_     |
-| `autoRefocus`             | boolean | `true`            | Recover focus when lost                          |
+| Option                    | Type    | Default               | Description                                      |
+| ------------------------- | ------- | --------------------- | ------------------------------------------------ |
+| `color`                   | string  | `'#1565C0'`           | Focus highlight color (blue 800, WCAG-compliant) |
+| `outlineWidth`            | number  | `3`                   | Outline width in CSS pixels                      |
+| `outlineOffset`           | number  | `3`                   | Outline offset in CSS pixels                     |
+| `overlayZIndex`           | number  | `2147483644`          | Overlay z-index                                  |
+| `arrowScale`              | number  | `1.0`                 | Directional chevron scale                        |
+| `disabledColor`           | string  | `'128, 128, 128'`     | Disabled/boundary indicator RGB string           |
+| `overlayTheme`            | string  | `'default'`           | `'default'` or `'high-contrast'` preset          |
+| `safeAreaMargin`          | number  | `12`                  | Safe-area/overscan margin in CSS pixels          |
+| `overlayScrimOpacity`     | number  | `0.06`                | Inner scrim opacity (0–1)                        |
+| `overlayGlowOpacity`      | number  | `0.35`                | Outer glow opacity (0–1)                         |
+| `overlayInnerGlowOpacity` | number  | `0.16`                | Inner glow opacity (0–1) _(3.1+)_                |
+| `overlayGlowBlur`         | number  | `14`                  | Outer glow blur radius in CSS pixels             |
+| `enableFocusPulse`        | boolean | `false`               | Pulse animation on focus change _(3.1+)_         |
+| `visibilityMode`          | string  | `'hardware-nav-only'` | `'always'` or `'hardware-nav-only'` _(3.1+)_     |
+| `autoRefocus`             | boolean | `true`                | Recover focus when lost                          |
 
 ### Observation Options
 
@@ -417,7 +417,7 @@ npm run docs               # Generate TypeDoc
 Upgrading from a previous version? See [`docs/MIGRATION.md`](docs/MIGRATION.md) for:
 
 - **v3.0.0 → v3.0.1** — debug-by-default removed, focus color changed for WCAG contrast, deprecation warnings on `flutter*` aliases, eight security hardening defaults.
-- **v3.0.1 → v3.1.0** — new `inputModalityChange` message, `boundaryScrollBehavior` default changed to `'scroll'`, optional `visibilityMode: 'hardware-nav-only'`.
+- **v3.0.1 → v3.1.0** — new `inputModalityChange` message, `boundaryScrollBehavior` default changed to `'scroll'`, `visibilityMode` overlay gating (now defaulting to `'hardware-nav-only'`; leanback hosts can opt into `'always'`).
 - **v3.1.0 → v3.2.0** — adds `react-native-geckoview` as a second supported native host (auto-selected, no config change); removes the page-callable debug API from production builds; hardens the focus-group prototype-pollution surface. No web-page API changes.
 
 ## Security
