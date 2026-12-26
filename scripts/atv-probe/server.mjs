@@ -104,6 +104,15 @@ const REPORT_SCHEMAS = Object.freeze({
         id: 'string',
         at: 'number',
     }),
+    controlEvents: Object.freeze({
+        control: 'string',
+        value: 'number',
+        at: 'number',
+    }),
+    overlayStates: Object.freeze({
+        visible: 'boolean',
+        at: 'number',
+    }),
 });
 
 function sanitizeEvent(event, schema) {
