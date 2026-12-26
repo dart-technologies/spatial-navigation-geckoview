@@ -9,25 +9,15 @@
       "strict_min_version": "109.0"
     }
   },
-  "permissions": [
-    "geckoViewAddons",
-    "nativeMessaging",
-    "nativeMessagingFromContent"
-  ],
+  "permissions": ["geckoViewAddons", "nativeMessaging", "nativeMessagingFromContent"],
   "background": {
-    "scripts": [
-      "background.js"
-    ],
+    "scripts": ["background.js"],
     "persistent": false
   },
   "content_scripts": [
     {
-      "matches": [
-        "<all_urls>"
-      ],
-      "js": [
-        "spatial_navigation.js"
-      ],
+      "matches": ["<all_urls>"],
+      "js": ["spatial_navigation.js"],
       "run_at": "document_end",
       "all_frames": false
     }
