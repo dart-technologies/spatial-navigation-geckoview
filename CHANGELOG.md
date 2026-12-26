@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Native vertical range inputs no longer have reversed D-pad behavior.** `input[type=range]` orientation detection now mirrors Gecko's `nsRangeFrame::IsHorizontal` resolution: physical `orient` values win, logical/default axes account for vertical/sideways CSS writing modes, and no `aria-orientation` is required. Arrows on the native control's real value axis pass through while cross-axis arrows remain spatial navigation; custom `role=slider` controls continue to use `aria-orientation`, and spinbuttons remain vertical by platform convention.
+- **Native vertical range inputs no longer have reversed D-pad behavior.** `input[type=range]` orientation detection now follows the engine's rendered axis: Gecko honors physical `orient` values and resolves logical/default axes against vertical/sideways CSS writing modes, while modern engines without the Gecko-only attribute use writing modes (plus legacy `slider-vertical` appearance). No `aria-orientation` is required. Arrows on the native control's real value axis pass through while cross-axis arrows remain spatial navigation; custom `role=slider` controls continue to use `aria-orientation`, and spinbuttons remain vertical by platform convention.
 
 ## [3.3.0] — 2026-12-26
 

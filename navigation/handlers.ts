@@ -45,6 +45,9 @@ import {
     intrinsicDevicePixelRatio,
     intrinsicViewportSize,
     intrinsicNow,
+    intrinsicComputedStyle,
+    intrinsicStyleProperty,
+    intrinsicAttr,
 } from '../utils/intrinsic';
 import { walkComposedElementsBounded } from '../utils/dom-walk';
 import { isMenuToggleElement, tryCloseOpenMenuToggle } from './menu_toggle';
@@ -545,6 +548,7 @@ function isSafeToggleEscalation(toggle: Element, focused: Element): boolean {
 // keydown's preventDefault already disarmed native activation.
 
 type SliderControlKind = 'range' | 'slider' | 'spinbutton';
+type CssSupportsWindow = { CSS?: { supports?: (condition: string) => boolean } };
 
 /**
  * Slider-semantics controls (v3.3.0 R6). Native ranges follow their rendered
@@ -569,15 +573,25 @@ function sliderValueAxisIsHorizontal(el: Element, kind: SliderControlKind): bool
     try {
         if (kind === 'spinbutton') return false;
         if (kind === 'range') {
-            // Mirror nsRangeFrame::IsHorizontal: physical orient values win;
-            // logical/default axes follow vertical or sideways writing modes.
-            const orient = el.getAttribute('orient');
-            if (orient === 'vertical') return false;
-            if (orient === 'horizontal') return true;
-            const verticalWriting = /^(vertical|sideways)-/.test(window.getComputedStyle(el).writingMode);
-            return verticalWriting === (orient === 'block');
+            const style = intrinsicComputedStyle(el);
+            if (style === null) return true;
+            const writingMode = intrinsicStyleProperty(style, 'writing-mode') ?? '';
+            const verticalWriting = /^(vertical|sideways)-/.test(writingMode);
+            const orientHonored =
+                (window as unknown as CssSupportsWindow).CSS?.supports?.('-moz-orient: vertical') === true;
+            if (orientHonored) {
+                // Mirror nsRangeFrame::IsHorizontal where orient exists.
+                const orient = intrinsicAttr(el, 'orient');
+                if (orient === 'vertical') return false;
+                if (orient === 'horizontal') return true;
+                return verticalWriting === (orient === 'block');
+            }
+            const appearance =
+                intrinsicStyleProperty(style, 'appearance') ||
+                intrinsicStyleProperty(style, '-webkit-appearance');
+            return !verticalWriting && appearance !== 'slider-vertical';
         }
-        return el.getAttribute('aria-orientation') !== 'vertical';
+        return intrinsicAttr(el, 'aria-orientation') !== 'vertical';
     } catch {
         return true;
     }

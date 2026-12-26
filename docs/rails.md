@@ -37,11 +37,13 @@ On `input[type=range]`, `role=slider`, and `role=spinbutton`, value-axis arrows
 pass through to the control unconsumed (seeking is the control's own
 operation); cross-axis arrows navigate away. `aria-orientation="vertical"`
 inverts the value axis on custom slider controls; spinbuttons are vertical by
-platform convention. Native range inputs follow Gecko's orientation resolution
-instead:
-`orient="horizontal"`/`"vertical"` force the physical axis, while the default
-inline axis (or explicit `orient="block"` block axis) is resolved against
-vertical/sideways CSS writing modes — no ARIA orientation is required.
+platform convention. Native range inputs follow the engine's rendered axis
+instead. Gecko honors
+`orient="horizontal"`/`"vertical"` as physical overrides and resolves the
+default inline axis (or explicit `orient="block"` block axis) against
+vertical/sideways CSS writing modes. Engines without the Gecko-only `orient`
+attribute ignore it: writing modes decide, with legacy `slider-vertical`
+appearance remaining vertical — no ARIA orientation is required.
 
 ## Input contract (v3.3.0, empirically validated on ATV)
 

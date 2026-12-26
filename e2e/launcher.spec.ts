@@ -267,6 +267,92 @@ test.describe('R6: slider pass-through + media-key contract', () => {
         );
     });
 
+    test('Chromium ignores Gecko-only orient on a horizontal native range', async ({ page }) => {
+        const cdp = await page.context().newCDPSession(page);
+        await page.evaluate(() => {
+            const input = document.createElement('input');
+            input.type = 'range';
+            input.id = 'orient-horizontal-seek';
+            input.dataset.id = 'orient-horizontal-seek';
+            input.setAttribute('orient', 'vertical');
+            input.min = '0';
+            input.max = '100';
+            input.value = '50';
+            input.style.position = 'fixed';
+            input.style.left = '8px';
+            input.style.bottom = '8px';
+            input.style.width = '160px';
+            input.style.height = '24px';
+            input.style.zIndex = '9999';
+            input.addEventListener('input', () => {
+                const w = window as { __orientHorizontalInputEvents?: number };
+                w.__orientHorizontalInputEvents = (w.__orientHorizontalInputEvents ?? 0) + 1;
+            });
+            const neighbor = document.createElement('button');
+            neighbor.dataset.id = 'orient-horizontal-neighbor';
+            neighbor.textContent = 'neighbor';
+            neighbor.style.position = 'fixed';
+            neighbor.style.left = '220px';
+            neighbor.style.bottom = '8px';
+            neighbor.style.width = '90px';
+            neighbor.style.height = '24px';
+            document.body.append(input, neighbor);
+        });
+        await page.waitForTimeout(150);
+        await page.focus('#orient-horizontal-seek');
+        expect(await focusedDataId(page)).toBe('orient-horizontal-seek');
+
+        await pressArrow(page, cdp, 'ArrowRight');
+        const inputEvents = await page.evaluate(
+            () => (window as { __orientHorizontalInputEvents?: number }).__orientHorizontalInputEvents ?? 0
+        );
+        expect(inputEvents, 'Chromium renders this range horizontally, so Right belongs to the control').toBe(
+            1
+        );
+        expect(await focusedDataId(page)).toBe('orient-horizontal-seek');
+    });
+
+    test('legacy slider-vertical appearance owns vertical arrows in a real browser', async ({ page }) => {
+        const cdp = await page.context().newCDPSession(page);
+        await page.evaluate(() => {
+            const input = document.createElement('input');
+            input.type = 'range';
+            input.id = 'appearance-vertical-seek';
+            input.dataset.id = 'appearance-vertical-seek';
+            input.min = '0';
+            input.max = '100';
+            input.value = '50';
+            input.style.appearance = 'slider-vertical';
+            input.style.position = 'fixed';
+            input.style.right = '8px';
+            input.style.top = '8px';
+            input.style.width = '24px';
+            input.style.height = '160px';
+            input.style.zIndex = '9999';
+            input.addEventListener('input', () => {
+                const w = window as { __appearanceVerticalInputEvents?: number };
+                w.__appearanceVerticalInputEvents = (w.__appearanceVerticalInputEvents ?? 0) + 1;
+            });
+            document.body.appendChild(input);
+        });
+        await page.waitForTimeout(150);
+        await page.focus('#appearance-vertical-seek');
+        expect(await focusedDataId(page)).toBe('appearance-vertical-seek');
+
+        await pressArrow(page, cdp, 'ArrowUp');
+        const inputEvents = await page.evaluate(
+            () =>
+                (window as { __appearanceVerticalInputEvents?: number }).__appearanceVerticalInputEvents ?? 0
+        );
+        expect(inputEvents, 'vertical appearance makes Up control input in Chromium').toBe(1);
+        expect(await focusedDataId(page)).toBe('appearance-vertical-seek');
+
+        await pressArrow(page, cdp, 'ArrowLeft');
+        expect(await focusedDataId(page), 'cross-axis input must remain spatial navigation').not.toBe(
+            'appearance-vertical-seek'
+        );
+    });
+
     test('media keys arrive at page listeners unconsumed in every focus state', async ({ page }) => {
         const cdp = await page.context().newCDPSession(page);
         const mediaKeys = [

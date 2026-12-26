@@ -1445,6 +1445,7 @@ describe('R2 cross-world detail adapter', () => {
 describe('R6 slider pass-through', () => {
     beforeEach(() => setupDomEnv());
     afterEach(() => {
+        restoreOrientSupport();
         removeBrowserBridge();
         teardownDomEnv();
     });
@@ -1546,6 +1547,175 @@ describe('R6 slider pass-through', () => {
         const up = createKeyboardEvent({ key: 'ArrowUp', timeStamp: 600 });
         handleKeyDown(up, state);
         assert.equal(up.stopImmediatePropagationCalled, true, 'vertical exits a physically horizontal range');
+    });
+
+    let originalCssSupports: PropertyDescriptor | undefined;
+
+    function simulateEngineWithoutOrientSupport(): void {
+        const css = (window as unknown as { CSS: object }).CSS;
+        const proto = Object.getPrototypeOf(css) as object;
+        originalCssSupports ??= Object.getOwnPropertyDescriptor(proto, 'supports');
+        Object.defineProperty(proto, 'supports', { value: () => false, configurable: true });
+    }
+
+    function restoreOrientSupport(): void {
+        if (!originalCssSupports) return;
+        const css = (window as unknown as { CSS: object }).CSS;
+        Object.defineProperty(Object.getPrototypeOf(css) as object, 'supports', originalCssSupports);
+        originalCssSupports = undefined;
+    }
+
+    test('engines without orient support ignore orient=vertical on a horizontal range', () => {
+        simulateEngineWithoutOrientSupport();
+        const slider = attachElement(
+            createElement({
+                tagName: 'input',
+                type: 'range',
+                attrs: { orient: 'vertical' },
+                rect: { x: 0, y: 0, width: 200, height: 30 },
+            })
+        );
+        setActiveElement(slider);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const state = createTestState([slider], { handlerId: 1 });
+
+        const right = createKeyboardEvent({ key: 'ArrowRight', timeStamp: 650 });
+        handleKeyDown(right, state);
+        assert.equal(
+            right.stopImmediatePropagationCalled,
+            false,
+            'unsupported orient must not reroute horizontal input'
+        );
+        assert.equal(right.preventDefaultCalled, false);
+
+        const up = createKeyboardEvent({ key: 'ArrowUp', timeStamp: 660 });
+        handleKeyDown(up, state);
+        assert.equal(up.stopImmediatePropagationCalled, true, 'vertical still exits the horizontal range');
+    });
+
+    test('engines without orient support ignore orient=horizontal in a vertical writing mode', () => {
+        simulateEngineWithoutOrientSupport();
+        const slider = attachElement(
+            createElement({
+                tagName: 'input',
+                type: 'range',
+                attrs: { orient: 'horizontal', style: 'writing-mode: vertical-lr' },
+                rect: { x: 0, y: 0, width: 30, height: 200 },
+            })
+        );
+        setActiveElement(slider);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const state = createTestState([slider], { handlerId: 1 });
+
+        const up = createKeyboardEvent({ key: 'ArrowUp', timeStamp: 670 });
+        handleKeyDown(up, state);
+        assert.equal(
+            up.stopImmediatePropagationCalled,
+            false,
+            'writing mode decides when orient is unsupported'
+        );
+        assert.equal(up.preventDefaultCalled, false);
+
+        const right = createKeyboardEvent({ key: 'ArrowRight', timeStamp: 680 });
+        handleKeyDown(right, state);
+        assert.equal(
+            right.stopImmediatePropagationCalled,
+            true,
+            'horizontal exits the vertical-writing range'
+        );
+    });
+
+    test('Gecko orient matching stays exact for uppercase, whitespace, invalid, and inline values', () => {
+        const values = ['VERTICAL', ' vertical ', 'bogus', 'inline', ''];
+        values.forEach((orient, index) => {
+            const slider = attachElement(
+                createElement({
+                    tagName: 'input',
+                    type: 'range',
+                    attrs: { orient },
+                    rect: { x: index * 220, y: 0, width: 200, height: 30 },
+                })
+            );
+            setActiveElement(slider);
+            setRootAttr('data-spatnav-handler-id', '1');
+            const state = createTestState([slider], { handlerId: 1 });
+
+            const right = createKeyboardEvent({ key: 'ArrowRight', timeStamp: 640 + index });
+            handleKeyDown(right, state);
+            assert.equal(
+                right.stopImmediatePropagationCalled,
+                false,
+                `orient=${JSON.stringify(orient)} falls through to the horizontal inline axis`
+            );
+            assert.equal(right.preventDefaultCalled, false);
+
+            const up = createKeyboardEvent({ key: 'ArrowUp', timeStamp: 740 + index });
+            handleKeyDown(up, state);
+            assert.equal(
+                up.stopImmediatePropagationCalled,
+                true,
+                `orient=${JSON.stringify(orient)} leaves vertical input available for navigation`
+            );
+        });
+    });
+
+    test('explicit orient=inline follows the inline axis in a vertical writing mode', () => {
+        const slider = attachElement(
+            createElement({
+                tagName: 'input',
+                type: 'range',
+                attrs: { orient: 'inline', style: 'writing-mode: vertical-lr' },
+                rect: { x: 0, y: 0, width: 30, height: 200 },
+            })
+        );
+        setActiveElement(slider);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const state = createTestState([slider], { handlerId: 1 });
+
+        const up = createKeyboardEvent({ key: 'ArrowUp', timeStamp: 696 });
+        handleKeyDown(up, state);
+        assert.equal(up.stopImmediatePropagationCalled, false, 'inline is vertical in vertical writing');
+        assert.equal(up.preventDefaultCalled, false);
+
+        const right = createKeyboardEvent({ key: 'ArrowRight', timeStamp: 697 });
+        handleKeyDown(right, state);
+        assert.equal(
+            right.stopImmediatePropagationCalled,
+            true,
+            'horizontal exits the vertical inline range'
+        );
+    });
+
+    test('legacy slider-vertical appearance owns vertical arrows when orient is unsupported', () => {
+        simulateEngineWithoutOrientSupport();
+        const slider = attachElement(
+            createElement({
+                tagName: 'input',
+                type: 'range',
+                attrs: { style: 'appearance: slider-vertical' },
+                rect: { x: 0, y: 0, width: 30, height: 200 },
+            })
+        );
+        setActiveElement(slider);
+        setRootAttr('data-spatnav-handler-id', '1');
+        const state = createTestState([slider], { handlerId: 1 });
+
+        const up = createKeyboardEvent({ key: 'ArrowUp', timeStamp: 690 });
+        handleKeyDown(up, state);
+        assert.equal(
+            up.stopImmediatePropagationCalled,
+            false,
+            'vertical appearance makes vertical the value axis'
+        );
+        assert.equal(up.preventDefaultCalled, false);
+
+        const right = createKeyboardEvent({ key: 'ArrowRight', timeStamp: 695 });
+        handleKeyDown(right, state);
+        assert.equal(
+            right.stopImmediatePropagationCalled,
+            true,
+            'horizontal exits the vertical-appearance range'
+        );
     });
 
     test('orient=block uses the block axis as the value axis', () => {
