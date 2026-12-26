@@ -21,7 +21,8 @@
 import {
     getConfig,
     directionByName,
-    updateConfig,
+    applyNativeRuntimeConfigPatch,
+    mergeValidatedConfig,
     type DirectionName,
     type PartialSpatialNavConfig,
 } from './core/config';
@@ -135,10 +136,10 @@ export function applyNativeConfigUpdate(
 ): PartialSpatialNavConfig | null {
     if (!config || typeof config !== 'object' || Array.isArray(config)) return null;
 
-    // Re-validate any runtime config push from native, then refresh the
-    // complete state copy consumed by movement/overlay logic.
-    const validated = updateConfig(config as PartialSpatialNavConfig);
-    state.config = getConfig();
+    // Validate host input, then merge it into extension-owned state. Never
+    // round-trip through page-controlled window config slots after init.
+    const validated = applyNativeRuntimeConfigPatch(config);
+    state.config = mergeValidatedConfig({ ...state.config }, validated);
     refreshOverlayConfig(state.config, state);
 
     // Observer lifecycle is config-driven too. Refreshing scan membership

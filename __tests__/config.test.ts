@@ -168,3 +168,45 @@ test('updateConfig deep-merges nested runtime patches into the global effective 
     );
     assert.deepEqual(config.focusGroups.defaultRules, {}, 'nested defaults still materialize');
 });
+
+test('getConfig reads page config through wrappedJSObject (Gecko Xray boundary)', () => {
+    // Gecko content-script semantics: the page's expandos live on the object
+    // behind wrappedJSObject, NOT on the extension-visible global. A config
+    // placed only there must still load — before the fix it was invisible and
+    // every page-provided option silently no-oped in WebExtension installs.
+    const g = globalThis as Record<string, unknown>;
+    const prior = g.wrappedJSObject;
+    try {
+        globalThis.flutterSpatialNavConfig = undefined;
+        g.spatialNavConfig = undefined;
+        g.wrappedJSObject = { spatialNavConfig: { longPressThresholdMs: 250 } };
+        assert.equal(
+            getConfig().longPressThresholdMs,
+            250,
+            'config behind the Xray boundary must be visible to the reader'
+        );
+    } finally {
+        if (prior === undefined) delete g.wrappedJSObject;
+        else g.wrappedJSObject = prior;
+    }
+});
+
+test('updateConfig writes merged config through the boundary scope', () => {
+    const g = globalThis as Record<string, unknown>;
+    const prior = g.wrappedJSObject;
+    try {
+        g.spatialNavConfig = undefined;
+        const pageSide: Record<string, unknown> = {};
+        g.wrappedJSObject = pageSide;
+        updateConfig({ longPressThresholdMs: 300 });
+        assert.equal(
+            (pageSide.spatialNavConfig as PartialSpatialNavConfig | undefined)?.longPressThresholdMs,
+            300,
+            'page-side scope must receive the merged write so scripts see effective config'
+        );
+    } finally {
+        if (prior === undefined) delete g.wrappedJSObject;
+        else g.wrappedJSObject = prior;
+        g.spatialNavConfig = undefined;
+    }
+});

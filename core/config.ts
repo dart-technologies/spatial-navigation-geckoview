@@ -294,6 +294,35 @@ const globalScope: typeof globalThis & {
     flutterSpatialNavConfig?: PartialSpatialNavConfig | undefined;
 } = typeof window !== 'undefined' ? window : globalThis;
 
+type ConfigScope = typeof globalScope;
+
+/**
+ * Trusted native runtime patch layer. Module memory is required because Gecko
+ * page config slots are page-controlled through `wrappedJSObject`; folding this
+ * into `getConfig()` preserves host patches across same-module reinitialization.
+ */
+let nativeRuntimeConfigPatch: PartialSpatialNavConfig = {};
+
+/**
+ * Resolve where page-provided configuration is visible. Gecko Xray hides page
+ * expandos from the content-script global; `wrappedJSObject` is the page object.
+ * Outside Xray the plain global already is that object.
+ */
+function pageConfigScope(): ConfigScope {
+    const xray = globalScope as ConfigScope & { wrappedJSObject?: ConfigScope };
+    return xray.wrappedJSObject ?? globalScope;
+}
+
+function writeConfigSlots(merged: PartialSpatialNavConfig): void {
+    const scope = pageConfigScope();
+    scope.spatialNavConfig = merged;
+    scope.flutterSpatialNavConfig = merged;
+    if (scope !== globalScope) {
+        globalScope.spatialNavConfig = merged;
+        globalScope.flutterSpatialNavConfig = merged;
+    }
+}
+
 /**
  * Default focus indicator color.
  *
@@ -322,8 +351,12 @@ function clampNumber(value: unknown, min: number, max: number, fallback: number)
  * Merges user-provided config with defaults.
  */
 export function getConfig(): SpatialNavConfig {
-    const rawUserConfig = globalScope.spatialNavConfig || globalScope.flutterSpatialNavConfig || {};
-    const userConfig = validateUserConfig(rawUserConfig as Record<string, unknown>);
+    const scope = pageConfigScope();
+    const rawUserConfig = scope.spatialNavConfig || scope.flutterSpatialNavConfig || {};
+    const userConfig = mergeValidatedConfig(
+        validateUserConfig(rawUserConfig as Record<string, unknown>),
+        nativeRuntimeConfigPatch
+    );
 
     return {
         // Visual styling — numeric values are clamped so malicious config
@@ -455,7 +488,7 @@ export function getConfig(): SpatialNavConfig {
  */
 export function updateConfig(newConfig: PartialSpatialNavConfig): PartialSpatialNavConfig {
     const validated = validateUserConfig(newConfig as Record<string, unknown>);
-    const existing = globalScope.spatialNavConfig || globalScope.flutterSpatialNavConfig || {};
+    const existing = pageConfigScope().spatialNavConfig || pageConfigScope().flutterSpatialNavConfig || {};
     // Nested objects merge one level deep. This matters for runtime native
     // patches such as { focusGroups: { enabled: true } }: replacing the whole
     // focusGroups object would erase sibling user/default rules.
@@ -463,8 +496,7 @@ export function updateConfig(newConfig: PartialSpatialNavConfig): PartialSpatial
         { ...existing } as PartialSpatialNavConfig,
         validated
     );
-    globalScope.spatialNavConfig = merged;
-    globalScope.flutterSpatialNavConfig = merged;
+    writeConfigSlots(merged);
     return validated;
 }
 
@@ -492,6 +524,21 @@ export function mergeValidatedConfig<T extends PartialSpatialNavConfig>(
         }
     }
     return target;
+}
+
+/**
+ * Validate and retain a trusted native patch in extension-owned memory.
+ * @internal for the content-script orchestrator and tests.
+ */
+export function applyNativeRuntimeConfigPatch(config: unknown): PartialSpatialNavConfig {
+    const validated = validateUserConfig(config);
+    nativeRuntimeConfigPatch = mergeValidatedConfig({ ...nativeRuntimeConfigPatch }, validated);
+    return validated;
+}
+
+/** Reset module-resident native patches between isolated test environments. */
+export function resetNativeRuntimeConfigPatchForTests(): void {
+    nativeRuntimeConfigPatch = {};
 }
 
 // =============================================================================
@@ -1055,10 +1102,9 @@ export function applyPreset(name: PresetName, overrides: PartialSpatialNavConfig
         );
         return;
     }
-    const existing = globalScope.spatialNavConfig || globalScope.flutterSpatialNavConfig || {};
+    const existing = pageConfigScope().spatialNavConfig || pageConfigScope().flutterSpatialNavConfig || {};
     const merged = { ...preset, ...existing, ...overrides } as PartialSpatialNavConfig;
-    globalScope.spatialNavConfig = merged;
-    globalScope.flutterSpatialNavConfig = merged;
+    writeConfigSlots(merged);
     infoLog(log, `applied preset "${name}"`, merged);
 }
 

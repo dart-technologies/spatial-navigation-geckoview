@@ -347,6 +347,30 @@ var SpatialNavigation = (function (exports) {
     };
     const globalScope = typeof window !== 'undefined' ? window : globalThis;
     /**
+     * Trusted native runtime patch layer. Module memory is required because Gecko
+     * page config slots are page-controlled through `wrappedJSObject`; folding this
+     * into `getConfig()` preserves host patches across same-module reinitialization.
+     */
+    let nativeRuntimeConfigPatch = {};
+    /**
+     * Resolve where page-provided configuration is visible. Gecko Xray hides page
+     * expandos from the content-script global; `wrappedJSObject` is the page object.
+     * Outside Xray the plain global already is that object.
+     */
+    function pageConfigScope() {
+        const xray = globalScope;
+        return xray.wrappedJSObject ?? globalScope;
+    }
+    function writeConfigSlots(merged) {
+        const scope = pageConfigScope();
+        scope.spatialNavConfig = merged;
+        scope.flutterSpatialNavConfig = merged;
+        if (scope !== globalScope) {
+            globalScope.spatialNavConfig = merged;
+            globalScope.flutterSpatialNavConfig = merged;
+        }
+    }
+    /**
      * Default focus indicator color.
      *
      * `#1565C0` — blue 800 — gives ~5.4:1 contrast against white and ~3.2:1
@@ -373,8 +397,9 @@ var SpatialNavigation = (function (exports) {
      * Merges user-provided config with defaults.
      */
     function getConfig() {
-        const rawUserConfig = globalScope.spatialNavConfig || globalScope.flutterSpatialNavConfig || {};
-        const userConfig = validateUserConfig(rawUserConfig);
+        const scope = pageConfigScope();
+        const rawUserConfig = scope.spatialNavConfig || scope.flutterSpatialNavConfig || {};
+        const userConfig = mergeValidatedConfig(validateUserConfig(rawUserConfig), nativeRuntimeConfigPatch);
         return {
             // Visual styling — numeric values are clamped so malicious config
             // can't produce invisible overlays (negative z-index), paint-thread
@@ -484,13 +509,12 @@ var SpatialNavigation = (function (exports) {
      */
     function updateConfig(newConfig) {
         const validated = validateUserConfig(newConfig);
-        const existing = globalScope.spatialNavConfig || globalScope.flutterSpatialNavConfig || {};
+        const existing = pageConfigScope().spatialNavConfig || pageConfigScope().flutterSpatialNavConfig || {};
         // Nested objects merge one level deep. This matters for runtime native
         // patches such as { focusGroups: { enabled: true } }: replacing the whole
         // focusGroups object would erase sibling user/default rules.
         const merged = mergeValidatedConfig({ ...existing }, validated);
-        globalScope.spatialNavConfig = merged;
-        globalScope.flutterSpatialNavConfig = merged;
+        writeConfigSlots(merged);
         return validated;
     }
     /**
@@ -515,6 +539,15 @@ var SpatialNavigation = (function (exports) {
             }
         }
         return target;
+    }
+    /**
+     * Validate and retain a trusted native patch in extension-owned memory.
+     * @internal for the content-script orchestrator and tests.
+     */
+    function applyNativeRuntimeConfigPatch(config) {
+        const validated = validateUserConfig(config);
+        nativeRuntimeConfigPatch = mergeValidatedConfig({ ...nativeRuntimeConfigPatch }, validated);
+        return validated;
     }
     // =============================================================================
     // Validation
@@ -1059,10 +1092,9 @@ var SpatialNavigation = (function (exports) {
             log$h.warn(`applyPreset: unknown preset "${boundedLogPreview(name)}" — must be one of ${Object.keys(CONFIG_PRESETS).join(', ')}`);
             return;
         }
-        const existing = globalScope.spatialNavConfig || globalScope.flutterSpatialNavConfig || {};
+        const existing = pageConfigScope().spatialNavConfig || pageConfigScope().flutterSpatialNavConfig || {};
         const merged = { ...preset, ...existing, ...overrides };
-        globalScope.spatialNavConfig = merged;
-        globalScope.flutterSpatialNavConfig = merged;
+        writeConfigSlots(merged);
         infoLog(log$h, `applied preset "${name}"`, merged);
     }
     // =============================================================================
@@ -12772,10 +12804,10 @@ body *:focus, body *:focus-visible {
     function applyNativeConfigUpdate(config, state) {
         if (!config || typeof config !== 'object' || Array.isArray(config))
             return null;
-        // Re-validate any runtime config push from native, then refresh the
-        // complete state copy consumed by movement/overlay logic.
-        const validated = updateConfig(config);
-        state.config = getConfig();
+        // Validate host input, then merge it into extension-owned state. Never
+        // round-trip through page-controlled window config slots after init.
+        const validated = applyNativeRuntimeConfigPatch(config);
+        state.config = mergeValidatedConfig({ ...state.config }, validated);
         refreshOverlayConfig(state.config, state);
         // Observer lifecycle is config-driven too. Refreshing scan membership
         // alone would leave disabled mutation/virtual observers firing forever
