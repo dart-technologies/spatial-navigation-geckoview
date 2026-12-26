@@ -802,6 +802,7 @@ describe('GeckoViewMessagingAdapter', () => {
                     // Resolution with a typed error still proves delivery:
                     // the backoff counter is legitimately flat.
                     assert.equal((a as unknown as { reconnectAttempts: number }).reconnectAttempts, 0);
+                    a.disconnect();
                 }
             );
         } finally {

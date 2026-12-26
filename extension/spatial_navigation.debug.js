@@ -12613,9 +12613,30 @@ body *:focus, body *:focus-visible {
          * rejected input must never be replayed into a different transport.
          */
         reportTypedRejection(response) {
-            const errorText = response?.error;
-            if (typeof errorText === 'string' && errorText.length > 0 && errorText.length <= 64) {
-                log$3.warn(`native host refused delivered input: ${errorText}`);
+            // The try/catch makes "never throws" structural rather than incidental:
+            // production responses cross the structured-clone boundary (which strips
+            // accessors), but a same-realm/proxied response with a throwing getter
+            // must not escape either — a throw here would failover into replaying
+            // input the host already refused, the exact hazard this observer exists
+            // to prevent.
+            try {
+                const raw = response?.error;
+                if (typeof raw !== 'string' || raw.length === 0)
+                    return;
+                // Truncate rather than drop over-long payloads (the least
+                // trustworthy input deserves observability most), and scrub control
+                // characters so a hostile or buggy host cannot forge log lines —
+                // same precedent as the background relay's sanitizeErrorText.
+                let clean = '';
+                const bounded = raw.slice(0, 64);
+                for (let i = 0; i < bounded.length; i++) {
+                    const code = bounded.charCodeAt(i);
+                    clean += code <= 0x1f || (code >= 0x7f && code <= 0x9f) ? ' ' : bounded[i];
+                }
+                log$3.warn(`native host refused delivered input: ${clean}${raw.length > 64 ? '…' : ''}`);
+            }
+            catch {
+                // Observability must never become a reliability surface.
             }
         }
         /**
