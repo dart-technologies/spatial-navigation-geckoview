@@ -12417,7 +12417,7 @@ body *:focus, body *:focus-visible {
      * crash-looping background would reset the backoff every cycle: unbounded 1s
      * retries with an init resend attached to each (adversarial-review round 3.5).
      */
-    const PIPE_STABILITY_DWELL_MS = 5000;
+    const STABILITY_DWELL_MS = 5000;
     /** Outbound queue size — drops oldest message past this. */
     const MAX_QUEUE_SIZE = 100;
     /**
@@ -12602,6 +12602,44 @@ body *:focus, body *:focus-visible {
             return false;
         }
         /**
+         * Semantic-rejection observer for native responses. A resolved send proves
+         * DELIVERY either way — but the host may have deliberately refused to act
+         * (e.g. `unrouted_input` when no unique view accepts actuation input).
+         * That distinction must be visible: silently treating it as plain success
+         * hides dropped input exactly where operators look for it. The response
+         * payloads are typed constant strings by host contract, never user data,
+         * so logging the value does not leak content. Never throws: semantic
+         * rejection is NOT a transport failure and must not trigger failover —
+         * rejected input must never be replayed into a different transport.
+         */
+        reportTypedRejection(response) {
+            // The try/catch makes "never throws" structural rather than incidental:
+            // production responses cross the structured-clone boundary (which strips
+            // accessors), but a same-realm/proxied response with a throwing getter
+            // must not escape either — a throw here would failover into replaying
+            // input the host already refused, the exact hazard this observer exists
+            // to prevent.
+            try {
+                const raw = response?.error;
+                if (typeof raw !== 'string' || raw.length === 0)
+                    return;
+                // Truncate rather than drop over-long payloads (the least
+                // trustworthy input deserves observability most), and scrub control
+                // characters so a hostile or buggy host cannot forge log lines —
+                // same precedent as the background relay's sanitizeErrorText.
+                let clean = '';
+                const bounded = raw.slice(0, 64);
+                for (let i = 0; i < bounded.length; i++) {
+                    const code = bounded.charCodeAt(i);
+                    clean += code <= 0x1f || (code >= 0x7f && code <= 0x9f) ? ' ' : bounded[i];
+                }
+                log$3.warn(`native host refused delivered input: ${clean}${raw.length > 64 ? '…' : ''}`);
+            }
+            catch {
+                // Observability must never become a reliability surface.
+            }
+        }
+        /**
          * Direct one-shot native send. This path performs host probe-and-lock;
          * after it succeeds we can safely open connectNative() to the locked id
          * for native-initiated inbound commands. Rejects on any failure so the
@@ -12613,8 +12651,9 @@ body *:focus, body *:focus-visible {
                 throw new Error('sendNativeMessage unavailable');
             }
             const sendNative = (appId, msg) => runtime.sendNativeMessage(appId, msg);
-            await this.sendToNative(sendNative, fullMessage);
+            const response = await this.sendToNative(sendNative, fullMessage);
             this.reconnectAttempts = 0;
+            this.reportTypedRejection(response);
             this.establishNativePort();
         }
         /**
@@ -12639,6 +12678,10 @@ body *:focus, body *:focus-visible {
             const relayResponse = (await response);
             if (relayResponse?.success === true) {
                 this.reconnectAttempts = 0;
+                // The background relay forwards the native resolution verbatim in
+                // nativeUser — a typed rejection rides it even though delivery
+                // succeeded. Surface it; never throw (no replay into failover).
+                this.reportTypedRejection(relayResponse.nativeUser);
                 return;
             }
             throw new Error(typeof relayResponse?.error === 'string'
@@ -12721,7 +12764,7 @@ body *:focus, body *:focus-visible {
                 const live = isPipe ? this.inboundPipe : this.port;
                 if (live === subject)
                     this.reconnectAttempts = 0;
-            }, PIPE_STABILITY_DWELL_MS);
+            }, STABILITY_DWELL_MS);
             if (isPipe) {
                 this.pipeStabilityTimer = timer;
             }
@@ -12774,7 +12817,7 @@ body *:focus, body *:focus-visible {
                 this.inboundPipe = pipe;
                 // Probationary connectivity proof: a STABLE pipe must not accumulate
                 // backoff against the next genuine drop (PR #82 review), but the
-                // open alone proves nothing (see PIPE_STABILITY_DWELL_MS) — the
+                // open alone proves nothing (see STABILITY_DWELL_MS) — the
                 // reset lands only if this pipe survives the dwell. Arming here,
                 // only on a genuinely new open, keeps repeated connect() cycles
                 // from extending the probation indefinitely.
