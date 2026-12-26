@@ -136,13 +136,8 @@ export function applyNativeConfigUpdate(
 ): PartialSpatialNavConfig | null {
     if (!config || typeof config !== 'object' || Array.isArray(config)) return null;
 
-    // Re-validate any runtime config push from native, then merge it into
-    // the extension-owned state copy consumed by movement/overlay logic.
-    // Do not round-trip through window config slots here: in a Gecko
-    // WebExtension those slots are page-controlled behind wrappedJSObject,
-    // so a page accessor could intercept the write or the following read and
-    // strip a host patch. After initialization the state config is the
-    // authoritative runtime config; the window slots are pre-init inputs only.
+    // Validate host input, then merge it into extension-owned state. Never
+    // round-trip through page-controlled window config slots after init.
     const validated = applyNativeRuntimeConfigPatch(config);
     state.config = mergeValidatedConfig({ ...state.config }, validated);
     refreshOverlayConfig(state.config, state);

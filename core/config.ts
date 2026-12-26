@@ -297,32 +297,30 @@ const globalScope: typeof globalThis & {
 type ConfigScope = typeof globalScope;
 
 /**
- * Trusted runtime configuration supplied through the native messaging layer.
- *
- * This layer deliberately lives in module memory, not on `window`: Gecko page
- * config slots are page-controlled behind `wrappedJSObject`, so storing host
- * patches there would let page accessors strip or rewrite them. The layer is
- * folded into `getConfig()` after page-provided pre-init input, preserving
- * native patches across same-module reinitialization while keeping the native
- * host authoritative at runtime.
+ * Trusted native runtime patch layer. Module memory is required because Gecko
+ * page config slots are page-controlled through `wrappedJSObject`; folding this
+ * into `getConfig()` preserves host patches across same-module reinitialization.
  */
 let nativeRuntimeConfigPatch: PartialSpatialNavConfig = {};
 
 /**
- * Resolve the scope through which page-provided configuration is actually
- * visible. Gecko content scripts see the page window through Xray vision,
- * which hides page-defined expandos: a host page writing
- * `window.spatialNavConfig` produces NO readable property on the
- * extension-world `window`, and every page-provided option silently no-ops
- * in a real WebExtension install (ATV soak finding, Dec 2026 — long-press
- * never armed because the threshold never loaded). `wrappedJSObject` is
- * Gecko's escape hatch; it is undefined in same-world execution (Chromium
- * lanes, script-injection hosts), where the plain global already IS the
- * page object.
+ * Resolve where page-provided configuration is visible. Gecko Xray hides page
+ * expandos from the content-script global; `wrappedJSObject` is the page object.
+ * Outside Xray the plain global already is that object.
  */
 function pageConfigScope(): ConfigScope {
     const xray = globalScope as ConfigScope & { wrappedJSObject?: ConfigScope };
     return xray.wrappedJSObject ?? globalScope;
+}
+
+function writeConfigSlots(merged: PartialSpatialNavConfig): void {
+    const scope = pageConfigScope();
+    scope.spatialNavConfig = merged;
+    scope.flutterSpatialNavConfig = merged;
+    if (scope !== globalScope) {
+        globalScope.spatialNavConfig = merged;
+        globalScope.flutterSpatialNavConfig = merged;
+    }
 }
 
 /**
@@ -353,8 +351,8 @@ function clampNumber(value: unknown, min: number, max: number, fallback: number)
  * Merges user-provided config with defaults.
  */
 export function getConfig(): SpatialNavConfig {
-    const rawUserConfig =
-        pageConfigScope().spatialNavConfig || pageConfigScope().flutterSpatialNavConfig || {};
+    const scope = pageConfigScope();
+    const rawUserConfig = scope.spatialNavConfig || scope.flutterSpatialNavConfig || {};
     const userConfig = mergeValidatedConfig(
         validateUserConfig(rawUserConfig as Record<string, unknown>),
         nativeRuntimeConfigPatch
@@ -498,13 +496,7 @@ export function updateConfig(newConfig: PartialSpatialNavConfig): PartialSpatial
         { ...existing } as PartialSpatialNavConfig,
         validated
     );
-    const scope = pageConfigScope();
-    scope.spatialNavConfig = merged;
-    scope.flutterSpatialNavConfig = merged;
-    if (scope !== globalScope) {
-        globalScope.spatialNavConfig = merged;
-        globalScope.flutterSpatialNavConfig = merged;
-    }
+    writeConfigSlots(merged);
     return validated;
 }
 
@@ -535,12 +527,8 @@ export function mergeValidatedConfig<T extends PartialSpatialNavConfig>(
 }
 
 /**
- * Validate and retain a trusted native runtime patch in extension-owned module
- * memory. Returns the validated patch so the caller can also apply it to the
- * live state snapshot immediately, without a page-controlled config-slot read.
- *
- * @internal production callers should use the native `configUpdate` channel;
- * this helper is exported only for the content-script orchestrator and tests.
+ * Validate and retain a trusted native patch in extension-owned memory.
+ * @internal for the content-script orchestrator and tests.
  */
 export function applyNativeRuntimeConfigPatch(config: unknown): PartialSpatialNavConfig {
     const validated = validateUserConfig(config);
@@ -1116,13 +1104,7 @@ export function applyPreset(name: PresetName, overrides: PartialSpatialNavConfig
     }
     const existing = pageConfigScope().spatialNavConfig || pageConfigScope().flutterSpatialNavConfig || {};
     const merged = { ...preset, ...existing, ...overrides } as PartialSpatialNavConfig;
-    const scope = pageConfigScope();
-    scope.spatialNavConfig = merged;
-    scope.flutterSpatialNavConfig = merged;
-    if (scope !== globalScope) {
-        globalScope.spatialNavConfig = merged;
-        globalScope.flutterSpatialNavConfig = merged;
-    }
+    writeConfigSlots(merged);
     infoLog(log, `applied preset "${name}"`, merged);
 }
 

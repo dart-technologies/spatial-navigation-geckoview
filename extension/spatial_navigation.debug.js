@@ -347,31 +347,28 @@ var SpatialNavigation = (function (exports) {
     };
     const globalScope = typeof window !== 'undefined' ? window : globalThis;
     /**
-     * Trusted runtime configuration supplied through the native messaging layer.
-     *
-     * This layer deliberately lives in module memory, not on `window`: Gecko page
-     * config slots are page-controlled behind `wrappedJSObject`, so storing host
-     * patches there would let page accessors strip or rewrite them. The layer is
-     * folded into `getConfig()` after page-provided pre-init input, preserving
-     * native patches across same-module reinitialization while keeping the native
-     * host authoritative at runtime.
+     * Trusted native runtime patch layer. Module memory is required because Gecko
+     * page config slots are page-controlled through `wrappedJSObject`; folding this
+     * into `getConfig()` preserves host patches across same-module reinitialization.
      */
     let nativeRuntimeConfigPatch = {};
     /**
-     * Resolve the scope through which page-provided configuration is actually
-     * visible. Gecko content scripts see the page window through Xray vision,
-     * which hides page-defined expandos: a host page writing
-     * `window.spatialNavConfig` produces NO readable property on the
-     * extension-world `window`, and every page-provided option silently no-ops
-     * in a real WebExtension install (ATV soak finding, Dec 2026 — long-press
-     * never armed because the threshold never loaded). `wrappedJSObject` is
-     * Gecko's escape hatch; it is undefined in same-world execution (Chromium
-     * lanes, script-injection hosts), where the plain global already IS the
-     * page object.
+     * Resolve where page-provided configuration is visible. Gecko Xray hides page
+     * expandos from the content-script global; `wrappedJSObject` is the page object.
+     * Outside Xray the plain global already is that object.
      */
     function pageConfigScope() {
         const xray = globalScope;
         return xray.wrappedJSObject ?? globalScope;
+    }
+    function writeConfigSlots(merged) {
+        const scope = pageConfigScope();
+        scope.spatialNavConfig = merged;
+        scope.flutterSpatialNavConfig = merged;
+        if (scope !== globalScope) {
+            globalScope.spatialNavConfig = merged;
+            globalScope.flutterSpatialNavConfig = merged;
+        }
     }
     /**
      * Default focus indicator color.
@@ -400,7 +397,8 @@ var SpatialNavigation = (function (exports) {
      * Merges user-provided config with defaults.
      */
     function getConfig() {
-        const rawUserConfig = pageConfigScope().spatialNavConfig || pageConfigScope().flutterSpatialNavConfig || {};
+        const scope = pageConfigScope();
+        const rawUserConfig = scope.spatialNavConfig || scope.flutterSpatialNavConfig || {};
         const userConfig = mergeValidatedConfig(validateUserConfig(rawUserConfig), nativeRuntimeConfigPatch);
         return {
             // Visual styling — numeric values are clamped so malicious config
@@ -516,13 +514,7 @@ var SpatialNavigation = (function (exports) {
         // patches such as { focusGroups: { enabled: true } }: replacing the whole
         // focusGroups object would erase sibling user/default rules.
         const merged = mergeValidatedConfig({ ...existing }, validated);
-        const scope = pageConfigScope();
-        scope.spatialNavConfig = merged;
-        scope.flutterSpatialNavConfig = merged;
-        if (scope !== globalScope) {
-            globalScope.spatialNavConfig = merged;
-            globalScope.flutterSpatialNavConfig = merged;
-        }
+        writeConfigSlots(merged);
         return validated;
     }
     /**
@@ -549,12 +541,8 @@ var SpatialNavigation = (function (exports) {
         return target;
     }
     /**
-     * Validate and retain a trusted native runtime patch in extension-owned module
-     * memory. Returns the validated patch so the caller can also apply it to the
-     * live state snapshot immediately, without a page-controlled config-slot read.
-     *
-     * @internal production callers should use the native `configUpdate` channel;
-     * this helper is exported only for the content-script orchestrator and tests.
+     * Validate and retain a trusted native patch in extension-owned memory.
+     * @internal for the content-script orchestrator and tests.
      */
     function applyNativeRuntimeConfigPatch(config) {
         const validated = validateUserConfig(config);
@@ -1106,13 +1094,7 @@ var SpatialNavigation = (function (exports) {
         }
         const existing = pageConfigScope().spatialNavConfig || pageConfigScope().flutterSpatialNavConfig || {};
         const merged = { ...preset, ...existing, ...overrides };
-        const scope = pageConfigScope();
-        scope.spatialNavConfig = merged;
-        scope.flutterSpatialNavConfig = merged;
-        if (scope !== globalScope) {
-            globalScope.spatialNavConfig = merged;
-            globalScope.flutterSpatialNavConfig = merged;
-        }
+        writeConfigSlots(merged);
         infoLog(log$h, `applied preset "${name}"`, merged);
     }
     // =============================================================================
@@ -12822,13 +12804,8 @@ body *:focus, body *:focus-visible {
     function applyNativeConfigUpdate(config, state) {
         if (!config || typeof config !== 'object' || Array.isArray(config))
             return null;
-        // Re-validate any runtime config push from native, then merge it into
-        // the extension-owned state copy consumed by movement/overlay logic.
-        // Do not round-trip through window config slots here: in a Gecko
-        // WebExtension those slots are page-controlled behind wrappedJSObject,
-        // so a page accessor could intercept the write or the following read and
-        // strip a host patch. After initialization the state config is the
-        // authoritative runtime config; the window slots are pre-init inputs only.
+        // Validate host input, then merge it into extension-owned state. Never
+        // round-trip through page-controlled window config slots after init.
         const validated = applyNativeRuntimeConfigPatch(config);
         state.config = mergeValidatedConfig({ ...state.config }, validated);
         refreshOverlayConfig(state.config, state);
