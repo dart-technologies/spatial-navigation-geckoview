@@ -425,6 +425,12 @@ var SpatialNavigation = (function (exports) {
             // ungated and visible on every tap-to-focus.
             visibilityMode: userConfig.visibilityMode === 'always' ? 'always' : 'hardware-nav-only',
             enableFocusPulse: userConfig.enableFocusPulse === true,
+            // Transport-attribution flag. A malicious page flipping it either way
+            // cannot weaken input security: enabling only adds attribution, and
+            // disabling degrades the page's own input to refused-unattributed at
+            // a strict host. The trusted native patch merges over page config,
+            // so a host-set value wins regardless.
+            preferDirectNativeTransport: userConfig.preferDirectNativeTransport === true,
             // Default to `'scroll'` so a directional press at a viewport
             // boundary on a long page scrolls into view instead of silently
             // dropping the keystroke. Hosts that want the legacy
@@ -606,6 +612,7 @@ var SpatialNavigation = (function (exports) {
         'wrapNavigation',
         'useCSSProperties',
         'enableFocusPulse',
+        'preferDirectNativeTransport',
     ]);
     // Null-prototype lookup so attacker keys like `toString` / `hasOwnProperty`
     // don't resolve to Object.prototype methods via the prototype chain — that
@@ -12429,6 +12436,31 @@ body *:focus, body *:focus-visible {
      * the wrong allowlist candidate.
      */
     class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
+        /**
+         * Transport preference consulted PER MESSAGE at send time. Static truth
+         * comes from the constructor option; the trusted host runtime config
+         * patch (`preferDirectNativeTransport` in the validated config) is
+         * consulted live so a host can enable the direct transport after
+         * construction without rebuilding the adapter — the control-plane
+         * `configUpdate` channel is the documented carrier, and input messages
+         * only start flowing on user interaction, long after install-time
+         * config propagation. A host patch therefore takes effect for every
+         * subsequent outbound message, including already-queued ones.
+         */
+        isDirectTransportPreferred() {
+            if (this.preferDirectNativeTransport)
+                return true;
+            try {
+                return getConfig().preferDirectNativeTransport === true;
+            }
+            catch {
+                // A config-read failure must never break message delivery —
+                // fall back to the relay default (fail-safe for delivery,
+                // and input sent unattributed is refused at strict hosts
+                // rather than misrouted).
+                return false;
+            }
+        }
         constructor(options = {}) {
             super();
             this.id = 'geckoview';
@@ -12568,7 +12600,7 @@ body *:focus, body *:focus-visible {
             // with no rejection, so it is used only on explicit opt-in or when it
             // is the only transport that exists at all.
             const chain = [];
-            if (this.preferDirectNativeTransport && directAvailable) {
+            if (this.isDirectTransportPreferred() && directAvailable) {
                 chain.push({ name: 'direct-native', attempt: () => this.attemptDirectNative(fullMessage) });
             }
             if (relayAvailable) {
