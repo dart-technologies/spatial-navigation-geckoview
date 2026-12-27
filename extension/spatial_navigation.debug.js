@@ -558,7 +558,7 @@ var SpatialNavigation = (function (exports) {
      * @internal for the content-script orchestrator and tests.
      */
     function applyNativeRuntimeConfigPatch(config) {
-        const validated = validateUserConfig(config);
+        const validated = validateUserConfig(config, { includeHostOnlyKeys: true });
         nativeRuntimeConfigPatch = mergeValidatedConfig({ ...nativeRuntimeConfigPatch }, validated);
         return validated;
     }
@@ -922,7 +922,23 @@ var SpatialNavigation = (function (exports) {
         // :has()/escape/comment attacks already defeated elsewhere in this file.
         return !hasHighComplexitySelector(value);
     }
-    function validateUserConfig(input) {
+    /**
+     * Keys honored ONLY from the trusted native runtime patch layer
+     * (`applyNativeRuntimeConfigPatch`), never from page-supplied config.
+     *
+     * `preferDirectNativeTransport` selects which native delegate surface
+     * receives page-originated input. A host with only extension-level
+     * delegates has no session transport: direct sends can stay pending
+     * indefinitely with no rejection, so a page able to flip the preference
+     * could black-hole every `focusExit`/`simulateClick` the host would
+     * otherwise receive through the working relay — a degradation primitive
+     * the page does not otherwise possess (input generation is driven by the
+     * extension's own trusted logic, not page handlers). Transport selection
+     * is therefore host trust-domain configuration, exactly like the native
+     * patch channel itself.
+     */
+    const HOST_ONLY_KEYS = new Set(['preferDirectNativeTransport']);
+    function validateUserConfig(input, options = {}) {
         const out = {};
         if (!input || typeof input !== 'object' || Array.isArray(input)) {
             return out;
@@ -939,6 +955,12 @@ var SpatialNavigation = (function (exports) {
         for (const key of keys.slice(0, MAX_TOP_LEVEL_KEYS)) {
             const value = obj[key];
             const logKey = boundedLogKey(key);
+            if (HOST_ONLY_KEYS.has(key) && options.includeHostOnlyKeys !== true) {
+                if (key in obj) {
+                    log$h.warn(`config.${logKey}: host-only key in untrusted config — ignored`);
+                }
+                continue;
+            }
             if (STRING_KEYS.has(key)) {
                 if (typeof value === 'string' &&
                     value.length <= STRING_MAX_LENGTH &&
@@ -12567,9 +12589,24 @@ body *:focus, body *:focus-visible {
                 return false;
             }
             const fullMessage = validation.message;
+            // Resolve transport availability BEFORE the persistent-port fast path:
+            // the port is opened under the direct-transport preference, and a later
+            // runtime opt-out (configUpdate preferDirectNativeTransport:false) must
+            // reroute outbound sends back to the relay. The port itself stays open
+            // — native-initiated inbound traffic may still arrive on it — but
+            // outbound honors the live preference rather than the preference that
+            // happened to hold when the port was established.
+            const b = getBrowser();
+            const runtime = b?.runtime;
+            const directAvailable = typeof runtime?.sendNativeMessage === 'function';
+            const relayAvailable = typeof runtime?.sendMessage === 'function';
             // Prefer the persistent native port once it exists. It is opened only
             // after probe-and-lock has selected the registered allowlisted host.
-            if (this.port) {
+            // When the preference has since reverted to relay and the relay exists,
+            // fall through to the transport chain instead; when the relay does not
+            // exist the port remains the only working transport regardless of
+            // preference.
+            if (this.port && (this.isDirectTransportPreferred() || !relayAvailable)) {
                 try {
                     this.port.postMessage(fullMessage);
                     return true;
@@ -12579,10 +12616,6 @@ body *:focus, body *:focus-visible {
                     this.port = null;
                 }
             }
-            const b = getBrowser();
-            const runtime = b?.runtime;
-            const directAvailable = typeof runtime?.sendNativeMessage === 'function';
-            const relayAvailable = typeof runtime?.sendMessage === 'function';
             // Transport order. The background relay reaches the EXTENSION-level
             // message delegate — the one the documented integration registers —
             // so it is the default. The direct session transport reaches the

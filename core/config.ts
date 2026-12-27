@@ -565,7 +565,7 @@ export function mergeValidatedConfig<T extends PartialSpatialNavConfig>(
  * @internal for the content-script orchestrator and tests.
  */
 export function applyNativeRuntimeConfigPatch(config: unknown): PartialSpatialNavConfig {
-    const validated = validateUserConfig(config);
+    const validated = validateUserConfig(config, { includeHostOnlyKeys: true });
     nativeRuntimeConfigPatch = mergeValidatedConfig({ ...nativeRuntimeConfigPatch }, validated);
     return validated;
 }
@@ -938,7 +938,27 @@ function isValidRestingSelector(value: string): boolean {
     return !hasHighComplexitySelector(value);
 }
 
-export function validateUserConfig(input: unknown): PartialSpatialNavConfig {
+/**
+ * Keys honored ONLY from the trusted native runtime patch layer
+ * (`applyNativeRuntimeConfigPatch`), never from page-supplied config.
+ *
+ * `preferDirectNativeTransport` selects which native delegate surface
+ * receives page-originated input. A host with only extension-level
+ * delegates has no session transport: direct sends can stay pending
+ * indefinitely with no rejection, so a page able to flip the preference
+ * could black-hole every `focusExit`/`simulateClick` the host would
+ * otherwise receive through the working relay — a degradation primitive
+ * the page does not otherwise possess (input generation is driven by the
+ * extension's own trusted logic, not page handlers). Transport selection
+ * is therefore host trust-domain configuration, exactly like the native
+ * patch channel itself.
+ */
+const HOST_ONLY_KEYS = new Set(['preferDirectNativeTransport']);
+
+export function validateUserConfig(
+    input: unknown,
+    options: { includeHostOnlyKeys?: boolean } = {}
+): PartialSpatialNavConfig {
     const out: PartialSpatialNavConfig = {};
     if (!input || typeof input !== 'object' || Array.isArray(input)) {
         return out;
@@ -958,6 +978,13 @@ export function validateUserConfig(input: unknown): PartialSpatialNavConfig {
     for (const key of keys.slice(0, MAX_TOP_LEVEL_KEYS)) {
         const value = obj[key];
         const logKey = boundedLogKey(key);
+
+        if (HOST_ONLY_KEYS.has(key) && options.includeHostOnlyKeys !== true) {
+            if (key in obj) {
+                log.warn(`config.${logKey}: host-only key in untrusted config — ignored`);
+            }
+            continue;
+        }
 
         if (STRING_KEYS.has(key)) {
             if (

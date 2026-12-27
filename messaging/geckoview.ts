@@ -284,9 +284,25 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
         }
         const fullMessage = validation.message;
 
+        // Resolve transport availability BEFORE the persistent-port fast path:
+        // the port is opened under the direct-transport preference, and a later
+        // runtime opt-out (configUpdate preferDirectNativeTransport:false) must
+        // reroute outbound sends back to the relay. The port itself stays open
+        // — native-initiated inbound traffic may still arrive on it — but
+        // outbound honors the live preference rather than the preference that
+        // happened to hold when the port was established.
+        const b = getBrowser();
+        const runtime = b?.runtime;
+        const directAvailable = typeof runtime?.sendNativeMessage === 'function';
+        const relayAvailable = typeof runtime?.sendMessage === 'function';
+
         // Prefer the persistent native port once it exists. It is opened only
         // after probe-and-lock has selected the registered allowlisted host.
-        if (this.port) {
+        // When the preference has since reverted to relay and the relay exists,
+        // fall through to the transport chain instead; when the relay does not
+        // exist the port remains the only working transport regardless of
+        // preference.
+        if (this.port && (this.isDirectTransportPreferred() || !relayAvailable)) {
             try {
                 this.port.postMessage(fullMessage);
                 return true;
@@ -301,11 +317,6 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
                 this.port = null;
             }
         }
-
-        const b = getBrowser();
-        const runtime = b?.runtime;
-        const directAvailable = typeof runtime?.sendNativeMessage === 'function';
-        const relayAvailable = typeof runtime?.sendMessage === 'function';
 
         // Transport order. The background relay reaches the EXTENSION-level
         // message delegate — the one the documented integration registers —

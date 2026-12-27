@@ -139,6 +139,32 @@ adapter into the session transport (`new GeckoViewMessagingAdapter({ preferDirec
 or the factory's `preferDirectNativeTransport` option). The documented
 extension-level integration needs no such option.
 
+**Bootstrap contract for the session transport.** There are two enablement
+paths, and they differ in what the host must provide:
+
+1. **Static opt-in** (constructor/factory option, or embedding applications
+   that build their own adapter): works with session-level delegates alone.
+   Use this when your host registers _only_ session-level delegates — the
+   relay never reaches such a host, so runtime enablement can never boot
+   strap itself there.
+2. **Runtime opt-in** (`configUpdate` with `preferDirectNativeTransport: true`
+   — re-pushed on each frame init for convergence): requires the
+   extension-level delegate to answer initialization first. The content
+   script's first `spatialNavInit` travels the relay to the extension-level
+   delegate; only after that probe succeeds does the control plane open for
+   the host to push the patch. Hosts that want per-session input attribution
+   (multi-view routing) typically register _both_ delegates: the
+   extension-level one for the bootstrap/control plane, session-level ones
+   for attributed input.
+
+The key is **host trust-domain configuration**: it is honored only in the
+trusted native patch channel, never in page-supplied `spatialNavConfig` — a
+visited page must not select which native surface receives input (on
+extension-only hosts, direct sends can black-hole indefinitely, so a
+page-controlled flip would silently degrade input delivery). Runtime
+opt-out (`false`) is honored live: established direct ports stay open for
+inbound traffic but outbound reroutes to the relay.
+
 ### Web Page Configuration
 
 ```html

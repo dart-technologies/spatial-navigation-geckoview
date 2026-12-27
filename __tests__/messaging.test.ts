@@ -501,6 +501,103 @@ describe('GeckoViewMessagingAdapter', () => {
         }
     });
 
+    test('runtime opt-out reroutes established-port sends back to the relay', async () => {
+        // PR #84 review BUG finding: once the direct transport established the
+        // persistent native port, the port fast-path ran before the transport
+        // selector, so a later configUpdate preferDirectNativeTransport:false
+        // was silently ignored — outbound kept flowing to the session delegate
+        // the host just opted out of. The port stays open for inbound, but
+        // outbound must honor the live preference.
+        resetNativeRuntimeConfigPatchForTests();
+        try {
+            const port = makePort();
+            let relayAttempts = 0;
+            applyNativeRuntimeConfigPatch({ preferDirectNativeTransport: true });
+            await withMockBrowser(
+                {
+                    sendNativeMessage: async () => undefined,
+                    connectNative: () => port,
+                    sendMessage: async () => {
+                        relayAttempts++;
+                        return { success: true };
+                    },
+                },
+                async () => {
+                    const a = productionWiredAdapter();
+                    await a.connect();
+                    await unlockNativePort(a);
+                    // The unlock send itself rides the one-shot channel; the
+                    // persistent port is established asynchronously underneath
+                    // it, so the NEXT send is the first port-carried one.
+                    assert.equal(a.send(validInit()), true);
+                    await settle();
+                    await settle();
+                    assert.equal(port.sent.length, 1, 'opted-in sends use the established port');
+                    const relayAtOptIn = relayAttempts;
+
+                    applyNativeRuntimeConfigPatch({ preferDirectNativeTransport: false });
+                    assert.equal(a.send(validInit()), true);
+                    await settle();
+                    await settle();
+                    assert.equal(port.sent.length, 1, 'post-opt-out sends must bypass the direct port');
+                    assert.ok(
+                        relayAttempts > relayAtOptIn,
+                        'post-opt-out sends must route through the relay'
+                    );
+
+                    // And back: re-opting-in restores the port path without a rebuild.
+                    applyNativeRuntimeConfigPatch({ preferDirectNativeTransport: true });
+                    assert.equal(a.send(validInit()), true);
+                    await settle();
+                    await settle();
+                    assert.equal(port.sent.length, 2, 're-opt-in restores the established port path');
+                    a.disconnect();
+                }
+            );
+        } finally {
+            resetNativeRuntimeConfigPatchForTests();
+        }
+    });
+
+    test('established port remains the transport when relay does not exist, regardless of opt-out', async () => {
+        // Boundary control for the opt-out fix: on a host with no extension-level
+        // delegate the relay does not exist, so the direct port is the only
+        // working transport — opt-out must not strand delivery entirely.
+        resetNativeRuntimeConfigPatchForTests();
+        try {
+            const port = makePort();
+            applyNativeRuntimeConfigPatch({ preferDirectNativeTransport: true });
+            await withMockBrowser(
+                {
+                    sendNativeMessage: async () => undefined,
+                    connectNative: () => port,
+                },
+                async () => {
+                    const a = productionWiredAdapter();
+                    await a.connect();
+                    await unlockNativePort(a);
+                    assert.equal(a.send(validInit()), true);
+                    await settle();
+                    await settle();
+                    assert.equal(port.sent.length, 1, 'harness check: send reaches the established port');
+
+                    applyNativeRuntimeConfigPatch({ preferDirectNativeTransport: false });
+                    assert.equal(a.send(validInit()), true);
+                    await settle();
+                    await settle();
+                    assert.equal(
+                        port.sent.length,
+                        2,
+                        'with no relay available the port remains the only transport'
+                    );
+                    a.disconnect();
+                }
+            );
+        } finally {
+            resetNativeRuntimeConfigPatchForTests();
+        }
+    });
+
     test('non-boolean patch values are rejected by validation and never enable direct transport', async () => {
         resetNativeRuntimeConfigPatchForTests();
         try {
