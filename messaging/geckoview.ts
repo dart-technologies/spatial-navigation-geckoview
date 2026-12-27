@@ -42,6 +42,7 @@ import { BaseMessagingAdapter } from './adapter';
 import { createLogger, debugLog, warnThrottled } from '../utils/logger';
 import { createNativeSender } from './native-host';
 import { isValidInboundMessage, sanitizeOutboundMessage } from './schema';
+import { getConfig } from '../core/config';
 import { INBOUND_PIPE_NAME } from './types';
 import type { OutboundMessage, InboundMessage } from './types';
 
@@ -124,6 +125,30 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
      * transport never reaches.
      */
     private readonly preferDirectNativeTransport: boolean;
+
+    /**
+     * Transport preference consulted PER MESSAGE at send time. Static truth
+     * comes from the constructor option; the trusted host runtime config
+     * patch (`preferDirectNativeTransport` in the validated config) is
+     * consulted live so a host can enable the direct transport after
+     * construction without rebuilding the adapter — the control-plane
+     * `configUpdate` channel is the documented carrier, and input messages
+     * only start flowing on user interaction, long after install-time
+     * config propagation. A host patch therefore takes effect for every
+     * subsequent outbound message, including already-queued ones.
+     */
+    private isDirectTransportPreferred(): boolean {
+        if (this.preferDirectNativeTransport) return true;
+        try {
+            return getConfig().preferDirectNativeTransport === true;
+        } catch {
+            // A config-read failure must never break message delivery —
+            // fall back to the relay default (fail-safe for delivery,
+            // and input sent unattributed is refused at strict hosts
+            // rather than misrouted).
+            return false;
+        }
+    }
 
     /**
      * Fired when the inbound relay pipe reopens after a drop. The pipe only
@@ -284,7 +309,7 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
         // with no rejection, so it is used only on explicit opt-in or when it
         // is the only transport that exists at all.
         const chain: Array<{ name: string; attempt: () => Promise<void> }> = [];
-        if (this.preferDirectNativeTransport && directAvailable) {
+        if (this.isDirectTransportPreferred() && directAvailable) {
             chain.push({ name: 'direct-native', attempt: () => this.attemptDirectNative(fullMessage) });
         }
         if (relayAvailable) {

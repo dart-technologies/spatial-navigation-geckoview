@@ -119,6 +119,25 @@ export interface SpatialNavConfig {
      */
     enableFocusPulse: boolean;
     /**
+     * Prefer the direct session-level native transport
+     * (content-script `sendNativeMessage` / `connectNative`, which reach the
+     * host's SESSION-level message delegate with positive `sender.session`
+     * attribution) over the extension background relay for outbound messages.
+     *
+     * SECURITY: this is the transport that makes per-session input routing
+     * possible — relayed messages arrive at the extension-level delegate
+     * with no session attribution, so a multi-view host cannot tell which
+     * view they belong to and must drop them. Hosts that register a
+     * session-level delegate should set this via the trusted native runtime
+     * config patch (the `configUpdate` channel); it must NOT be enabled for
+     * hosts that only register the extension-level delegate — direct sends
+     * can then stay pending indefinitely with no rejection.
+     *
+     * Default `false` (relay-first) because the documented integration
+     * registers the extension-level delegate only.
+     */
+    preferDirectNativeTransport: boolean;
+    /**
      * Behaviour when a directional press reaches a boundary. See
      * [BoundaryScrollBehavior]. Defaults to `'scroll'` as of v3.1.0 so a
      * directional press at the viewport edge of a long page scrolls into
@@ -385,6 +404,12 @@ export function getConfig(): SpatialNavConfig {
         // ungated and visible on every tap-to-focus.
         visibilityMode: userConfig.visibilityMode === 'always' ? 'always' : 'hardware-nav-only',
         enableFocusPulse: userConfig.enableFocusPulse === true,
+        // Transport-attribution flag. A malicious page flipping it either way
+        // cannot weaken input security: enabling only adds attribution, and
+        // disabling degrades the page's own input to refused-unattributed at
+        // a strict host. The trusted native patch merges over page config,
+        // so a host-set value wins regardless.
+        preferDirectNativeTransport: userConfig.preferDirectNativeTransport === true,
         // Default to `'scroll'` so a directional press at a viewport
         // boundary on a long page scrolls into view instead of silently
         // dropping the keystroke. Hosts that want the legacy
@@ -600,6 +625,7 @@ const BOOLEAN_KEYS = new Set([
     'wrapNavigation',
     'useCSSProperties',
     'enableFocusPulse',
+    'preferDirectNativeTransport',
 ]);
 // Null-prototype lookup so attacker keys like `toString` / `hasOwnProperty`
 // don't resolve to Object.prototype methods via the prototype chain — that

@@ -18,6 +18,7 @@ import {
 } from '../messaging';
 import type { OutboundMessage, InboundMessage } from '../messaging';
 import { sanitizeOutboundMessage } from '../messaging/schema';
+import { applyNativeRuntimeConfigPatch, resetNativeRuntimeConfigPatchForTests } from '../core/config';
 
 // ---------------------------------------------------------------------------
 // Test harness
@@ -375,6 +376,148 @@ describe('GeckoViewMessagingAdapter', () => {
                 a.disconnect();
             }
         );
+    });
+
+    test('trusted config patch enables the direct transport without constructor opt-in', async () => {
+        // FGV-S-04 upstream half: a host that registers session-level
+        // delegates enables the attributed transport through the validated
+        // config patch channel rather than constructor wiring — the adapter
+        // must consult the live patch per send.
+        resetNativeRuntimeConfigPatchForTests();
+        try {
+            applyNativeRuntimeConfigPatch({ preferDirectNativeTransport: true });
+            let directAttempts = 0;
+            let relayAttempts = 0;
+            await withMockBrowser(
+                {
+                    sendNativeMessage: async () => {
+                        directAttempts++;
+                        return undefined;
+                    },
+                    sendMessage: async () => {
+                        relayAttempts++;
+                        return { success: true };
+                    },
+                },
+                async () => {
+                    const a = new GeckoViewMessagingAdapter();
+                    await a.connect();
+                    assert.equal(a.send(validInit()), true);
+                    await settle();
+                    await settle();
+                    assert.ok(directAttempts > 0, 'patched config must prefer the direct transport');
+                    assert.equal(relayAttempts, 0, 'relay must not duplicate a successful direct send');
+                    a.disconnect();
+                }
+            );
+        } finally {
+            resetNativeRuntimeConfigPatchForTests();
+        }
+    });
+
+    test('absent config patch keeps the relay-first default', async () => {
+        resetNativeRuntimeConfigPatchForTests();
+        let directAttempts = 0;
+        let relayAttempts = 0;
+        await withMockBrowser(
+            {
+                sendNativeMessage: async () => {
+                    directAttempts++;
+                    return undefined;
+                },
+                sendMessage: async () => {
+                    relayAttempts++;
+                    return { success: true };
+                },
+            },
+            async () => {
+                const a = new GeckoViewMessagingAdapter();
+                await a.connect();
+                assert.equal(a.send(validInit()), true);
+                await settle();
+                await settle();
+                assert.ok(relayAttempts > 0, 'default must prefer the relay transport');
+                assert.equal(directAttempts, 0, 'direct must not be attempted before the relay by default');
+                a.disconnect();
+            }
+        );
+    });
+
+    test('config patch applied after construction takes effect for subsequent sends', async () => {
+        // The control-plane configUpdate lands after adapter construction in
+        // every real deployment — the consult must be per-send, not cached.
+        resetNativeRuntimeConfigPatchForTests();
+        try {
+            let directAttempts = 0;
+            let relayAttempts = 0;
+            await withMockBrowser(
+                {
+                    sendNativeMessage: async () => {
+                        directAttempts++;
+                        return undefined;
+                    },
+                    sendMessage: async () => {
+                        relayAttempts++;
+                        return { success: true };
+                    },
+                },
+                async () => {
+                    const a = new GeckoViewMessagingAdapter();
+                    await a.connect();
+                    assert.equal(a.send(validInit()), true);
+                    await settle();
+                    await settle();
+                    assert.equal(directAttempts, 0, 'pre-patch sends use the relay');
+                    const relayBefore = relayAttempts;
+                    assert.ok(relayBefore > 0);
+
+                    applyNativeRuntimeConfigPatch({ preferDirectNativeTransport: true });
+                    assert.equal(a.send(validInit()), true);
+                    await settle();
+                    await settle();
+                    assert.ok(directAttempts > 0, 'post-patch sends must prefer the direct transport');
+                    assert.equal(relayAttempts, relayBefore, 'relay must not duplicate the patched send');
+                    a.disconnect();
+                }
+            );
+        } finally {
+            resetNativeRuntimeConfigPatchForTests();
+        }
+    });
+
+    test('non-boolean patch values are rejected by validation and never enable direct transport', async () => {
+        resetNativeRuntimeConfigPatchForTests();
+        try {
+            // Truthy non-boolean: the validator must drop it (validated output
+            // omits the key), so the transport stays relay-first.
+            applyNativeRuntimeConfigPatch({ preferDirectNativeTransport: 1 as unknown as boolean });
+            let directAttempts = 0;
+            let relayAttempts = 0;
+            await withMockBrowser(
+                {
+                    sendNativeMessage: async () => {
+                        directAttempts++;
+                        return undefined;
+                    },
+                    sendMessage: async () => {
+                        relayAttempts++;
+                        return { success: true };
+                    },
+                },
+                async () => {
+                    const a = new GeckoViewMessagingAdapter();
+                    await a.connect();
+                    assert.equal(a.send(validInit()), true);
+                    await settle();
+                    await settle();
+                    assert.ok(relayAttempts > 0, 'invalid patch must not change the transport');
+                    assert.equal(directAttempts, 0);
+                    a.disconnect();
+                }
+            );
+        } finally {
+            resetNativeRuntimeConfigPatchForTests();
+        }
     });
 
     test('successful native send resets the retry backoff counter', async () => {
