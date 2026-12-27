@@ -575,6 +575,22 @@ export function resetNativeRuntimeConfigPatchForTests(): void {
     nativeRuntimeConfigPatch = {};
 }
 
+/**
+ * Read a boolean host patch flag straight from extension-owned memory —
+ * NEVER through the merged `getConfig()` view. The merged view reads
+ * page-controlled config first, and a hostile page object (throwing getter,
+ * throwing Proxy) can make that read throw; a transport probe built on the
+ * merged view would then fail open to the unattributed relay even when the
+ * host explicitly opted in — a page-controlled loss of session attribution
+ * (PR #84 review, second-round SEC finding). The patch layer lives in
+ * module memory the page cannot reach, so this read cannot be corrupted.
+ *
+ * @internal for the messaging composition root in main.ts and tests.
+ */
+export function isHostPatchFlagEnabled(key: 'preferDirectNativeTransport'): boolean {
+    return nativeRuntimeConfigPatch[key] === true;
+}
+
 // =============================================================================
 // Validation
 // =============================================================================

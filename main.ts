@@ -22,6 +22,7 @@ import {
     getConfig,
     directionByName,
     applyNativeRuntimeConfigPatch,
+    isHostPatchFlagEnabled,
     mergeValidatedConfig,
     type DirectionName,
     type PartialSpatialNavConfig,
@@ -142,7 +143,8 @@ function connectMessaging(state: SpatialNavState): MessagingAdapter {
                   // host pushing `preferDirectNativeTransport` through the
                   // trusted configUpdate patch takes effect without a
                   // rebuild or reconnect.
-                  dynamicDirectTransportPreference: () => getConfig().preferDirectNativeTransport === true,
+                  dynamicDirectTransportPreference: () =>
+                      isHostPatchFlagEnabled('preferDirectNativeTransport'),
               })
             : new NoopMessagingAdapter();
     messagingAdapter = adapter;

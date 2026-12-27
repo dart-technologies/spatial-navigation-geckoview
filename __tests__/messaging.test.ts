@@ -21,7 +21,7 @@ import { sanitizeOutboundMessage } from '../messaging/schema';
 import {
     applyNativeRuntimeConfigPatch,
     resetNativeRuntimeConfigPatchForTests,
-    getConfig,
+    isHostPatchFlagEnabled,
 } from '../core/config';
 
 /**
@@ -32,7 +32,7 @@ import {
  */
 function productionWiredAdapter(): GeckoViewMessagingAdapter {
     return new GeckoViewMessagingAdapter({
-        dynamicDirectTransportPreference: () => getConfig().preferDirectNativeTransport === true,
+        dynamicDirectTransportPreference: () => isHostPatchFlagEnabled('preferDirectNativeTransport'),
     });
 }
 
