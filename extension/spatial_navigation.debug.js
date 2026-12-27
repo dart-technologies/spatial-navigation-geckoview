@@ -12436,25 +12436,14 @@ body *:focus, body *:focus-visible {
      * the wrong allowlist candidate.
      */
     class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
-        /**
-         * Transport preference consulted PER MESSAGE at send time. Static truth
-         * comes from the constructor option; the trusted host runtime config
-         * patch (`preferDirectNativeTransport` in the validated config) is
-         * consulted live so a host can enable the direct transport after
-         * construction without rebuilding the adapter — the control-plane
-         * `configUpdate` channel is the documented carrier, and input messages
-         * only start flowing on user interaction, long after install-time
-         * config propagation. A host patch therefore takes effect for every
-         * subsequent outbound message, including already-queued ones.
-         */
         isDirectTransportPreferred() {
             if (this.preferDirectNativeTransport)
                 return true;
             try {
-                return getConfig().preferDirectNativeTransport === true;
+                return this.dynamicDirectTransportPreference?.() === true;
             }
             catch {
-                // A config-read failure must never break message delivery —
+                // A probe failure must never break message delivery —
                 // fall back to the relay default (fail-safe for delivery,
                 // and input sent unattributed is refused at strict hosts
                 // rather than misrouted).
@@ -12479,6 +12468,7 @@ body *:focus, body *:focus-visible {
             this.sendToNative = createNativeSender();
             this.preferDirectNativeTransport = options.preferDirectNativeTransport === true;
             this.onInboundPipeReconnected = options.onInboundPipeReconnected;
+            this.dynamicDirectTransportPreference = options.dynamicDirectTransportPreference;
         }
         isAvailable() {
             const b = getBrowser();
@@ -13243,6 +13233,13 @@ body *:focus, body *:focus-visible {
                         timestamp: Date.now(),
                     });
                 },
+                // Live transport consult. The composition root owns the
+                // config dependency so the messaging bundle stays
+                // graph-neutral; the adapter calls this per send, so a
+                // host pushing `preferDirectNativeTransport` through the
+                // trusted configUpdate patch takes effect without a
+                // rebuild or reconnect.
+                dynamicDirectTransportPreference: () => getConfig().preferDirectNativeTransport === true,
             })
             : new NoopMessagingAdapter();
         messagingAdapter = adapter;

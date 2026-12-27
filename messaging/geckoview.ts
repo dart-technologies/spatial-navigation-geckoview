@@ -42,7 +42,6 @@ import { BaseMessagingAdapter } from './adapter';
 import { createLogger, debugLog, warnThrottled } from '../utils/logger';
 import { createNativeSender } from './native-host';
 import { isValidInboundMessage, sanitizeOutboundMessage } from './schema';
-import { getConfig } from '../core/config';
 import { INBOUND_PIPE_NAME } from './types';
 import type { OutboundMessage, InboundMessage } from './types';
 
@@ -127,22 +126,23 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
     private readonly preferDirectNativeTransport: boolean;
 
     /**
-     * Transport preference consulted PER MESSAGE at send time. Static truth
-     * comes from the constructor option; the trusted host runtime config
-     * patch (`preferDirectNativeTransport` in the validated config) is
-     * consulted live so a host can enable the direct transport after
-     * construction without rebuilding the adapter — the control-plane
-     * `configUpdate` channel is the documented carrier, and input messages
-     * only start flowing on user interaction, long after install-time
-     * config propagation. A host patch therefore takes effect for every
-     * subsequent outbound message, including already-queued ones.
+     * Dynamic transport-preference probe injected by the composition root
+     * (main.ts), which owns the config dependency. Injection keeps this
+     * module graph-neutral: the messaging entry bundle must not drag the
+     * whole config module in for one boolean consult (a 10K regression for
+     * messaging-only consumers). Consulted PER MESSAGE at send time so a
+     * host enabling the transport through the control-plane `configUpdate`
+     * channel takes effect for every subsequent outbound message, including
+     * already-queued ones.
      */
+    private readonly dynamicDirectTransportPreference: (() => boolean) | undefined;
+
     private isDirectTransportPreferred(): boolean {
         if (this.preferDirectNativeTransport) return true;
         try {
-            return getConfig().preferDirectNativeTransport === true;
+            return this.dynamicDirectTransportPreference?.() === true;
         } catch {
-            // A config-read failure must never break message delivery —
+            // A probe failure must never break message delivery —
             // fall back to the relay default (fail-safe for delivery,
             // and input sent unattributed is refused at strict hosts
             // rather than misrouted).
@@ -164,11 +164,16 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
     private pipeHasConnected = false;
 
     constructor(
-        options: { preferDirectNativeTransport?: boolean; onInboundPipeReconnected?: () => void } = {}
+        options: {
+            preferDirectNativeTransport?: boolean;
+            onInboundPipeReconnected?: () => void;
+            dynamicDirectTransportPreference?: () => boolean;
+        } = {}
     ) {
         super();
         this.preferDirectNativeTransport = options.preferDirectNativeTransport === true;
         this.onInboundPipeReconnected = options.onInboundPipeReconnected;
+        this.dynamicDirectTransportPreference = options.dynamicDirectTransportPreference;
     }
 
     /** Probe-and-lock sender over the hard-coded native-app-id allowlist. */

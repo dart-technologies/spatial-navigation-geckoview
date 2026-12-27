@@ -136,6 +136,13 @@ function connectMessaging(state: SpatialNavState): MessagingAdapter {
                           timestamp: Date.now(),
                       });
                   },
+                  // Live transport consult. The composition root owns the
+                  // config dependency so the messaging bundle stays
+                  // graph-neutral; the adapter calls this per send, so a
+                  // host pushing `preferDirectNativeTransport` through the
+                  // trusted configUpdate patch takes effect without a
+                  // rebuild or reconnect.
+                  dynamicDirectTransportPreference: () => getConfig().preferDirectNativeTransport === true,
               })
             : new NoopMessagingAdapter();
     messagingAdapter = adapter;

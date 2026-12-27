@@ -18,7 +18,23 @@ import {
 } from '../messaging';
 import type { OutboundMessage, InboundMessage } from '../messaging';
 import { sanitizeOutboundMessage } from '../messaging/schema';
-import { applyNativeRuntimeConfigPatch, resetNativeRuntimeConfigPatchForTests } from '../core/config';
+import {
+    applyNativeRuntimeConfigPatch,
+    resetNativeRuntimeConfigPatchForTests,
+    getConfig,
+} from '../core/config';
+
+/**
+ * Construct the adapter the way main.ts does in production: the dynamic
+ * transport preference is injected by the composition root so the messaging
+ * bundle stays graph-neutral. Tests exercising config-driven transport
+ * selection must use this wiring — a bare adapter has no config consult.
+ */
+function productionWiredAdapter(): GeckoViewMessagingAdapter {
+    return new GeckoViewMessagingAdapter({
+        dynamicDirectTransportPreference: () => getConfig().preferDirectNativeTransport === true,
+    });
+}
 
 // ---------------------------------------------------------------------------
 // Test harness
@@ -400,7 +416,7 @@ describe('GeckoViewMessagingAdapter', () => {
                     },
                 },
                 async () => {
-                    const a = new GeckoViewMessagingAdapter();
+                    const a = productionWiredAdapter();
                     await a.connect();
                     assert.equal(a.send(validInit()), true);
                     await settle();
@@ -431,7 +447,7 @@ describe('GeckoViewMessagingAdapter', () => {
                 },
             },
             async () => {
-                const a = new GeckoViewMessagingAdapter();
+                const a = productionWiredAdapter();
                 await a.connect();
                 assert.equal(a.send(validInit()), true);
                 await settle();
@@ -462,7 +478,7 @@ describe('GeckoViewMessagingAdapter', () => {
                     },
                 },
                 async () => {
-                    const a = new GeckoViewMessagingAdapter();
+                    const a = productionWiredAdapter();
                     await a.connect();
                     assert.equal(a.send(validInit()), true);
                     await settle();
@@ -505,7 +521,7 @@ describe('GeckoViewMessagingAdapter', () => {
                     },
                 },
                 async () => {
-                    const a = new GeckoViewMessagingAdapter();
+                    const a = productionWiredAdapter();
                     await a.connect();
                     assert.equal(a.send(validInit()), true);
                     await settle();
