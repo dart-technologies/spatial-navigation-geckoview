@@ -126,6 +126,31 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
     private readonly preferDirectNativeTransport: boolean;
 
     /**
+     * Dynamic transport-preference probe injected by the composition root
+     * (main.ts), which owns the config dependency. Injection keeps this
+     * module graph-neutral: the messaging entry bundle must not drag the
+     * whole config module in for one boolean consult (a 10K regression for
+     * messaging-only consumers). Consulted PER MESSAGE at send time so a
+     * host enabling the transport through the control-plane `configUpdate`
+     * channel takes effect for every subsequent outbound message, including
+     * already-queued ones.
+     */
+    private readonly dynamicDirectTransportPreference: (() => boolean) | undefined;
+
+    private isDirectTransportPreferred(): boolean {
+        if (this.preferDirectNativeTransport) return true;
+        try {
+            return this.dynamicDirectTransportPreference?.() === true;
+        } catch {
+            // A probe failure must never break message delivery —
+            // fall back to the relay default (fail-safe for delivery,
+            // and input sent unattributed is refused at strict hosts
+            // rather than misrouted).
+            return false;
+        }
+    }
+
+    /**
      * Fired when the inbound relay pipe reopens after a drop. The pipe only
      * drops when the non-persistent background died — and a fresh background
      * has no probe-lock, so native-initiated commands silently stop arriving
@@ -139,11 +164,16 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
     private pipeHasConnected = false;
 
     constructor(
-        options: { preferDirectNativeTransport?: boolean; onInboundPipeReconnected?: () => void } = {}
+        options: {
+            preferDirectNativeTransport?: boolean;
+            onInboundPipeReconnected?: () => void;
+            dynamicDirectTransportPreference?: () => boolean;
+        } = {}
     ) {
         super();
         this.preferDirectNativeTransport = options.preferDirectNativeTransport === true;
         this.onInboundPipeReconnected = options.onInboundPipeReconnected;
+        this.dynamicDirectTransportPreference = options.dynamicDirectTransportPreference;
     }
 
     /** Probe-and-lock sender over the hard-coded native-app-id allowlist. */
@@ -254,9 +284,25 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
         }
         const fullMessage = validation.message;
 
+        // Resolve transport availability BEFORE the persistent-port fast path:
+        // the port is opened under the direct-transport preference, and a later
+        // runtime opt-out (configUpdate preferDirectNativeTransport:false) must
+        // reroute outbound sends back to the relay. The port itself stays open
+        // — native-initiated inbound traffic may still arrive on it — but
+        // outbound honors the live preference rather than the preference that
+        // happened to hold when the port was established.
+        const b = getBrowser();
+        const runtime = b?.runtime;
+        const directAvailable = typeof runtime?.sendNativeMessage === 'function';
+        const relayAvailable = typeof runtime?.sendMessage === 'function';
+
         // Prefer the persistent native port once it exists. It is opened only
         // after probe-and-lock has selected the registered allowlisted host.
-        if (this.port) {
+        // When the preference has since reverted to relay and the relay exists,
+        // fall through to the transport chain instead; when the relay does not
+        // exist the port remains the only working transport regardless of
+        // preference.
+        if (this.port && (this.isDirectTransportPreferred() || !relayAvailable)) {
             try {
                 this.port.postMessage(fullMessage);
                 return true;
@@ -272,11 +318,6 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
             }
         }
 
-        const b = getBrowser();
-        const runtime = b?.runtime;
-        const directAvailable = typeof runtime?.sendNativeMessage === 'function';
-        const relayAvailable = typeof runtime?.sendMessage === 'function';
-
         // Transport order. The background relay reaches the EXTENSION-level
         // message delegate — the one the documented integration registers —
         // so it is the default. The direct session transport reaches the
@@ -284,7 +325,7 @@ export class GeckoViewMessagingAdapter extends BaseMessagingAdapter {
         // with no rejection, so it is used only on explicit opt-in or when it
         // is the only transport that exists at all.
         const chain: Array<{ name: string; attempt: () => Promise<void> }> = [];
-        if (this.preferDirectNativeTransport && directAvailable) {
+        if (this.isDirectTransportPreferred() && directAvailable) {
             chain.push({ name: 'direct-native', attempt: () => this.attemptDirectNative(fullMessage) });
         }
         if (relayAvailable) {

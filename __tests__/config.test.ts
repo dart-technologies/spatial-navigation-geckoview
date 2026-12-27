@@ -5,11 +5,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { getConfig, updateConfig, type PartialSpatialNavConfig } from '../core/config';
+import {
+    applyNativeRuntimeConfigPatch,
+    getConfig,
+    isHostPatchFlagEnabled,
+    resetNativeRuntimeConfigPatchForTests,
+    updateConfig,
+    type PartialSpatialNavConfig,
+} from '../core/config';
 
 // Extend globalThis for test globals
 declare global {
     var flutterSpatialNavConfig: PartialSpatialNavConfig | undefined;
+    var spatialNavConfig: PartialSpatialNavConfig | undefined;
 }
 
 test('getConfig provides defaults', () => {
@@ -213,4 +221,140 @@ test('updateConfig writes merged config through the boundary scope', () => {
         else g.wrappedJSObject = prior;
         g.spatialNavConfig = undefined;
     }
+});
+
+// ---------------------------------------------------------------------------
+// Host-only key trust-boundary regression matrix (PR #84 review, SEC finding)
+// ---------------------------------------------------------------------------
+
+test('preferDirectNativeTransport in page config is stripped — transport selection is host trust-domain', () => {
+    // SEC regression: the visited page must never select the native transport.
+    // On extension-only hosts direct sends can black-hole indefinitely, so a
+    // page-controlled flip would degrade delivery of input the host otherwise
+    // receives — a primitive the page does not otherwise possess.
+    resetNativeRuntimeConfigPatchForTests();
+    try {
+        globalThis.flutterSpatialNavConfig = { preferDirectNativeTransport: true };
+        assert.equal(
+            getConfig().preferDirectNativeTransport,
+            false,
+            'page-supplied transport key must be stripped at validation'
+        );
+    } finally {
+        globalThis.flutterSpatialNavConfig = undefined;
+        resetNativeRuntimeConfigPatchForTests();
+    }
+});
+
+test('preferDirectNativeTransport via the trusted native patch IS honored', () => {
+    // Positive control for the strip test: the same key through the trusted
+    // channel must work, proving the boundary is channel-based, not key-based.
+    resetNativeRuntimeConfigPatchForTests();
+    try {
+        globalThis.flutterSpatialNavConfig = undefined;
+        applyNativeRuntimeConfigPatch({ preferDirectNativeTransport: true });
+        assert.equal(
+            getConfig().preferDirectNativeTransport,
+            true,
+            'trusted native patch must carry the transport key'
+        );
+    } finally {
+        resetNativeRuntimeConfigPatchForTests();
+    }
+});
+
+test('preferDirectNativeTransport via updateConfig (page-side library primitive) is stripped', () => {
+    // updateConfig writes the page-visible config slots — it is part of the
+    // untrusted surface even though extension code invokes it, because its
+    // output merges into slots the page controls.
+    resetNativeRuntimeConfigPatchForTests();
+    try {
+        globalThis.flutterSpatialNavConfig = undefined;
+        updateConfig({ preferDirectNativeTransport: true });
+        assert.equal(
+            getConfig().preferDirectNativeTransport,
+            false,
+            'updateConfig must not smuggle the host-only key into page slots'
+        );
+    } finally {
+        globalThis.flutterSpatialNavConfig = undefined;
+        resetNativeRuntimeConfigPatchForTests();
+    }
+});
+
+test('page config attempting transport flip cannot override an explicit host opt-out', () => {
+    // Composite control: host patches false, page attempts true — the merge
+    // order already favors the patch, but the strip makes the page value
+    // absent entirely, so this pins both mechanisms at once.
+    resetNativeRuntimeConfigPatchForTests();
+    try {
+        applyNativeRuntimeConfigPatch({ preferDirectNativeTransport: false });
+        globalThis.flutterSpatialNavConfig = { preferDirectNativeTransport: true };
+        assert.equal(getConfig().preferDirectNativeTransport, false);
+    } finally {
+        globalThis.flutterSpatialNavConfig = undefined;
+        resetNativeRuntimeConfigPatchForTests();
+    }
+});
+
+test('host patch flag read is immune to hostile page config objects', () => {
+    // PR #84 second-round SEC regression: the transport probe must read the
+    // trusted patch straight from extension-owned memory. A page object whose
+    // access throws (getter/Proxy) must not downgrade an explicit host opt-in
+    // to the unattributed relay.
+    resetNativeRuntimeConfigPatchForTests();
+    try {
+        applyNativeRuntimeConfigPatch({ preferDirectNativeTransport: true });
+        const hostile = new Proxy(
+            {},
+            {
+                get() {
+                    throw new Error('page hostile read');
+                },
+                ownKeys() {
+                    throw new Error('page hostile keys');
+                },
+            }
+        );
+        globalThis.spatialNavConfig = undefined;
+        globalThis.flutterSpatialNavConfig = hostile as PartialSpatialNavConfig;
+        assert.equal(
+            isHostPatchFlagEnabled('preferDirectNativeTransport'),
+            true,
+            'hostile page config must not corrupt the extension-memory read'
+        );
+    } finally {
+        globalThis.spatialNavConfig = undefined;
+        globalThis.flutterSpatialNavConfig = undefined;
+        resetNativeRuntimeConfigPatchForTests();
+    }
+});
+
+test('host patch flag defaults false with no patch and never reads page slots', () => {
+    resetNativeRuntimeConfigPatchForTests();
+    // Isolation note: earlier tests exercising updateConfig/getConfig leave
+    // validated objects in BOTH page slots (writeConfigSlots writes both).
+    // Both must be cleared here — a leftover truthy spatialNavConfig would
+    // shadow the flutter slot in any `a || b` read and mask a page-consulting
+    // regression exactly the way the slots mask each other in production.
+    globalThis.spatialNavConfig = undefined;
+    globalThis.flutterSpatialNavConfig = undefined;
+    assert.equal(isHostPatchFlagEnabled('preferDirectNativeTransport'), false);
+    // Even a page object smuggling the key (stripped at validation anyway)
+    // must not influence the extension-memory accessor.
+    globalThis.flutterSpatialNavConfig = { preferDirectNativeTransport: true };
+    assert.equal(
+        isHostPatchFlagEnabled('preferDirectNativeTransport'),
+        false,
+        'page slots are not the patch layer — the accessor must not consult them'
+    );
+    // And through the primary slot, not just the legacy alias.
+    globalThis.flutterSpatialNavConfig = undefined;
+    globalThis.spatialNavConfig = { preferDirectNativeTransport: true };
+    assert.equal(
+        isHostPatchFlagEnabled('preferDirectNativeTransport'),
+        false,
+        'the primary slot is equally not the patch layer'
+    );
+    globalThis.spatialNavConfig = undefined;
 });

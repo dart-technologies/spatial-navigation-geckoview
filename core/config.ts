@@ -119,6 +119,25 @@ export interface SpatialNavConfig {
      */
     enableFocusPulse: boolean;
     /**
+     * Prefer the direct session-level native transport
+     * (content-script `sendNativeMessage` / `connectNative`, which reach the
+     * host's SESSION-level message delegate with positive `sender.session`
+     * attribution) over the extension background relay for outbound messages.
+     *
+     * SECURITY: this is the transport that makes per-session input routing
+     * possible — relayed messages arrive at the extension-level delegate
+     * with no session attribution, so a multi-view host cannot tell which
+     * view they belong to and must drop them. Hosts that register a
+     * session-level delegate should set this via the trusted native runtime
+     * config patch (the `configUpdate` channel); it must NOT be enabled for
+     * hosts that only register the extension-level delegate — direct sends
+     * can then stay pending indefinitely with no rejection.
+     *
+     * Default `false` (relay-first) because the documented integration
+     * registers the extension-level delegate only.
+     */
+    preferDirectNativeTransport: boolean;
+    /**
      * Behaviour when a directional press reaches a boundary. See
      * [BoundaryScrollBehavior]. Defaults to `'scroll'` as of v3.1.0 so a
      * directional press at the viewport edge of a long page scrolls into
@@ -385,6 +404,12 @@ export function getConfig(): SpatialNavConfig {
         // ungated and visible on every tap-to-focus.
         visibilityMode: userConfig.visibilityMode === 'always' ? 'always' : 'hardware-nav-only',
         enableFocusPulse: userConfig.enableFocusPulse === true,
+        // Transport-attribution flag. A malicious page flipping it either way
+        // cannot weaken input security: enabling only adds attribution, and
+        // disabling degrades the page's own input to refused-unattributed at
+        // a strict host. The trusted native patch merges over page config,
+        // so a host-set value wins regardless.
+        preferDirectNativeTransport: userConfig.preferDirectNativeTransport === true,
         // Default to `'scroll'` so a directional press at a viewport
         // boundary on a long page scrolls into view instead of silently
         // dropping the keystroke. Hosts that want the legacy
@@ -540,7 +565,7 @@ export function mergeValidatedConfig<T extends PartialSpatialNavConfig>(
  * @internal for the content-script orchestrator and tests.
  */
 export function applyNativeRuntimeConfigPatch(config: unknown): PartialSpatialNavConfig {
-    const validated = validateUserConfig(config);
+    const validated = validateUserConfig(config, { includeHostOnlyKeys: true });
     nativeRuntimeConfigPatch = mergeValidatedConfig({ ...nativeRuntimeConfigPatch }, validated);
     return validated;
 }
@@ -548,6 +573,22 @@ export function applyNativeRuntimeConfigPatch(config: unknown): PartialSpatialNa
 /** Reset module-resident native patches between isolated test environments. */
 export function resetNativeRuntimeConfigPatchForTests(): void {
     nativeRuntimeConfigPatch = {};
+}
+
+/**
+ * Read a boolean host patch flag straight from extension-owned memory —
+ * NEVER through the merged `getConfig()` view. The merged view reads
+ * page-controlled config first, and a hostile page object (throwing getter,
+ * throwing Proxy) can make that read throw; a transport probe built on the
+ * merged view would then fail open to the unattributed relay even when the
+ * host explicitly opted in — a page-controlled loss of session attribution
+ * (PR #84 review, second-round SEC finding). The patch layer lives in
+ * module memory the page cannot reach, so this read cannot be corrupted.
+ *
+ * @internal for the messaging composition root in main.ts and tests.
+ */
+export function isHostPatchFlagEnabled(key: 'preferDirectNativeTransport'): boolean {
+    return nativeRuntimeConfigPatch[key] === true;
 }
 
 // =============================================================================
@@ -600,6 +641,7 @@ const BOOLEAN_KEYS = new Set([
     'wrapNavigation',
     'useCSSProperties',
     'enableFocusPulse',
+    'preferDirectNativeTransport',
 ]);
 // Null-prototype lookup so attacker keys like `toString` / `hasOwnProperty`
 // don't resolve to Object.prototype methods via the prototype chain — that
@@ -912,7 +954,27 @@ function isValidRestingSelector(value: string): boolean {
     return !hasHighComplexitySelector(value);
 }
 
-export function validateUserConfig(input: unknown): PartialSpatialNavConfig {
+/**
+ * Keys honored ONLY from the trusted native runtime patch layer
+ * (`applyNativeRuntimeConfigPatch`), never from page-supplied config.
+ *
+ * `preferDirectNativeTransport` selects which native delegate surface
+ * receives page-originated input. A host with only extension-level
+ * delegates has no session transport: direct sends can stay pending
+ * indefinitely with no rejection, so a page able to flip the preference
+ * could black-hole every `focusExit`/`simulateClick` the host would
+ * otherwise receive through the working relay — a degradation primitive
+ * the page does not otherwise possess (input generation is driven by the
+ * extension's own trusted logic, not page handlers). Transport selection
+ * is therefore host trust-domain configuration, exactly like the native
+ * patch channel itself.
+ */
+const HOST_ONLY_KEYS = new Set(['preferDirectNativeTransport']);
+
+export function validateUserConfig(
+    input: unknown,
+    options: { includeHostOnlyKeys?: boolean } = {}
+): PartialSpatialNavConfig {
     const out: PartialSpatialNavConfig = {};
     if (!input || typeof input !== 'object' || Array.isArray(input)) {
         return out;
@@ -932,6 +994,13 @@ export function validateUserConfig(input: unknown): PartialSpatialNavConfig {
     for (const key of keys.slice(0, MAX_TOP_LEVEL_KEYS)) {
         const value = obj[key];
         const logKey = boundedLogKey(key);
+
+        if (HOST_ONLY_KEYS.has(key) && options.includeHostOnlyKeys !== true) {
+            if (key in obj) {
+                log.warn(`config.${logKey}: host-only key in untrusted config — ignored`);
+            }
+            continue;
+        }
 
         if (STRING_KEYS.has(key)) {
             if (

@@ -18,6 +18,23 @@ import {
 } from '../messaging';
 import type { OutboundMessage, InboundMessage } from '../messaging';
 import { sanitizeOutboundMessage } from '../messaging/schema';
+import {
+    applyNativeRuntimeConfigPatch,
+    resetNativeRuntimeConfigPatchForTests,
+    isHostPatchFlagEnabled,
+} from '../core/config';
+
+/**
+ * Construct the adapter the way main.ts does in production: the dynamic
+ * transport preference is injected by the composition root so the messaging
+ * bundle stays graph-neutral. Tests exercising config-driven transport
+ * selection must use this wiring — a bare adapter has no config consult.
+ */
+function productionWiredAdapter(): GeckoViewMessagingAdapter {
+    return new GeckoViewMessagingAdapter({
+        dynamicDirectTransportPreference: () => isHostPatchFlagEnabled('preferDirectNativeTransport'),
+    });
+}
 
 // ---------------------------------------------------------------------------
 // Test harness
@@ -375,6 +392,245 @@ describe('GeckoViewMessagingAdapter', () => {
                 a.disconnect();
             }
         );
+    });
+
+    test('trusted config patch enables the direct transport without constructor opt-in', async () => {
+        // FGV-S-04 upstream half: a host that registers session-level
+        // delegates enables the attributed transport through the validated
+        // config patch channel rather than constructor wiring — the adapter
+        // must consult the live patch per send.
+        resetNativeRuntimeConfigPatchForTests();
+        try {
+            applyNativeRuntimeConfigPatch({ preferDirectNativeTransport: true });
+            let directAttempts = 0;
+            let relayAttempts = 0;
+            await withMockBrowser(
+                {
+                    sendNativeMessage: async () => {
+                        directAttempts++;
+                        return undefined;
+                    },
+                    sendMessage: async () => {
+                        relayAttempts++;
+                        return { success: true };
+                    },
+                },
+                async () => {
+                    const a = productionWiredAdapter();
+                    await a.connect();
+                    assert.equal(a.send(validInit()), true);
+                    await settle();
+                    await settle();
+                    assert.ok(directAttempts > 0, 'patched config must prefer the direct transport');
+                    assert.equal(relayAttempts, 0, 'relay must not duplicate a successful direct send');
+                    a.disconnect();
+                }
+            );
+        } finally {
+            resetNativeRuntimeConfigPatchForTests();
+        }
+    });
+
+    test('absent config patch keeps the relay-first default', async () => {
+        resetNativeRuntimeConfigPatchForTests();
+        let directAttempts = 0;
+        let relayAttempts = 0;
+        await withMockBrowser(
+            {
+                sendNativeMessage: async () => {
+                    directAttempts++;
+                    return undefined;
+                },
+                sendMessage: async () => {
+                    relayAttempts++;
+                    return { success: true };
+                },
+            },
+            async () => {
+                const a = productionWiredAdapter();
+                await a.connect();
+                assert.equal(a.send(validInit()), true);
+                await settle();
+                await settle();
+                assert.ok(relayAttempts > 0, 'default must prefer the relay transport');
+                assert.equal(directAttempts, 0, 'direct must not be attempted before the relay by default');
+                a.disconnect();
+            }
+        );
+    });
+
+    test('config patch applied after construction takes effect for subsequent sends', async () => {
+        // The control-plane configUpdate lands after adapter construction in
+        // every real deployment — the consult must be per-send, not cached.
+        resetNativeRuntimeConfigPatchForTests();
+        try {
+            let directAttempts = 0;
+            let relayAttempts = 0;
+            await withMockBrowser(
+                {
+                    sendNativeMessage: async () => {
+                        directAttempts++;
+                        return undefined;
+                    },
+                    sendMessage: async () => {
+                        relayAttempts++;
+                        return { success: true };
+                    },
+                },
+                async () => {
+                    const a = productionWiredAdapter();
+                    await a.connect();
+                    assert.equal(a.send(validInit()), true);
+                    await settle();
+                    await settle();
+                    assert.equal(directAttempts, 0, 'pre-patch sends use the relay');
+                    const relayBefore = relayAttempts;
+                    assert.ok(relayBefore > 0);
+
+                    applyNativeRuntimeConfigPatch({ preferDirectNativeTransport: true });
+                    assert.equal(a.send(validInit()), true);
+                    await settle();
+                    await settle();
+                    assert.ok(directAttempts > 0, 'post-patch sends must prefer the direct transport');
+                    assert.equal(relayAttempts, relayBefore, 'relay must not duplicate the patched send');
+                    a.disconnect();
+                }
+            );
+        } finally {
+            resetNativeRuntimeConfigPatchForTests();
+        }
+    });
+
+    test('runtime opt-out reroutes established-port sends back to the relay', async () => {
+        // PR #84 review BUG finding: once the direct transport established the
+        // persistent native port, the port fast-path ran before the transport
+        // selector, so a later configUpdate preferDirectNativeTransport:false
+        // was silently ignored — outbound kept flowing to the session delegate
+        // the host just opted out of. The port stays open for inbound, but
+        // outbound must honor the live preference.
+        resetNativeRuntimeConfigPatchForTests();
+        try {
+            const port = makePort();
+            let relayAttempts = 0;
+            applyNativeRuntimeConfigPatch({ preferDirectNativeTransport: true });
+            await withMockBrowser(
+                {
+                    sendNativeMessage: async () => undefined,
+                    connectNative: () => port,
+                    sendMessage: async () => {
+                        relayAttempts++;
+                        return { success: true };
+                    },
+                },
+                async () => {
+                    const a = productionWiredAdapter();
+                    await a.connect();
+                    await unlockNativePort(a);
+                    // The unlock send itself rides the one-shot channel; the
+                    // persistent port is established asynchronously underneath
+                    // it, so the NEXT send is the first port-carried one.
+                    assert.equal(a.send(validInit()), true);
+                    await settle();
+                    await settle();
+                    assert.equal(port.sent.length, 1, 'opted-in sends use the established port');
+                    const relayAtOptIn = relayAttempts;
+
+                    applyNativeRuntimeConfigPatch({ preferDirectNativeTransport: false });
+                    assert.equal(a.send(validInit()), true);
+                    await settle();
+                    await settle();
+                    assert.equal(port.sent.length, 1, 'post-opt-out sends must bypass the direct port');
+                    assert.ok(
+                        relayAttempts > relayAtOptIn,
+                        'post-opt-out sends must route through the relay'
+                    );
+
+                    // And back: re-opting-in restores the port path without a rebuild.
+                    applyNativeRuntimeConfigPatch({ preferDirectNativeTransport: true });
+                    assert.equal(a.send(validInit()), true);
+                    await settle();
+                    await settle();
+                    assert.equal(port.sent.length, 2, 're-opt-in restores the established port path');
+                    a.disconnect();
+                }
+            );
+        } finally {
+            resetNativeRuntimeConfigPatchForTests();
+        }
+    });
+
+    test('established port remains the transport when relay does not exist, regardless of opt-out', async () => {
+        // Boundary control for the opt-out fix: on a host with no extension-level
+        // delegate the relay does not exist, so the direct port is the only
+        // working transport — opt-out must not strand delivery entirely.
+        resetNativeRuntimeConfigPatchForTests();
+        try {
+            const port = makePort();
+            applyNativeRuntimeConfigPatch({ preferDirectNativeTransport: true });
+            await withMockBrowser(
+                {
+                    sendNativeMessage: async () => undefined,
+                    connectNative: () => port,
+                },
+                async () => {
+                    const a = productionWiredAdapter();
+                    await a.connect();
+                    await unlockNativePort(a);
+                    assert.equal(a.send(validInit()), true);
+                    await settle();
+                    await settle();
+                    assert.equal(port.sent.length, 1, 'harness check: send reaches the established port');
+
+                    applyNativeRuntimeConfigPatch({ preferDirectNativeTransport: false });
+                    assert.equal(a.send(validInit()), true);
+                    await settle();
+                    await settle();
+                    assert.equal(
+                        port.sent.length,
+                        2,
+                        'with no relay available the port remains the only transport'
+                    );
+                    a.disconnect();
+                }
+            );
+        } finally {
+            resetNativeRuntimeConfigPatchForTests();
+        }
+    });
+
+    test('non-boolean patch values are rejected by validation and never enable direct transport', async () => {
+        resetNativeRuntimeConfigPatchForTests();
+        try {
+            // Truthy non-boolean: the validator must drop it (validated output
+            // omits the key), so the transport stays relay-first.
+            applyNativeRuntimeConfigPatch({ preferDirectNativeTransport: 1 as unknown as boolean });
+            let directAttempts = 0;
+            let relayAttempts = 0;
+            await withMockBrowser(
+                {
+                    sendNativeMessage: async () => {
+                        directAttempts++;
+                        return undefined;
+                    },
+                    sendMessage: async () => {
+                        relayAttempts++;
+                        return { success: true };
+                    },
+                },
+                async () => {
+                    const a = productionWiredAdapter();
+                    await a.connect();
+                    assert.equal(a.send(validInit()), true);
+                    await settle();
+                    await settle();
+                    assert.ok(relayAttempts > 0, 'invalid patch must not change the transport');
+                    assert.equal(directAttempts, 0);
+                    a.disconnect();
+                }
+            );
+        } finally {
+            resetNativeRuntimeConfigPatchForTests();
+        }
     });
 
     test('successful native send resets the retry backoff counter', async () => {
