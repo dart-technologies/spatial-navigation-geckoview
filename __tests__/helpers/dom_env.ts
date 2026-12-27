@@ -581,6 +581,7 @@ export function createTestState(
         overlayInnerGlowOpacity: 0.16,
         visibilityMode: 'always',
         enableFocusPulse: false,
+        preferDirectNativeTransport: false,
         boundaryScrollBehavior: 'scroll',
         longPressThresholdMs: 0,
         focusRestingElement: '',
