@@ -111,6 +111,8 @@ const REPORT_SCHEMAS = Object.freeze({
     }),
     overlayStates: Object.freeze({
         visible: 'boolean',
+        modality: 'string',
+        ring: 'string',
         at: 'number',
     }),
 });
