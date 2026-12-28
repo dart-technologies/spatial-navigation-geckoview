@@ -152,7 +152,20 @@
                     host && host.shadowRoot ? host.shadowRoot.getElementById('spatnav-focus-overlay') : null;
                 return !!(overlay && overlay.classList.contains('visible'));
             }
+            // v3.4.0 modality-gating evidence: the paint gate lives in the host
+            // attributes (`:host([data-modality="hardware-nav"][data-ring="visible"])`),
+            // not the overlay class — record both attributes alongside the class state
+            // so the lane can prove when hardware modality actually engaged.
+            function overlayHostAttrs() {
+                const host = document.getElementById('spatnav-focus-host');
+                if (!host) return { modality: 'NO-HOST', ring: 'NO-HOST' };
+                return {
+                    modality: host.getAttribute('data-modality') || 'unset',
+                    ring: host.getAttribute('data-ring') || 'unset',
+                };
+            }
             let lastOverlayVisible = null;
+            let lastHostAttrs = '';
 
             // Xray visibility surface: read EVERY detail field explicitly. In a broken
             // cross-world delivery the event arrives but fields read back undefined.
@@ -221,9 +234,17 @@
                     window.__probe.focusTrail.push({ id: id + '(poll)', at: performance.now() });
                 }
                 const visible = overlayVisible();
-                if (visible !== lastOverlayVisible) {
+                const attrs = overlayHostAttrs();
+                const attrsKey = attrs.modality + '/' + attrs.ring;
+                if (visible !== lastOverlayVisible || attrsKey !== lastHostAttrs) {
                     lastOverlayVisible = visible;
-                    window.__probe.overlayStates.push({ visible, at: performance.now() });
+                    lastHostAttrs = attrsKey;
+                    window.__probe.overlayStates.push({
+                        visible,
+                        modality: attrs.modality,
+                        ring: attrs.ring,
+                        at: performance.now(),
+                    });
                 }
                 flush(false);
             }, 1000);
