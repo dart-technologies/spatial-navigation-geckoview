@@ -113,20 +113,49 @@ Edit `CHANGELOG.md`. The next-version heading should already be in place from fe
 
 Only required if existing users need to do something. Pure-addition releases don't need a new MIGRATION section.
 
-### 5. Commit and tag
+### 5. Commit (tagging comes after the PR merges — see step 6)
 
 ```bash
 git add -p   # review each hunk
 git commit -m "chore(release): vX.Y.Z — <one-line summary>"
-git tag -a vX.Y.Z -m "vX.Y.Z — <one-line summary>"
 ```
 
-### 6. Push
+### 6. Land the release commit on main, then push the tag
+
+`main` is a protected branch (`enforce_admins`, six required checks including
+Devin Review) — a direct `git push origin main` of the release commit is
+rejected. The release commit lands through a pull request instead:
 
 ```bash
-git push origin main
-git push origin vX.Y.Z
+git checkout -b release/vX.Y.Z
+git push -u origin release/vX.Y.Z
+gh pr create   # title: chore(release): vX.Y.Z — <summary>
 ```
+
+Two rules are load-bearing, both learned the hard way at v3.3.0:
+
+- **Merge the PR with a merge commit, never squash or rebase.** The tag you
+  are about to push names the release commit object; squashing would create a
+  different commit on main and leave the tagged release outside main's
+  ancestry forever. If review surfaces a substantive defect, fix forward in
+  the branch (or cut a PATCH after release) — never rewrite the tagged commit.
+- **Push the tag only after the merge lands and ancestry is verified.**
+  Publish is triggered by the tag, so tagging before the merge can publish a
+  commit main never contains (this actually happened at v3.3.0). Verify:
+
+```bash
+git fetch origin main
+git merge-base --is-ancestor <release-commit> origin/main   # must succeed
+git tag -a vX.Y.Z <release-commit> -m "vX.Y.Z — <summary>"
+git push origin vX.Y.Z
+git ls-remote origin 'refs/tags/vX.Y.Z^{}'                  # peeled ref == release commit
+```
+
+And a shell-hygiene rule for every release-critical push: never pipe
+`git push` output through `tail`/`head` in a way that discards the push's exit
+status — the pipeline's exit code is the filter's, not git's, so a rejected
+push reads as success. Capture the code explicitly
+(`git push ... ; echo "rc=$?"`) or set `pipefail`.
 
 Pushing the tag triggers the publish workflow (`.github/workflows/publish.yml`), which:
 
