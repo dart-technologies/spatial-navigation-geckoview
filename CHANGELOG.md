@@ -5,7 +5,12 @@ All notable changes to the Spatial Navigation for GeckoView extension will be do
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.4.0] — 2026-12-28
+
+### Added
+
+- **Modality-aware engagement control plane with authenticated native-port `engage`.** Hosts that swallow the first hardware press while entering web content no longer lose it blindly: the extension now distinguishes touch from hardware navigation, gates spatial engagement on modality and visibility, and accepts an authenticated `engage` command over the native port — the command attests hardware input and asks the extension to engage focus without relying on a page-dispatchable DOM bridge event. The control plane rides a background-owned probe-locked `connectNative` port with per-frame pipe rebroadcast, the first genuinely bidirectional host→page channel on GeckoView's extension-level delegate architecture. Port lifecycle is subscriber-scoped (teardown when the last frame pipe dies, reopen on subscriber arrival), post-restart control-plane recovery re-primes through pipe-reconnect init, and connectivity proof is probationary: neither `runtime.connect` nor `connectNative` returning a port proves peer health, so only a port surviving the 5s identity-checked stability dwell flattens the reconnect backoff — a crash-looping host peer converges to the retry cap instead of minimum-delay retries forever.
+- **Host-configurable direct session transport for input attribution.** New `preferDirectNativeTransport` config key: multi-view hosts can now route input messages (`simulateClick`/`focusExit`) to the owning view, which is impossible through the background relay because the relay reaches the extension-level delegate with no `sender.session` attribution. The key is host trust-domain configuration — honored only in the trusted native runtime patch channel, never in page-supplied `spatialNavConfig`, and merged over the constructor opt-in per send. Security polarity is fail-safe in both directions: a page enabling the flag only adds attribution, and a page disabling it degrades its own input to refused-unattributed at strict hosts rather than gaining anything. Runtime opt-out is honored live (established direct ports stay open for inbound traffic while outbound reroutes to the relay). The two enablement paths and their bootstrap contract — static opt-in for session-delegate-only hosts, runtime opt-in via `configUpdate` for hosts registering both delegate levels — are documented in the README.
 
 ### Changed
 
@@ -13,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Typed native rejections surface instead of hiding in delivery success.** The relay already forwarded native resolutions verbatim in `nativeUser`, but the adapter only ever checked `success` — a typed rejection such as `unrouted_input` (the host's fail-closed signal when no unique view accepts actuation input) was invisible exactly where operators look for dropped input. Both transports — the direct `sendNativeMessage` path and the relay `nativeUser` path — now inspect resolutions through a shared observer. Semantics are precise: a resolved send still proves delivery, so the reconnect-backoff reset stands (the host answered); the observer only logs, never throws, because semantic refusal is not a transport failure and rejected input must never be replayed into failover. Logged values are host-contract typed constant strings, never user content.
 - **Native vertical range inputs no longer have reversed D-pad behavior.** `input[type=range]` orientation detection now follows the engine's rendered axis: Gecko honors physical `orient` values and resolves logical/default axes against vertical/sideways CSS writing modes, while modern engines without the Gecko-only attribute use writing modes (plus legacy `slider-vertical` appearance). No `aria-orientation` is required. Arrows on the native control's real value axis pass through while cross-axis arrows remain spatial navigation; custom `role=slider` controls continue to use `aria-orientation`, and spinbuttons remain vertical by platform convention.
 
 ## [3.3.0] — 2026-12-26
