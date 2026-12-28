@@ -543,3 +543,106 @@ shapes: raw platform delivery (RN) and consume-and-re-inject with
 repeat-count fidelity (Flutter). Host-side contract documentation lives in
 the Flutter repo README ("Host key re-injection contract"); the
 extension-side input contract is in `docs/rails.md`.
+
+## Eighth execution (2026-12-28) — v3.4.0 release-candidate soak: modality control plane round-trip on-device
+
+Release-gate lane for the v3.4.0 cut (#82 engagement control plane, #83 typed
+rejections, #84 direct session transport, #81 range-orientation axes). The
+input pipeline is exactly what this release touches, so the soak reran the
+full v3.3.0 matrix plus modality-gating evidence against the **exact release
+artifact**: `extension/spatial_navigation.js` sha256
+`1e0495d68736eebcc7e1e3b4981224053fedd936914ae36ef075246c4fce789f`, copied
+into the RN example assets and verified byte-identical inside the built APK
+before install (unzip-per-file hash match — no device pull needed). Fresh
+uninstall+install on ATV_36; probe server schema extended this run (below).
+
+### Instrumentation added this run
+
+The paint gate for `visibilityMode: 'hardware-nav-only'` (default since #82)
+lives in the host-element attributes
+(`:host([data-modality="hardware-nav"][data-ring="visible"])`), not in the
+overlay `visible` class the probe already read. The probe's overlay channel
+now also captures `data-modality`/`data-ring`, and the collector schema
+whitelists them. **Process confession**: the first drive produced old-shaped
+records because only the page side was extended — the server's hardened
+`REPORT_SCHEMAS` whitelisting dropped the new fields exactly as designed.
+The schema coupling is a two-sided change every time; a stale-install
+theory was tested and falsified (verified clean reinstall, same result)
+before the real cause was found. Total cost ~10 minutes, no evidence lost.
+
+### Results — regression matrix (all baseline-equivalent or better)
+
+1. Trusted canary: injected `a` produced trusted keydown/keyup at the page;
+   run census 19+ trusted key records, zero untrusted.
+2. Navigation: 10× `navbeforefocus`, every one `hasDetail: true` with
+   readable `{dir, relatedTarget}` through the Xray boundary.
+3. Long-press on pad: `spatialNavigationLongPress` with `key: 'Enter'`,
+   `duration: 253`, `targetReadable: true` at the 250ms production threshold.
+4. Zero Enter keydowns/keyups passed through on pads across the entire run.
+5. Held-RIGHT traversal: p2→p3→p4 in one hold — repeat discrimination (R1)
+   delivering through the real pipeline.
+6. Seek pass-through: horizontal RIGHTs on the focused slider incremented
+   40→41→42 in the matrix and on through 54 during the checkpoint burst,
+   keydowns visible at page listeners, focus never leaving the control —
+   simultaneously the horizontal-axis regression spot-check for the #81
+   orientation rework.
+7. Cross-axis UP exit from the slider back to the pad row.
+8. `navnotarget` at the bottom boundary double-fires per press — compared
+   against the archived v3.3.0 soak observations, which show the identical
+   doubling: **pre-existing baseline behavior, not a v3.4.0 delta**.
+
+### Results — the v3.4.0 headline evidence: modality round-trip
+
+The overlay-host attribute capture shows the full control-plane cycle in the
+raw-delivery (RN) host shape:
+
+| moment                  | modality       | ring      | trigger                   |
+| ----------------------- | -------------- | --------- | ------------------------- |
+| page load, pre-key      | `touch`        | `hidden`  | fail-safe initial posture |
+| first trusted DPAD keys | `hardware-nav` | `visible` | hardware engagement       |
+| trusted tap in page     | `touch`        | `hidden`  | pointer reversion         |
+| DPAD keys again         | `hardware-nav` | `visible` | re-engagement             |
+
+A lane trap bit exactly as documented during the reversion leg: the first
+DPAD key after the tap was absorbed by Android touch-mode exit (the
+sacrificial-prime rule — "prime after every tap"). The re-engagement
+evidence was collected after re-establishing delivery with further DPAD
+presses; no product anomaly, input-choreography artifact only.
+
+### Results — checkpoint-script observations (structured, superseding manual)
+
+`node scripts/atv-emulator-checkpoint.mjs` ran all phases against the probe
+page, so its manual observation points are answered with structured records:
+
+- **Phase 1 (repeat flags)**: held-key repeats arrive `repeat: true` — on a
+  held letter key (`a`: first down repeat=false, next repeat=true) AND on a
+  held ArrowRight at the slider (visible because pass-through doesn't
+  consume). First-repeat cadence ~400ms at the Android framework rate.
+- **Phase 2 (timestamp coarsening)**: the rapid-injection burst produced
+  same-timestamp keydown/keyup pairs (`dt===0` deltas present in the
+  delivered stream) — coalesced clocks are real on this lane, so the R1
+  dt===0 closure is load-bearing here. The extension navigated correctly
+  through the burst.
+- **Phase 3 (Xray detail)**: readable detail on every navbeforefocus and
+  the long-press, as above.
+- **Baseline note, not a defect**: the checkpoint's Enter hold landed while
+  the slider was focused, and the Enter keydown passed through without
+  arming long-press. Cause: `range` is not in `NON_EDITABLE_INPUT_TYPES`,
+  so the activation-consumption path deliberately skips it — the set is
+  byte-identical between v3.3.0 and v3.4.0, so this is pre-existing
+  behavior (activation keys never arm on slider controls). Whether a
+  long-press gesture _should_ be available on sliders is a v4 product
+  question, not a release regression.
+
+### Verdict
+
+v3.4.0 PASSES the host-soak gate in the raw-delivery host shape: zero
+regressions against the v3.3.0 baseline matrix, and the release's headline
+feature (modality-aware engagement) is validated end-to-end on-device
+through the real Android InputReader → View dispatch → GeckoView pipeline.
+The flutter-side evidence is the v1.9.0 validation program run against these
+same upstream bytes (866 JVM tests, both emulator lanes, the R6 probe
+oracle). Both integration shapes are covered; the release cut may proceed.
+
+Lane hygiene: emulator and probe server stopped after the run; observations
+archived outside the repo under `~/Library/Logs/atv-probe-archive/`.
